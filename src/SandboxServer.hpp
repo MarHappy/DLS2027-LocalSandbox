@@ -1,8 +1,11 @@
 #pragma once
 // SandboxServer.hpp
-// Dynamic Endpoint Router, Gzip/Zlib Request Decoder, Crash-Safe UTF-8 / Binary
-// Traffic Logger (traffic_capture.jsonl), DLS27 v27.040 Real Endpoints, and
-// In-Process Loopback HTTP Microservice (cpp-httplib).
+// v2 Dual-Mode Engine:
+//   1) "passthrough_capture" (default): Transparent SSL/Socket passthrough with full
+//      HTTP/1.1 request+response stream reconstruction, chunked/gzip decoding,
+//      paired JSONL logging, and captures/<sanitized_uri>.bin template extraction.
+//   2) "local_sandbox": Non-jailbroken plaintext SecureTransport loopback redirection
+//      with real capture-template replay + SQLite stateful fallback.
 
 #include "SandboxDatabase.hpp"
 #include <httplib.h>
@@ -13,18 +16,27 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <deque>
+#include <dirent.h>
 #include <exception>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace sandbox::server {
 
 using json = nlohmann::json;
+
+enum class SandboxMode {
+    kPassthroughCapture = 0,
+    kLocalSandbox = 1
+};
 
 struct HttpRequestContext {
     std::string transport; // "NSURLProtocol" or "LoopbackSocket"
@@ -51,6 +63,14 @@ inline std::string ToLowerCopy(std::string s) {
     return s;
 }
 
+inline std::string TrimCopy(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    return s.substr(b, e - b);
+}
+
 inline bool IsValidUtf8(const std::string& s) {
     const unsigned char* bytes = reinterpret_cast<const unsigned char*>(s.data());
     const size_t len = s.size();
@@ -66,7 +86,7 @@ inline bool IsValidUtf8(const std::string& s) {
         if ((c & 0xE0) == 0xC0) {
             extra = 1;
             cp = c & 0x1F;
-            if (cp < 0x02) return false; // Overlong 2-byte
+            if (cp < 0x02) return false;
         } else if ((c & 0xF0) == 0xE0) {
             extra = 2;
             cp = c & 0x0F;
@@ -84,7 +104,7 @@ inline bool IsValidUtf8(const std::string& s) {
         }
         if (extra == 2 && cp < 0x0800) return false;
         if (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
-        if (cp >= 0xD800 && cp <= 0xDFFF) return false; // UTF-16 surrogates invalid in UTF-8
+        if (cp >= 0xD800 && cp <= 0xDFFF) return false;
         i += 1 + extra;
     }
     return true;
@@ -95,9 +115,7 @@ inline std::string SanitizeUtf8(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     for (unsigned char c : s) {
-        if (c >= 0x20 && c <= 0x7E) {
-            out.push_back(static_cast<char>(c));
-        } else if (c == '\n' || c == '\r' || c == '\t') {
+        if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') {
             out.push_back(static_cast<char>(c));
         } else {
             out.push_back('?');
@@ -155,7 +173,7 @@ inline bool InflateWithWindowBits(const std::string& compressed,
     zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(compressed.data()));
     zs.avail_in = static_cast<uInt>(compressed.size());
 
-    static constexpr size_t kMaxDecompressedBytes = 2 * 1024 * 1024;
+    static constexpr size_t kMaxDecompressedBytes = 4 * 1024 * 1024;
     char chunk[16384];
     int ret = Z_OK;
     out_plain.clear();
@@ -236,7 +254,7 @@ inline std::string UrlDecode(const std::string& in) {
     std::string out;
     out.reserve(in.size());
     for (size_t i = 0; i < in.size(); ++i) {
-        if (in[i] == '+' ) {
+        if (in[i] == '+') {
             out.push_back(' ');
         } else if (in[i] == '%' && i + 2 < in.size() &&
                    std::isxdigit(static_cast<unsigned char>(in[i + 1])) &&
@@ -263,7 +281,6 @@ inline json ParseRequestBodyToJson(const std::string& decoded_body,
         return parsed;
     }
 
-    // Fallback: parse application/x-www-form-urlencoded key=value pairs
     std::string ct = ToLowerCopy(FindHeaderCaseInsensitive(headers, "content-type"));
     if (ct.find("form-urlencoded") != std::string::npos || decoded_body.find('=') != std::string::npos) {
         json form_obj = json::object();
@@ -288,6 +305,63 @@ inline json ParseRequestBodyToJson(const std::string& decoded_body,
     return json::object();
 }
 
+inline json BuildSafePayloadFields(const std::string& decoded_body,
+                                   size_t max_bytes,
+                                   const std::string& prefix) {
+    json out = json::object();
+    std::string clipped = decoded_body;
+    bool truncated = false;
+    if (clipped.size() > max_bytes) {
+        clipped.resize(max_bytes);
+        truncated = true;
+    }
+    out[prefix + "_bytes"] = decoded_body.size();
+    out[prefix + "_truncated"] = truncated;
+
+    if (decoded_body.empty()) {
+        out[prefix + "_is_binary"] = false;
+        out[prefix + "_raw"] = "";
+    } else if (IsValidUtf8(clipped)) {
+        out[prefix + "_is_binary"] = false;
+        json parsed = json::parse(clipped, nullptr, false);
+        if (!parsed.is_discarded()) {
+            out[prefix + "_json"] = parsed;
+        } else {
+            out[prefix + "_raw"] = clipped;
+        }
+    } else {
+        out[prefix + "_is_binary"] = true;
+        out[prefix + "_base64"] = Base64Encode(clipped);
+        out[prefix + "_hex_preview"] = HexPreview(decoded_body, 128);
+    }
+    return out;
+}
+
+inline std::string SanitizeUriForCaptureFilename(const std::string& uri) {
+    std::string path = uri;
+    auto qpos = path.find('?');
+    if (qpos != std::string::npos) path = path.substr(0, qpos);
+    while (!path.empty() && path.front() == '/') path.erase(path.begin());
+    if (path.empty()) path = "root";
+
+    std::string out;
+    out.reserve(path.size());
+    bool last_under = false;
+    for (unsigned char c : path) {
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+            last_under = false;
+        } else if (!last_under) {
+            out.push_back('_');
+            last_under = true;
+        }
+        if (out.size() >= 110) break;
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    if (out.empty()) out = "root";
+    return out;
+}
+
 } // namespace codec
 
 class SandboxConfigManager {
@@ -310,6 +384,7 @@ public:
             sandbox_dir_        = sandbox_dir;
             config_path_        = sandbox_dir + "/sandbox_config.json";
             custom_preset_path_ = sandbox_dir + "/presets/custom_career_preset.json";
+            captures_dir_       = sandbox_dir + "/captures";
         }
 
         EnsureFileSeeded(config_path_,
@@ -339,9 +414,53 @@ public:
             return false;
         }
         ApplyParsedConfigLocked(parsed);
-        out_summary = "Loaded " + std::to_string(target_domains_.size()) + " hosts, " +
-                      std::to_string(path_scoped_domains_.size()) + " scoped hosts, " +
-                      std::to_string(route_aliases_.size()) + " aliases";
+        out_summary = std::string("Mode=") + ModeToString(sandbox_mode_) +
+                      " | Targets=" + std::to_string(target_domains_.size()) +
+                      " | CaptureHosts=" + std::to_string(capture_domains_.size());
+        return true;
+    }
+
+    SandboxMode GetSandboxMode() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return sandbox_mode_;
+    }
+
+    std::string GetSandboxModeString() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return ModeToString(sandbox_mode_);
+    }
+
+    bool ToggleSandboxModeAndPersist(std::string& out_new_mode, std::string& out_msg) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        sandbox_mode_ = (sandbox_mode_ == SandboxMode::kPassthroughCapture)
+                            ? SandboxMode::kLocalSandbox
+                            : SandboxMode::kPassthroughCapture;
+        out_new_mode = ModeToString(sandbox_mode_);
+
+        json cfg;
+        {
+            std::ifstream ifs(config_path_, std::ios::in | std::ios::binary);
+            if (ifs.is_open()) {
+                std::ostringstream oss;
+                oss << ifs.rdbuf();
+                cfg = json::parse(oss.str(), nullptr, false);
+            }
+        }
+        if (cfg.is_discarded() || !cfg.is_object()) {
+            cfg = json::parse(DefaultSandboxConfigJson(), nullptr, false);
+        }
+        cfg["sandbox_mode"] = out_new_mode;
+
+        std::string serialized = cfg.dump(2) + "\n";
+        std::ofstream ofs(config_path_, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            out_msg = "Switched in memory, failed to persist sandbox_config.json";
+            return false;
+        }
+        ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        ofs.flush();
+        ofs.close();
+        out_msg = "Persisted sandbox_mode=" + out_new_mode;
         return true;
     }
 
@@ -350,19 +469,36 @@ public:
         return custom_preset_path_;
     }
 
+    std::string GetCapturesDir() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return captures_dir_;
+    }
+
     std::string GetBeaconIP() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return beacon_ip_;
     }
 
-    // DNS/Socket level hook decision: never hijack mixed CDN hosts like dls7.cf.cdn.ftpub.net
-    // at DNS layer so static playerphotos/*.webp requests can pass straight through!
-    bool ShouldInterceptDnsHost(const std::string& raw_host) const {
+    // Used in passthrough_capture mode to decide which TLS peer domains to sample & record
+    bool ShouldCapturePeerDomain(const std::string& raw_host) const {
         std::string host = StripPortLower(raw_host);
         if (host.empty()) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!sandbox_enabled_) return false;
+        if (IsLocalhostOrBeaconLocked(host)) return false;
+        for (const auto& cd : capture_domains_) {
+            if (DomainMatches(host, cd)) return true;
+        }
+        return false;
+    }
+
+    // Used in local_sandbox mode to decide whether SecureTransport SSLContext should bypass TLS to loopback
+    bool ShouldInterceptLocalSandboxDomain(const std::string& raw_host) const {
+        std::string host = StripPortLower(raw_host);
+        if (host.empty()) return false;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!sandbox_enabled_ || sandbox_mode_ != SandboxMode::kLocalSandbox) return false;
         if (IsLocalhostOrBeaconLocked(host)) return false;
 
         for (const auto& bp : bypass_domains_) {
@@ -377,38 +513,35 @@ public:
         return intercept_all_non_apple_;
     }
 
-    // URLProtocol level decision: exact host + path filtering
+    // DNS/Socket level hook decision: strictly disabled in passthrough_capture mode
+    bool ShouldInterceptDnsHost(const std::string& raw_host) const {
+        return ShouldInterceptLocalSandboxDomain(raw_host);
+    }
+
+    // NSURLProtocol level decision: strictly disabled in passthrough_capture mode
     bool ShouldInterceptRequest(const std::string& raw_host, const std::string& raw_path) const {
         std::string host = StripPortLower(raw_host);
         if (host.empty()) return false;
         std::string path = NormalizePath(raw_path);
         std::string lower_path = codec::ToLowerCopy(path);
 
-        // Hard safety guard: never return JSON to static images/HTML/binary asset packs
-        if (IsStaticMediaPath(lower_path)) {
-            return false;
-        }
+        if (IsStaticMediaPath(lower_path)) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!sandbox_enabled_) return false;
+        if (!sandbox_enabled_ || sandbox_mode_ != SandboxMode::kLocalSandbox) return false;
         if (IsLocalhostOrBeaconLocked(host)) return false;
 
         for (const auto& bp : bypass_domains_) {
             if (DomainMatches(host, bp)) return false;
         }
-
-        // Check path-scoped hosts (e.g. dls7.cf.cdn.ftpub.net -> ONLY /dls7/DeviceOnlineCheck.txt)
         for (const auto& kv : path_scoped_domains_) {
             if (DomainMatches(host, kv.first)) {
                 for (const auto& prefix : kv.second) {
-                    if (PathMatchesRule(path, prefix)) {
-                        return true;
-                    }
+                    if (PathMatchesRule(path, prefix)) return true;
                 }
                 return false;
             }
         }
-
         for (const auto& td : target_domains_) {
             if (DomainMatches(host, td)) return true;
         }
@@ -419,13 +552,11 @@ public:
         std::string norm = NormalizePath(raw_path);
         std::lock_guard<std::mutex> lk(mtx_);
 
-        // 1. Exact alias lookup
         auto it = route_aliases_.find(norm);
         if (it != route_aliases_.end()) {
             return it->second;
         }
 
-        // 2. Wildcard / prefix alias lookup (longest prefix wins)
         std::string best_target;
         size_t best_len = 0;
         for (const auto& kv : prefix_aliases_) {
@@ -440,7 +571,6 @@ public:
             return best_target;
         }
 
-        // 3. Built-in DLS27 v27.040 prefix routes
         if (norm == "/dls7/DeviceOnlineCheck.txt") {
             return "/dls7/DeviceOnlineCheck.txt";
         }
@@ -532,6 +662,10 @@ public:
 private:
     SandboxConfigManager() = default;
 
+    static const char* ModeToString(SandboxMode mode) {
+        return (mode == SandboxMode::kLocalSandbox) ? "local_sandbox" : "passthrough_capture";
+    }
+
     static std::string StripPortLower(const std::string& raw_host) {
         if (raw_host.empty()) return "";
         std::string host = codec::ToLowerCopy(raw_host);
@@ -611,6 +745,10 @@ private:
         if (!cfg.is_object()) return;
         sandbox_enabled_ = cfg.value("sandbox_enabled", true);
 
+        std::string mode_str = codec::ToLowerCopy(cfg.value("sandbox_mode", "passthrough_capture"));
+        sandbox_mode_ = (mode_str == "local_sandbox") ? SandboxMode::kLocalSandbox
+                                                      : SandboxMode::kPassthroughCapture;
+
         json net = cfg.value("network_interception", json::object());
         intercept_all_non_apple_ = net.value("intercept_all_non_apple_hosts", false);
         beacon_ip_               = net.value("beacon_loopback_ip", "127.0.0.77");
@@ -622,7 +760,17 @@ private:
             }
         }
         if (target_domains_.empty()) {
-            target_domains_ = {"dls7.cf.api.ftpub.net", "api.ftpub.net", "dls7.ftpcf.net"};
+            target_domains_ = {"dls7.cf.api.ftpub.net", "api.ftpub.net"};
+        }
+
+        capture_domains_.clear();
+        if (net.contains("capture_domains") && net["capture_domains"].is_array()) {
+            for (const auto& d : net["capture_domains"]) {
+                if (d.is_string()) capture_domains_.push_back(codec::ToLowerCopy(d.get<std::string>()));
+            }
+        }
+        if (capture_domains_.empty()) {
+            capture_domains_ = {"ftpub.net", "ftpcf.net"};
         }
 
         path_scoped_domains_.clear();
@@ -639,9 +787,6 @@ private:
                 }
             }
         }
-        if (path_scoped_domains_.empty()) {
-            path_scoped_domains_["dls7.cf.cdn.ftpub.net"] = {"/dls7/DeviceOnlineCheck.txt"};
-        }
 
         bypass_domains_.clear();
         if (net.contains("bypass_domains") && net["bypass_domains"].is_array()) {
@@ -652,6 +797,7 @@ private:
         if (bypass_domains_.empty()) {
             bypass_domains_ = {
                 "apple.com", "icloud.com", "mzstatic.com", "cdn-apple.com",
+                "dls7.ftpcf.net", "dls7.cf.cdn.ftpub.net",
                 "ftgdls7.b-cdn.net", "ftgdls7.cachefly.net", "d2rgopxhbo2gka.cloudfront.net"
             };
         }
@@ -660,7 +806,7 @@ private:
         logger_enabled_         = tlog.value("enabled", true);
         log_all_requests_       = tlog.value("log_all_requests", true);
         log_unmatched_requests_ = tlog.value("log_unmatched_requests", true);
-        max_payload_bytes_      = static_cast<size_t>(std::clamp(tlog.value("max_payload_capture_bytes", 16384), 256, 262144));
+        max_payload_bytes_      = static_cast<size_t>(std::clamp(tlog.value("max_payload_capture_bytes", 32768), 256, 262144));
         relative_log_path_      = tlog.value("relative_log_path", "logs/traffic_capture.jsonl");
 
         route_aliases_.clear();
@@ -724,22 +870,24 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.1.1"},
+            {"config_version", "2027.2.0"},
             {"sandbox_enabled", true},
+            {"sandbox_mode", "passthrough_capture"},
             {"network_interception", {
                 {"intercept_all_non_apple_hosts", false},
                 {"beacon_loopback_ip", "127.0.0.77"},
                 {"target_domains", {
                     "dls7.cf.api.ftpub.net",
-                    "api.ftpub.net",
-                    "dls7.ftpcf.net",
-                    "api.dls2027.qa.internal"
+                    "api.ftpub.net"
                 }},
-                {"path_scoped_domains", {
-                    {"dls7.cf.cdn.ftpub.net", {"/dls7/DeviceOnlineCheck.txt"}}
+                {"capture_domains", {
+                    "ftpub.net",
+                    "ftpcf.net"
                 }},
+                {"path_scoped_domains", json::object()},
                 {"bypass_domains", {
                     "apple.com", "icloud.com", "mzstatic.com", "cdn-apple.com",
+                    "dls7.ftpcf.net", "dls7.cf.cdn.ftpub.net",
                     "ftgdls7.b-cdn.net", "ftgdls7.cachefly.net", "d2rgopxhbo2gka.cloudfront.net",
                     "adjust.com", "adjust.io", "adjust.cn", "applovin.com", "unity3d.com",
                     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -751,13 +899,14 @@ private:
                 {"enabled", true},
                 {"log_all_requests", true},
                 {"log_unmatched_requests", true},
-                {"max_payload_capture_bytes", 16384},
+                {"max_payload_capture_bytes", 32768},
                 {"relative_log_path", "logs/traffic_capture.jsonl"}
             }},
             {"route_aliases", {
                 {"/DLS_Frontline_*", "/internal/dls_frontline"},
                 {"/IAPValidationStage/lambdastart_*", "/internal/iap_validation"},
-                {"/AssetDelivery*", "/AssetDelivery"}
+                {"/AssetDelivery*", "/AssetDelivery"},
+                {"/dls7/DeviceOnlineCheck.txt", "/dls7/DeviceOnlineCheck.txt"}
             }},
             {"custom_static_responses", json::object()},
             {"unmatched_fallback_response", {
@@ -827,11 +976,14 @@ private:
     std::string sandbox_dir_;
     std::string config_path_;
     std::string custom_preset_path_;
+    std::string captures_dir_;
 
     bool sandbox_enabled_{true};
+    SandboxMode sandbox_mode_{SandboxMode::kPassthroughCapture};
     bool intercept_all_non_apple_{false};
     std::string beacon_ip_{"127.0.0.77"};
     std::vector<std::string> target_domains_;
+    std::vector<std::string> capture_domains_;
     std::map<std::string, std::vector<std::string>> path_scoped_domains_;
     std::vector<std::string> bypass_domains_;
     std::map<std::string, std::string> route_aliases_;
@@ -842,7 +994,7 @@ private:
     bool logger_enabled_{true};
     bool log_all_requests_{true};
     bool log_unmatched_requests_{true};
-    size_t max_payload_bytes_{16384};
+    size_t max_payload_bytes_{32768};
     std::string relative_log_path_{"logs/traffic_capture.jsonl"};
     json fallback_template_;
 };
@@ -866,7 +1018,7 @@ public:
 
         try {
             bool enabled = false, log_all = true, log_unmatched = true;
-            size_t max_bytes = 16384;
+            size_t max_bytes = 32768;
             std::string log_path;
             SandboxConfigManager::Instance().GetLoggerSettings(
                 enabled, log_all, log_unmatched, max_bytes, log_path);
@@ -874,30 +1026,15 @@ public:
             if (!enabled) return;
             if (!log_all && (matched || !log_unmatched)) return;
 
-            struct timespec ts{};
-            clock_gettime(CLOCK_REALTIME, &ts);
-            int64_t now_ms = static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
-
-            char iso_buf[32]{};
-            struct tm utc_tm{};
-            gmtime_r(&ts.tv_sec, &utc_tm);
-            std::strftime(iso_buf, sizeof(iso_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
-
-            std::string clipped_body = decoded_body;
-            bool truncated = false;
-            if (clipped_body.size() > max_bytes) {
-                clipped_body.resize(max_bytes);
-                truncated = true;
-            }
-
             json headers_j = json::object();
             for (const auto& kv : ctx.headers) {
                 headers_j[codec::SanitizeUtf8(kv.first)] = codec::SanitizeUtf8(kv.second);
             }
 
             json entry = {
-                {"timestamp_ms", now_ms},
-                {"iso_utc", std::string(iso_buf)},
+                {"timestamp_ms", NowMs()},
+                {"iso_utc", NowIsoUtc()},
+                {"mode", SandboxConfigManager::Instance().GetSandboxModeString()},
                 {"transport", codec::SanitizeUtf8(ctx.transport)},
                 {"matched_handler", matched},
                 {"method", codec::SanitizeUtf8(ctx.method)},
@@ -906,53 +1043,83 @@ public:
                 {"query", codec::SanitizeUtf8(ctx.query)},
                 {"resolved_route", codec::SanitizeUtf8(resolved_route)},
                 {"body_compression", compression_tag},
-                {"raw_body_bytes", ctx.body.size()},
-                {"decoded_body_bytes", decoded_body.size()},
-                {"headers", headers_j},
-                {"payload_truncated", truncated}
+                {"headers", headers_j}
             };
 
-            if (decoded_body.empty()) {
-                entry["payload_is_binary"] = false;
-                entry["payload_raw"] = "";
-            } else if (codec::IsValidUtf8(clipped_body)) {
-                entry["payload_is_binary"] = false;
-                json parsed_payload = json::parse(clipped_body, nullptr, false);
-                if (!parsed_payload.is_discarded()) {
-                    entry["payload_json"] = parsed_payload;
-                } else {
-                    entry["payload_raw"] = clipped_body;
-                }
-            } else {
-                entry["payload_is_binary"] = true;
-                entry["payload_base64"] = codec::Base64Encode(clipped_body);
-                entry["payload_hex_preview"] = codec::HexPreview(decoded_body, 128);
+            json payload_fields = codec::BuildSafePayloadFields(decoded_body, max_bytes, "payload");
+            for (auto it = payload_fields.begin(); it != payload_fields.end(); ++it) {
+                entry[it.key()] = it.value();
             }
 
-            std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+            AppendJsonLineLocked(log_path, entry);
+        } catch (...) {
+        }
+    }
 
-            std::lock_guard<std::mutex> lk(write_mtx_);
-            FILE* fp = std::fopen(log_path.c_str(), "ab");
-            if (fp != nullptr) {
-                std::fwrite(line.data(), 1, line.size(), fp);
-                std::fflush(fp);
-                std::fclose(fp);
+    void RecordSecureTransportPair(const std::string& peer_domain,
+                                   const std::string& method,
+                                   const std::string& uri,
+                                   const std::map<std::string, std::string>& req_headers,
+                                   const std::string& req_decoded_body,
+                                   const std::string& req_compression,
+                                   int resp_status,
+                                   const std::map<std::string, std::string>& resp_headers,
+                                   const std::string& resp_decoded_body,
+                                   const std::string& resp_compression,
+                                   const std::string& saved_capture_file) noexcept {
+        total_requests_.fetch_add(1, std::memory_order_relaxed);
+        secure_transport_pairs_.fetch_add(1, std::memory_order_relaxed);
+
+        try {
+            bool enabled = false, log_all = true, log_unmatched = true;
+            size_t max_bytes = 32768;
+            std::string log_path;
+            SandboxConfigManager::Instance().GetLoggerSettings(
+                enabled, log_all, log_unmatched, max_bytes, log_path);
+            if (!enabled) return;
+
+            json req_hdr_j = json::object();
+            for (const auto& kv : req_headers) {
+                req_hdr_j[codec::SanitizeUtf8(kv.first)] = codec::SanitizeUtf8(kv.second);
             }
-        } catch (const std::exception& ex) {
-            std::lock_guard<std::mutex> lk(write_mtx_);
-            bool e = false, la = false, lu = false;
-            size_t mb = 0;
-            std::string lp;
-            SandboxConfigManager::Instance().GetLoggerSettings(e, la, lu, mb, lp);
-            if (!lp.empty()) {
-                FILE* fp = std::fopen(lp.c_str(), "ab");
-                if (fp) {
-                    std::string err_line = std::string("{\"logger_exception\":\"") +
-                        codec::SanitizeUtf8(ex.what()) + "\"}\n";
-                    std::fwrite(err_line.data(), 1, err_line.size(), fp);
-                    std::fclose(fp);
-                }
+            json resp_hdr_j = json::object();
+            for (const auto& kv : resp_headers) {
+                resp_hdr_j[codec::SanitizeUtf8(kv.first)] = codec::SanitizeUtf8(kv.second);
             }
+
+            json req_block = {
+                {"method", codec::SanitizeUtf8(method)},
+                {"host", codec::SanitizeUtf8(peer_domain)},
+                {"uri", codec::SanitizeUtf8(uri)},
+                {"compression", req_compression},
+                {"headers", req_hdr_j}
+            };
+            json req_pf = codec::BuildSafePayloadFields(req_decoded_body, max_bytes, "body");
+            for (auto it = req_pf.begin(); it != req_pf.end(); ++it) {
+                req_block[it.key()] = it.value();
+            }
+
+            json resp_block = {
+                {"status_code", resp_status},
+                {"compression", resp_compression},
+                {"headers", resp_hdr_j}
+            };
+            json resp_pf = codec::BuildSafePayloadFields(resp_decoded_body, max_bytes, "body");
+            for (auto it = resp_pf.begin(); it != resp_pf.end(); ++it) {
+                resp_block[it.key()] = it.value();
+            }
+
+            json entry = {
+                {"timestamp_ms", NowMs()},
+                {"iso_utc", NowIsoUtc()},
+                {"mode", "passthrough_capture"},
+                {"transport", "SecureTransport"},
+                {"capture_template_file", saved_capture_file},
+                {"request", req_block},
+                {"response", resp_block}
+            };
+
+            AppendJsonLineLocked(log_path, entry);
         } catch (...) {
         }
     }
@@ -965,12 +1132,541 @@ public:
         return unmatched_requests_.load(std::memory_order_relaxed);
     }
 
+    uint64_t SecureTransportPairs() const {
+        return secure_transport_pairs_.load(std::memory_order_relaxed);
+    }
+
 private:
     TrafficLogger() = default;
+
+    static int64_t NowMs() {
+        struct timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        return static_cast<int64_t>(ts.tv_sec) * 1000LL + ts.tv_nsec / 1000000LL;
+    }
+
+    static std::string NowIsoUtc() {
+        struct timespec ts{};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        char iso_buf[32]{};
+        struct tm utc_tm{};
+        gmtime_r(&ts.tv_sec, &utc_tm);
+        std::strftime(iso_buf, sizeof(iso_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+        return std::string(iso_buf);
+    }
+
+    void AppendJsonLineLocked(const std::string& log_path, const json& entry) {
+        std::string line = entry.dump(-1, ' ', false, json::error_handler_t::replace) + "\n";
+        std::lock_guard<std::mutex> lk(write_mtx_);
+        FILE* fp = std::fopen(log_path.c_str(), "ab");
+        if (fp != nullptr) {
+            std::fwrite(line.data(), 1, line.size(), fp);
+            std::fflush(fp);
+            std::fclose(fp);
+        }
+    }
+
     std::mutex write_mtx_;
     std::atomic<uint64_t> total_requests_{0};
     std::atomic<uint64_t> unmatched_requests_{0};
+    std::atomic<uint64_t> secure_transport_pairs_{0};
 };
+
+// ==================== HTTP/1.1 Stream Parser & Capture Template Store ====================
+
+class SecureTransportCaptureManager {
+public:
+    struct ParsedHttpRequest {
+        std::string method;
+        std::string uri;
+        std::string host;
+        std::map<std::string, std::string> headers;
+        std::string raw_body;
+    };
+
+    struct ParsedHttpResponse {
+        int status_code{200};
+        std::map<std::string, std::string> headers;
+        std::string raw_body;
+    };
+
+    struct ConnectionStream {
+        std::string peer_domain;
+        std::string tx_buffer;
+        std::string rx_buffer;
+        std::deque<ParsedHttpRequest> pending_requests;
+    };
+
+    static SecureTransportCaptureManager& Instance() {
+        static SecureTransportCaptureManager s_mgr;
+        return s_mgr;
+    }
+
+    void OnWritePlaintext(uintptr_t ctx_key,
+                          const std::string& peer_domain,
+                          const char* data,
+                          size_t len) noexcept {
+        if (data == nullptr || len == 0) return;
+        try {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto& conn = streams_[ctx_key];
+            if (!peer_domain.empty()) conn.peer_domain = peer_domain;
+            if (conn.tx_buffer.size() + len > kMaxStreamBufferBytes) {
+                conn.tx_buffer.clear();
+            }
+            conn.tx_buffer.append(data, len);
+
+            ParsedHttpRequest req;
+            while (TryConsumeHttpRequest(conn.tx_buffer, req)) {
+                if (req.host.empty()) req.host = conn.peer_domain;
+                conn.pending_requests.push_back(std::move(req));
+                if (conn.pending_requests.size() > 32) {
+                    conn.pending_requests.pop_front();
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    void OnReadPlaintext(uintptr_t ctx_key,
+                         const std::string& peer_domain,
+                         const char* data,
+                         size_t len) noexcept {
+        if (data == nullptr || len == 0) return;
+        std::vector<std::pair<ParsedHttpRequest, ParsedHttpResponse>> completed_pairs;
+        std::string resolved_domain;
+
+        try {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto& conn = streams_[ctx_key];
+            if (!peer_domain.empty()) conn.peer_domain = peer_domain;
+            resolved_domain = conn.peer_domain;
+
+            if (conn.rx_buffer.size() + len > kMaxStreamBufferBytes) {
+                conn.rx_buffer.clear();
+            }
+            conn.rx_buffer.append(data, len);
+
+            ParsedHttpResponse resp;
+            while (TryConsumeHttpResponse(conn.rx_buffer, resp)) {
+                ParsedHttpRequest req;
+                if (!conn.pending_requests.empty()) {
+                    req = std::move(conn.pending_requests.front());
+                    conn.pending_requests.pop_front();
+                } else {
+                    req.method = "UNKNOWN";
+                    req.uri = "/";
+                    req.host = resolved_domain;
+                }
+                completed_pairs.emplace_back(std::move(req), std::move(resp));
+            }
+        } catch (...) {
+        }
+
+        for (const auto& pair : completed_pairs) {
+            PersistCapturedPair(resolved_domain, pair.first, pair.second);
+        }
+    }
+
+    void OnContextClosed(uintptr_t ctx_key) noexcept {
+        std::vector<std::pair<ParsedHttpRequest, ParsedHttpResponse>> flushed;
+        std::string resolved_domain;
+
+        try {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = streams_.find(ctx_key);
+            if (it == streams_.end()) return;
+
+            resolved_domain = it->second.peer_domain;
+            if (!it->second.rx_buffer.empty()) {
+                ParsedHttpResponse resp;
+                if (TryFlushConnectionCloseResponse(it->second.rx_buffer, resp)) {
+                    ParsedHttpRequest req;
+                    if (!it->second.pending_requests.empty()) {
+                        req = std::move(it->second.pending_requests.front());
+                        it->second.pending_requests.pop_front();
+                    } else {
+                        req.method = "UNKNOWN";
+                        req.uri = "/";
+                        req.host = resolved_domain;
+                    }
+                    flushed.emplace_back(std::move(req), std::move(resp));
+                }
+            }
+            streams_.erase(it);
+        } catch (...) {
+        }
+
+        for (const auto& pair : flushed) {
+            PersistCapturedPair(resolved_domain, pair.first, pair.second);
+        }
+    }
+
+    size_t CountSavedTemplates() const {
+        std::string dir = SandboxConfigManager::Instance().GetCapturesDir();
+        if (dir.empty()) return 0;
+        DIR* dp = opendir(dir.c_str());
+        if (!dp) return 0;
+        size_t count = 0;
+        struct dirent* ent = nullptr;
+        while ((ent = readdir(dp)) != nullptr) {
+            std::string name(ent->d_name);
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".bin") == 0) {
+                ++count;
+            }
+        }
+        closedir(dp);
+        return count;
+    }
+
+    bool TryLoadReplayTemplate(const std::string& raw_path,
+                               int& out_status,
+                               std::string& out_content_type,
+                               std::string& out_body) const {
+        try {
+            std::string dir = SandboxConfigManager::Instance().GetCapturesDir();
+            if (dir.empty()) return false;
+
+            std::string stem = codec::SanitizeUriForCaptureFilename(raw_path);
+            std::string bin_path  = dir + "/" + stem + ".bin";
+            std::string meta_path = dir + "/" + stem + ".meta.json";
+
+            std::ifstream bifs(bin_path, std::ios::in | std::ios::binary);
+            if (!bifs.is_open()) return false;
+            std::ostringstream boss;
+            boss << bifs.rdbuf();
+            std::string raw_bin = boss.str();
+            if (raw_bin.empty()) return false;
+
+            out_status = 200;
+            out_content_type = "application/octet-stream";
+
+            std::ifstream mifs(meta_path, std::ios::in | std::ios::binary);
+            if (mifs.is_open()) {
+                std::ostringstream moss;
+                moss << mifs.rdbuf();
+                json meta = json::parse(moss.str(), nullptr, false);
+                if (!meta.is_discarded() && meta.is_object()) {
+                    out_status = meta.value("status_code", 200);
+                    std::string ct = meta.value("content_type", "");
+                    if (!ct.empty()) out_content_type = ct;
+                }
+            }
+
+            // If the captured payload is valid UTF-8 JSON, inject/sync high-quota sandbox wallet values
+            if (codec::IsValidUtf8(raw_bin)) {
+                json parsed = json::parse(raw_bin, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    InjectSandboxQuotaIntoCapturedJson(parsed);
+                    out_body = parsed.dump(-1, ' ', false, json::error_handler_t::replace);
+                    if (out_content_type == "application/octet-stream") {
+                        out_content_type = "application/json; charset=utf-8";
+                    }
+                    return true;
+                }
+            }
+
+            // Binary FPMJ or proprietary blob: replay exact 1:1 raw bytes
+            out_body = std::move(raw_bin);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+private:
+    SecureTransportCaptureManager() = default;
+
+    static constexpr size_t kMaxStreamBufferBytes = 4 * 1024 * 1024;
+
+    static void InjectSandboxQuotaIntoCapturedJson(json& doc) {
+        auto prof = sandbox::db::SandboxDatabase::Instance().HandleGetFullProfile();
+        int64_t coins = prof["wallet"].value("coins", 50000000LL);
+        int64_t gems  = prof["wallet"].value("gems", 500000LL);
+
+        if (doc.contains("Extra") && doc["Extra"].is_object()) {
+            doc["Extra"]["Coins"] = std::max<int64_t>(doc["Extra"].value("Coins", 0LL), coins);
+            doc["Extra"]["Gems"]  = std::max<int64_t>(doc["Extra"].value("Gems", 0LL), gems);
+        }
+        if (doc.contains("Coins") && doc["Coins"].is_number_integer()) {
+            doc["Coins"] = std::max<int64_t>(doc["Coins"].get<int64_t>(), coins);
+        }
+        if (doc.contains("Gems") && doc["Gems"].is_number_integer()) {
+            doc["Gems"] = std::max<int64_t>(doc["Gems"].get<int64_t>(), gems);
+        }
+        if (doc.contains("coins") && doc["coins"].is_number_integer()) {
+            doc["coins"] = std::max<int64_t>(doc["coins"].get<int64_t>(), coins);
+        }
+        if (doc.contains("gems") && doc["gems"].is_number_integer()) {
+            doc["gems"] = std::max<int64_t>(doc["gems"].get<int64_t>(), gems);
+        }
+    }
+
+    static bool ParseHeaderMap(const std::string& header_block,
+                               std::string& out_start_line,
+                               std::map<std::string, std::string>& out_headers) {
+        size_t line_end = header_block.find("\r\n");
+        if (line_end == std::string::npos) return false;
+        out_start_line = header_block.substr(0, line_end);
+        out_headers.clear();
+
+        size_t cur = line_end + 2;
+        while (cur < header_block.size()) {
+            size_t next = header_block.find("\r\n", cur);
+            std::string line = (next == std::string::npos)
+                                   ? header_block.substr(cur)
+                                   : header_block.substr(cur, next - cur);
+            auto colon = line.find(':');
+            if (colon != std::string::npos && colon > 0) {
+                std::string k = codec::TrimCopy(line.substr(0, colon));
+                std::string v = codec::TrimCopy(line.substr(colon + 1));
+                out_headers[k] = v;
+            }
+            if (next == std::string::npos) break;
+            cur = next + 2;
+        }
+        return true;
+    }
+
+    static bool TryDecodeChunkedBody(const std::string& buf,
+                                     size_t body_offset,
+                                     std::string& out_unchunked,
+                                     size_t& out_total_consumed) {
+        size_t pos = body_offset;
+        std::string decoded;
+        while (true) {
+            size_t crlf = buf.find("\r\n", pos);
+            if (crlf == std::string::npos) return false;
+            std::string size_line = buf.substr(pos, crlf - pos);
+            auto semi = size_line.find(';');
+            if (semi != std::string::npos) size_line = size_line.substr(0, semi);
+            size_line = codec::TrimCopy(size_line);
+            if (size_line.empty()) return false;
+
+            char* endptr = nullptr;
+            unsigned long chunk_size = std::strtoul(size_line.c_str(), &endptr, 16);
+            if (endptr == size_line.c_str() || chunk_size > kMaxStreamBufferBytes) return false;
+
+            pos = crlf + 2;
+            if (chunk_size == 0) {
+                // Consume trailer headers ending with empty \r\n (or immediate \r\n)
+                if (pos + 2 <= buf.size() && buf.compare(pos, 2, "\r\n") == 0) {
+                    out_total_consumed = pos + 2;
+                    out_unchunked = std::move(decoded);
+                    return true;
+                }
+                size_t trailer_end = buf.find("\r\n\r\n", pos);
+                if (trailer_end != std::string::npos) {
+                    out_total_consumed = trailer_end + 4;
+                    out_unchunked = std::move(decoded);
+                    return true;
+                }
+                return false;
+            }
+
+            if (pos + chunk_size + 2 > buf.size()) return false;
+            decoded.append(buf, pos, chunk_size);
+            pos += chunk_size;
+            if (buf.compare(pos, 2, "\r\n") != 0) return false;
+            pos += 2;
+        }
+    }
+
+    static bool TryConsumeHttpRequest(std::string& buf, ParsedHttpRequest& out_req) {
+        size_t hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) return false;
+
+        std::string start_line;
+        std::map<std::string, std::string> hdrs;
+        if (!ParseHeaderMap(buf.substr(0, hdr_end), start_line, hdrs)) {
+            buf.erase(0, hdr_end + 4);
+            return false;
+        }
+
+        size_t sp1 = start_line.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? start_line.find(' ', sp1 + 1) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            buf.erase(0, hdr_end + 4);
+            return false;
+        }
+
+        std::string method = start_line.substr(0, sp1);
+        std::string uri    = start_line.substr(sp1 + 1, sp2 - sp1 - 1);
+        size_t body_start  = hdr_end + 4;
+
+        std::string te = codec::ToLowerCopy(codec::FindHeaderCaseInsensitive(hdrs, "transfer-encoding"));
+        std::string cl = codec::FindHeaderCaseInsensitive(hdrs, "content-length");
+
+        std::string body;
+        size_t consumed = body_start;
+        if (te.find("chunked") != std::string::npos) {
+            if (!TryDecodeChunkedBody(buf, body_start, body, consumed)) return false;
+        } else if (!cl.empty()) {
+            long long content_len = std::atoll(cl.c_str());
+            if (content_len < 0) content_len = 0;
+            size_t ulen = static_cast<size_t>(content_len);
+            if (body_start + ulen > buf.size()) return false;
+            body = buf.substr(body_start, ulen);
+            consumed = body_start + ulen;
+        }
+
+        out_req.method   = std::move(method);
+        out_req.uri      = std::move(uri);
+        out_req.host     = codec::FindHeaderCaseInsensitive(hdrs, "host");
+        out_req.headers  = std::move(hdrs);
+        out_req.raw_body = std::move(body);
+        buf.erase(0, consumed);
+        return true;
+    }
+
+    static bool TryConsumeHttpResponse(std::string& buf, ParsedHttpResponse& out_resp) {
+        size_t hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) return false;
+
+        std::string start_line;
+        std::map<std::string, std::string> hdrs;
+        if (!ParseHeaderMap(buf.substr(0, hdr_end), start_line, hdrs)) {
+            buf.erase(0, hdr_end + 4);
+            return false;
+        }
+        if (start_line.rfind("HTTP/", 0) != 0) {
+            buf.erase(0, hdr_end + 4);
+            return false;
+        }
+
+        int status_code = 200;
+        size_t sp = start_line.find(' ');
+        if (sp != std::string::npos) {
+            status_code = std::atoi(start_line.c_str() + sp + 1);
+        }
+
+        size_t body_start = hdr_end + 4;
+        std::string te = codec::ToLowerCopy(codec::FindHeaderCaseInsensitive(hdrs, "transfer-encoding"));
+        std::string cl = codec::FindHeaderCaseInsensitive(hdrs, "content-length");
+
+        std::string body;
+        size_t consumed = body_start;
+        if (te.find("chunked") != std::string::npos) {
+            if (!TryDecodeChunkedBody(buf, body_start, body, consumed)) return false;
+        } else if (!cl.empty()) {
+            long long content_len = std::atoll(cl.c_str());
+            if (content_len < 0) content_len = 0;
+            size_t ulen = static_cast<size_t>(content_len);
+            if (body_start + ulen > buf.size()) return false;
+            body = buf.substr(body_start, ulen);
+            consumed = body_start + ulen;
+        } else if (status_code == 204 || status_code == 304) {
+            consumed = body_start;
+        } else {
+            // Connection: close response without Content-Length; wait for SSLClose
+            return false;
+        }
+
+        out_resp.status_code = status_code;
+        out_resp.headers     = std::move(hdrs);
+        out_resp.raw_body    = std::move(body);
+        buf.erase(0, consumed);
+        return true;
+    }
+
+    static bool TryFlushConnectionCloseResponse(std::string& buf, ParsedHttpResponse& out_resp) {
+        size_t hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end == std::string::npos) return false;
+        std::string start_line;
+        std::map<std::string, std::string> hdrs;
+        if (!ParseHeaderMap(buf.substr(0, hdr_end), start_line, hdrs)) return false;
+        if (start_line.rfind("HTTP/", 0) != 0) return false;
+
+        int status_code = 200;
+        size_t sp = start_line.find(' ');
+        if (sp != std::string::npos) status_code = std::atoi(start_line.c_str() + sp + 1);
+
+        out_resp.status_code = status_code;
+        out_resp.headers     = std::move(hdrs);
+        out_resp.raw_body    = buf.substr(hdr_end + 4);
+        buf.clear();
+        return true;
+    }
+
+    void PersistCapturedPair(const std::string& peer_domain,
+                             const ParsedHttpRequest& req,
+                             const ParsedHttpResponse& resp) noexcept {
+        try {
+            std::string decoded_req, req_comp;
+            codec::DecodeCompressedBody(req.raw_body, req.headers, decoded_req, req_comp);
+
+            std::string decoded_resp, resp_comp;
+            codec::DecodeCompressedBody(resp.raw_body, resp.headers, decoded_resp, resp_comp);
+
+            std::string saved_rel;
+            std::string cap_dir = SandboxConfigManager::Instance().GetCapturesDir();
+            if (!cap_dir.empty() && !decoded_resp.empty() && resp.status_code >= 200 && resp.status_code < 400) {
+                std::string stem = codec::SanitizeUriForCaptureFilename(req.uri);
+                std::string bin_path  = cap_dir + "/" + stem + ".bin";
+                std::string meta_path = cap_dir + "/" + stem + ".meta.json";
+
+                {
+                    std::lock_guard<std::mutex> flk(file_mtx_);
+                    FILE* bfp = std::fopen(bin_path.c_str(), "wb");
+                    if (bfp != nullptr) {
+                        std::fwrite(decoded_resp.data(), 1, decoded_resp.size(), bfp);
+                        std::fflush(bfp);
+                        std::fclose(bfp);
+                    }
+
+                    std::string ct = codec::FindHeaderCaseInsensitive(resp.headers, "content-type");
+                    if (ct.empty()) ct = "application/octet-stream";
+
+                    json hdrs_j = json::object();
+                    for (const auto& kv : resp.headers) {
+                        hdrs_j[codec::SanitizeUtf8(kv.first)] = codec::SanitizeUtf8(kv.second);
+                    }
+
+                    bool is_fpmj = (decoded_resp.size() >= 4 && decoded_resp.compare(0, 4, "FPMJ") == 0);
+                    bool is_json = false;
+                    if (codec::IsValidUtf8(decoded_resp)) {
+                        json probe = json::parse(decoded_resp, nullptr, false);
+                        is_json = !probe.is_discarded();
+                    }
+
+                    json meta = {
+                        {"method", codec::SanitizeUtf8(req.method)},
+                        {"host", codec::SanitizeUtf8(peer_domain.empty() ? req.host : peer_domain)},
+                        {"uri", codec::SanitizeUtf8(req.uri)},
+                        {"status_code", resp.status_code},
+                        {"content_type", codec::SanitizeUtf8(ct)},
+                        {"decoded_body_bytes", decoded_resp.size()},
+                        {"wire_compression", resp_comp},
+                        {"is_fpmj", is_fpmj},
+                        {"is_json", is_json},
+                        {"response_headers", hdrs_j}
+                    };
+                    std::string mstr = meta.dump(2) + "\n";
+                    FILE* mfp = std::fopen(meta_path.c_str(), "wb");
+                    if (mfp != nullptr) {
+                        std::fwrite(mstr.data(), 1, mstr.size(), mfp);
+                        std::fflush(mfp);
+                        std::fclose(mfp);
+                    }
+                }
+                saved_rel = "captures/" + stem + ".bin";
+            }
+
+            TrafficLogger::Instance().RecordSecureTransportPair(
+                peer_domain.empty() ? req.host : peer_domain,
+                req.method, req.uri, req.headers, decoded_req, req_comp,
+                resp.status_code, resp.headers, decoded_resp, resp_comp,
+                saved_rel);
+        } catch (...) {
+        }
+    }
+
+    mutable std::mutex mtx_;
+    std::mutex file_mtx_;
+    std::unordered_map<uintptr_t, ConnectionStream> streams_;
+};
+
+// ==================== Local Sandbox Router & Loopback HTTP Server ====================
 
 class SandboxRouter {
 public:
@@ -988,7 +1684,6 @@ public:
         try {
             codec::DecodeCompressedBody(ctx.body, ctx.headers, decoded_body, compression_tag);
 
-            // Safety guard if a static media request ever reaches the loopback server directly
             if (SandboxConfigManager::IsStaticMediaPath(codec::ToLowerCopy(ctx.raw_path))) {
                 TrafficLogger::Instance().RecordRequest(ctx, decoded_body, compression_tag, ctx.raw_path, false);
                 return {404, "application/octet-stream", "", false};
@@ -997,7 +1692,7 @@ public:
             auto& cfg = SandboxConfigManager::Instance();
             auto& db  = sandbox::db::SandboxDatabase::Instance();
 
-            // 0. Hot-editable custom static response overrides from sandbox_config.json
+            // 0. Hot-editable static overrides in sandbox_config.json
             auto static_override = cfg.MatchCustomStaticResponse(ctx.raw_path);
             if (static_override.found) {
                 TrafficLogger::Instance().RecordRequest(
@@ -1013,8 +1708,16 @@ public:
                 return {200, "text/plain; charset=utf-8", "OK\n", true};
             }
 
-            // 2. Asset Delivery Manifest Gateway: GET|POST /AssetDelivery
+            // 2. Asset Delivery Manifest Gateway
             if (canonical == "/AssetDelivery") {
+                int cap_status = 200;
+                std::string cap_ct, cap_body;
+                if (SecureTransportCaptureManager::Instance().TryLoadReplayTemplate(
+                        ctx.raw_path, cap_status, cap_ct, cap_body)) {
+                    TrafficLogger::Instance().RecordRequest(
+                        ctx, decoded_body, compression_tag, "replay:" + canonical, true);
+                    return {cap_status, cap_ct, cap_body, true};
+                }
                 json manifest = {
                     {"code", 0},
                     {"status", "ok"},
@@ -1030,14 +1733,27 @@ public:
                         manifest.dump(-1, ' ', false, json::error_handler_t::replace), true};
             }
 
+            // 3. Core DLS27 Frontline RPC Gateway: replay captured FPMJ/JSON template first, else state machine
+            if (canonical == "/internal/dls_frontline") {
+                int cap_status = 200;
+                std::string cap_ct, cap_body;
+                if (SecureTransportCaptureManager::Instance().TryLoadReplayTemplate(
+                        ctx.raw_path, cap_status, cap_ct, cap_body)) {
+                    TrafficLogger::Instance().RecordRequest(
+                        ctx, decoded_body, compression_tag, "capture_replay:" + ctx.raw_path, true);
+                    return {cap_status, cap_ct, cap_body, true};
+                }
+                json req_json = codec::ParseRequestBodyToJson(decoded_body, ctx.headers);
+                json resp = db.HandleDLSFrontlineAction(ctx.raw_path, ctx.query, req_json);
+                TrafficLogger::Instance().RecordRequest(ctx, decoded_body, compression_tag, canonical, true);
+                return {200, "application/json; charset=utf-8",
+                        resp.dump(-1, ' ', false, json::error_handler_t::replace), true};
+            }
+
             json req_json = codec::ParseRequestBodyToJson(decoded_body, ctx.headers);
             json resp;
 
-            // 3. Core DLS27 Frontline RPC Gateway: /DLS_Frontline_*
-            if (canonical == "/internal/dls_frontline") {
-                resp = db.HandleDLSFrontlineAction(ctx.raw_path, ctx.query, req_json);
-            } else if (canonical == "/internal/iap_validation") {
-                // 4. IAP Receipt Validation Stage: /IAPValidationStage/lambdastart_*
+            if (canonical == "/internal/iap_validation") {
                 resp = db.HandleIAPValidation(ctx.raw_path, req_json);
             } else if (canonical == "/api/v1/boot/handshake") {
                 resp = db.HandleBootHandshake(req_json);
@@ -1073,6 +1789,14 @@ public:
             } else if (canonical == "/api/v1/qa/preset/import") {
                 db.ImportCustomCareerPreset(cfg.GetCustomPresetPath(), resp);
             } else {
+                int cap_status = 200;
+                std::string cap_ct, cap_body;
+                if (SecureTransportCaptureManager::Instance().TryLoadReplayTemplate(
+                        ctx.raw_path, cap_status, cap_ct, cap_body)) {
+                    TrafficLogger::Instance().RecordRequest(
+                        ctx, decoded_body, compression_tag, "capture_replay:" + ctx.raw_path, true);
+                    return {cap_status, cap_ct, cap_body, true};
+                }
                 matched = false;
                 resp = cfg.BuildUnmatchedFallbackResponse(ctx.raw_path, ctx.method, db.CurrentRevision());
             }

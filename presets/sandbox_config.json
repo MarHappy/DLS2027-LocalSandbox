@@ -1,26 +1,28 @@
 {
-  "config_version": "2027.1.1",
+  "config_version": "2027.2.0",
   "generated_for_bundle_id": "com.firsttouch.dls7",
   "generated_for_version": "27.040 (1)",
   "sandbox_enabled": true,
+  "sandbox_mode": "passthrough_capture",
   "network_interception": {
     "intercept_all_non_apple_hosts": false,
     "beacon_loopback_ip": "127.0.0.77",
     "target_domains": [
       "api.ftpub.net",
-      "dls7.cf.api.ftpub.net",
-      "dls7.ftpcf.net"
+      "dls7.cf.api.ftpub.net"
     ],
-    "path_scoped_domains": {
-      "dls7.cf.cdn.ftpub.net": [
-        "/dls7/DeviceOnlineCheck.txt"
-      ]
-    },
+    "capture_domains": [
+      "ftpub.net",
+      "ftpcf.net"
+    ],
+    "path_scoped_domains": {},
     "bypass_domains": [
       "apple.com",
       "icloud.com",
       "mzstatic.com",
       "cdn-apple.com",
+      "dls7.ftpcf.net",
+      "dls7.cf.cdn.ftpub.net",
       "ftgdls7.b-cdn.net",
       "ftgdls7.cachefly.net",
       "d2rgopxhbo2gka.cloudfront.net",
@@ -70,7 +72,7 @@
     "enabled": true,
     "log_all_requests": true,
     "log_unmatched_requests": true,
-    "max_payload_capture_bytes": 16384,
+    "max_payload_capture_bytes": 32768,
     "relative_log_path": "logs/traffic_capture.jsonl"
   },
   "route_aliases": {

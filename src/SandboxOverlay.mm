@@ -1,6 +1,7 @@
 // SandboxOverlay.mm
-// Landscape/Portrait Safe UIKit QA Overlay Console with Custom Career Preset Loader,
-// Resource Ledger Refill, Dynamic Config Hot-Reload, and Files.app DB Snapshot Backup.
+// Landscape/Portrait Safe UIKit QA Overlay Console with Dual-Mode Hot Switch
+// (PASSTHROUGH_CAPTURE <-> LOCAL_SANDBOX), Native GameSave Extractor/Restorer,
+// Custom Career Preset Loader, Resource Ledger Refill, and SQLite Snapshot Backup.
 
 #import "SandboxOverlay.h"
 #include "SandboxDatabase.hpp"
@@ -30,6 +31,7 @@
 @property (nonatomic, strong) UIVisualEffectView *panelContainer;
 @property (nonatomic, strong) UILabel *metricsLabel;
 @property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIButton *modeToggleButton;
 @end
 
 @implementation SandboxOverlayManager
@@ -101,31 +103,45 @@
 
 - (void)clampPanelInsideScreen {
     CGRect bounds = self.overlayWindow.bounds;
-    CGFloat w = MIN(400.0, bounds.size.width - 32.0);
-    CGFloat h = MIN(315.0, bounds.size.height - 32.0);
+    CGFloat w = MIN(420.0, bounds.size.width - 28.0);
+    CGFloat h = MIN(345.0, bounds.size.height - 28.0);
     CGRect frame = self.panelContainer.frame;
     frame.size = CGSizeMake(w, h);
-    if (frame.origin.x < 16.0 || frame.origin.x + w > bounds.size.width - 16.0) {
-        frame.origin.x = 24.0;
+    if (frame.origin.x < 14.0 || frame.origin.x + w > bounds.size.width - 14.0) {
+        frame.origin.x = 20.0;
     }
-    if (frame.origin.y < 16.0 || frame.origin.y + h > bounds.size.height - 16.0) {
-        frame.origin.y = 24.0;
+    if (frame.origin.y < 14.0 || frame.origin.y + h > bounds.size.height - 14.0) {
+        frame.origin.y = 20.0;
     }
     self.panelContainer.frame = frame;
 }
 
 - (void)refreshMetricsHeader {
+    auto mode = sandbox::server::SandboxConfigManager::Instance().GetSandboxMode();
+    BOOL isLocal = (mode == sandbox::server::SandboxMode::kLocalSandbox);
+    NSString *modeBadge = isLocal ? @"LOCAL_SANDBOX" : @"PASSTHROUGH_CAPTURE";
+
+    uint64_t st_pairs = sandbox::server::TrafficLogger::Instance().SecureTransportPairs();
+    size_t cap_tpls   = sandbox::server::SecureTransportCaptureManager::Instance().CountSavedTemplates();
+
     auto prof = sandbox::db::SandboxDatabase::Instance().HandleGetFullProfile();
     int64_t rev   = prof["account"].value("revision", 1LL);
     int64_t coins = prof["wallet"].value("coins", 0LL);
     int64_t gems  = prof["wallet"].value("gems", 0LL);
-    int div       = prof["career"].value("division_tier", 1);
-    uint64_t total_req = sandbox::server::TrafficLogger::Instance().TotalRequests();
-    uint64_t unm_req   = sandbox::server::TrafficLogger::Instance().UnmatchedRequests();
 
     self.metricsLabel.text = [NSString stringWithFormat:
-        @"Rev:%lld | Div:%d | Coins:%lld | Gems:%lld | Req:%llu (Unmatched:%llu)",
-        rev, div, coins, gems, total_req, unm_req];
+        @"MODE: %@ | ST_Pairs:%llu | Tpl:%zu | Rev:%lld | C:%lld G:%lld",
+        modeBadge, st_pairs, cap_tpls, rev, coins, gems];
+
+    if (self.modeToggleButton) {
+        if (isLocal) {
+            self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.84 green:0.42 blue:0.12 alpha:0.92];
+            [self.modeToggleButton setTitle:@"切换模式: 当前[本地沙盒] -> 切回透传抓包" forState:UIControlStateNormal];
+        } else {
+            self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
+            [self.modeToggleButton setTitle:@"切换模式: 当前[透传抓包] -> 切至本地沙盒" forState:UIControlStateNormal];
+        }
+    }
 }
 
 - (void)ensureOverlayWindowWithScene:(UIWindowScene *)scene {
@@ -145,7 +161,7 @@
 
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     self.panelContainer = [[UIVisualEffectView alloc] initWithEffect:blur];
-    self.panelContainer.frame = CGRectMake(24.0, 28.0, 390.0, 310.0);
+    self.panelContainer.frame = CGRectMake(20.0, 24.0, 410.0, 340.0);
     self.panelContainer.layer.cornerRadius = 14.0;
     self.panelContainer.layer.masksToBounds = YES;
     self.panelContainer.layer.borderWidth = 1.0;
@@ -155,39 +171,49 @@
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onDragPanel:)];
     [self.panelContainer addGestureRecognizer:pan];
 
-    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 360.0, 20.0)];
-    titleLabel.text = @"DLS2027 Offline QA Sandbox Console (arm64)";
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
+    titleLabel.text = @"DLS27 Dual-Mode QA Console (SecureTransport arm64)";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
 
-    self.metricsLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 31.0, 362.0, 16.0)];
-    self.metricsLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightMedium];
+    self.metricsLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 31.0, 382.0, 16.0)];
+    self.metricsLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.2 weight:UIFontWeightMedium];
     self.metricsLabel.textColor = [UIColor colorWithRed:0.42 green:0.95 blue:0.66 alpha:1.0];
-    self.metricsLabel.text = @"Sandbox Engine Online";
+    self.metricsLabel.adjustsFontSizeToFitWidth = YES;
+    self.metricsLabel.minimumScaleFactor = 0.75;
+    self.metricsLabel.text = @"MODE: PASSTHROUGH_CAPTURE";
     [self.panelContainer.contentView addSubview:self.metricsLabel];
 
-    self.toastLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 48.0, 362.0, 16.0)];
+    self.toastLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 48.0, 382.0, 16.0)];
     self.toastLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
     self.toastLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.42 alpha:1.0];
+    self.toastLabel.adjustsFontSizeToFitWidth = YES;
+    self.toastLabel.minimumScaleFactor = 0.75;
     self.toastLabel.text = @"3-Finger Double-Tap anywhere to show/hide";
     [self.panelContainer.contentView addSubview:self.toastLabel];
 
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 68.0, 390.0, 238.0)];
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 68.0, 410.0, 268.0)];
     scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     scroll.showsVerticalScrollIndicator = YES;
 
     NSArray<NSString *> *btnTitles = @[
-        @"1. 补满全量货币与教练道具配额 (Ledger Refill)",
-        @"2. 加载自定义阵容预设 (presets/custom_career_preset.json)",
-        @"3. 全队满体能消伤停 + 强制刷新转会市场",
-        @"4. 热重载域名与路由配置 (sandbox_config.json)",
-        @"5. 导出当前 SQLite 存档快照至「文件」Exports/",
-        @"6. 从「文件」Imports/ 热导入外部 SQLite 存档",
+        @"切换模式：透传抓包进游戏 <-> 本地沙盒接管",
+        @"提取游戏原生存档 (RemoteProfile.dat / LocalSave.dat / dlsconfig.dat)",
+        @"从 GameSaves/Restore/ 写回覆盖游戏原生存档",
+        @"补满本地沙盒货币与教练道具配额 (Ledger Refill)",
+        @"加载自定义阵容预设 (presets/custom_career_preset.json)",
+        @"全队满体能消伤停 + 强制刷新转会市场",
+        @"热重载配置 (sandbox_config.json)",
+        @"导出 SQLite 存档快照至 Exports/",
+        @"从 Imports/ 热导入外部 SQLite 存档",
         @"关闭悬浮控制台"
     ];
 
-    SEL actions[7] = {
+    SEL actions[10] = {
+        @selector(actionToggleSandboxMode),
+        @selector(actionExtractNativeGameSaves),
+        @selector(actionRestoreNativeGameSaves),
         @selector(actionRefillResources),
         @selector(actionImportCustomPreset),
         @selector(actionHealAndRefreshMarket),
@@ -200,11 +226,14 @@
     CGFloat curY = 4.0;
     for (NSUInteger i = 0; i < btnTitles.count; ++i) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(14.0, curY, 360.0, 34.0);
+        btn.frame = CGRectMake(14.0, curY, 382.0, 34.0);
         btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        if (i == 1) {
-            btn.backgroundColor = [UIColor colorWithRed:0.14 green:0.60 blue:0.42 alpha:0.90];
-        } else if (i == 6) {
+        if (i == 0) {
+            self.modeToggleButton = btn;
+            btn.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
+        } else if (i == 1 || i == 2) {
+            btn.backgroundColor = [UIColor colorWithRed:0.42 green:0.32 blue:0.78 alpha:0.90];
+        } else if (i == 9) {
             btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
         } else {
             btn.backgroundColor = [UIColor colorWithRed:0.15 green:0.46 blue:0.90 alpha:0.88];
@@ -212,17 +241,20 @@
         btn.layer.cornerRadius = 8.0;
         [btn setTitle:btnTitles[i] forState:UIControlStateNormal];
         [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        btn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        btn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+        btn.titleLabel.minimumScaleFactor = 0.8;
         [btn addTarget:self action:actions[i] forControlEvents:UIControlEventTouchUpInside];
         [scroll addSubview:btn];
         curY += 40.0;
     }
-    scroll.contentSize = CGSizeMake(360.0, curY + 8.0);
+    scroll.contentSize = CGSizeMake(382.0, curY + 10.0);
     [self.panelContainer.contentView addSubview:scroll];
 
     [rootVC.view addSubview:self.panelContainer];
     self.overlayWindow.interactivePanel = self.panelContainer;
     self.overlayWindow.hidden = YES;
+    [self refreshMetricsHeader];
 }
 
 - (void)onDragPanel:(UIPanGestureRecognizer *)pan {
@@ -230,6 +262,151 @@
     self.panelContainer.center = CGPointMake(self.panelContainer.center.x + delta.x,
                                              self.panelContainer.center.y + delta.y);
     [pan setTranslation:CGPointZero inView:self.overlayWindow];
+}
+
+- (void)actionToggleSandboxMode {
+    std::string newMode, msg;
+    sandbox::server::SandboxConfigManager::Instance().ToggleSandboxModeAndPersist(newMode, msg);
+    [self refreshMetricsHeader];
+    self.toastLabel.text = [NSString stringWithFormat:@"已切换至 [%s] 并持久化至 sandbox_config.json", newMode.c_str()];
+}
+
++ (BOOL)isNativeSaveFilename:(NSString *)fileName {
+    NSString *lower = fileName.lowercaseString;
+    if ([lower hasSuffix:@".dat"] || [lower hasSuffix:@".json"] || [lower hasSuffix:@".bin"]) {
+        return YES;
+    }
+    return NO;
+}
+
+- (void)actionExtractNativeGameSaves {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *appSupDir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *localSandboxPrefix = [docsDir stringByAppendingPathComponent:@"LocalSandbox"];
+
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *stamp = [fmt stringFromDate:[NSDate date]];
+    NSString *outRoot = [[docsDir stringByAppendingPathComponent:@"LocalSandbox/GameSaves"]
+                         stringByAppendingPathComponent:stamp];
+    [fm createDirectoryAtPath:outRoot withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSMutableArray<NSDictionary *> *manifestEntries = [NSMutableArray array];
+    NSUInteger copiedCount = 0;
+
+    NSArray<NSDictionary *> *scanRoots = @[
+        @{@"label": @"Documents", @"path": docsDir ?: @""},
+        @{@"label": @"Library_Application_Support", @"path": appSupDir ?: @""}
+    ];
+
+    for (NSDictionary *rootInfo in scanRoots) {
+        NSString *label = rootInfo[@"label"];
+        NSString *basePath = rootInfo[@"path"];
+        if (basePath.length == 0 || ![fm fileExistsAtPath:basePath]) continue;
+
+        NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:basePath];
+        NSString *relPath = nil;
+        while ((relPath = [enumerator nextObject]) != nil) {
+            NSString *fullSrc = [basePath stringByAppendingPathComponent:relPath];
+            if ([fullSrc hasPrefix:localSandboxPrefix]) {
+                [enumerator skipDescendants];
+                continue;
+            }
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:fullSrc isDirectory:&isDir] || isDir) continue;
+            if (![SandboxOverlayManager isNativeSaveFilename:fullSrc.lastPathComponent]) continue;
+
+            NSString *destFile = [[outRoot stringByAppendingPathComponent:label]
+                                  stringByAppendingPathComponent:relPath];
+            [fm createDirectoryAtPath:destFile.stringByDeletingLastPathComponent
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:nil];
+            [fm removeItemAtPath:destFile error:nil];
+            if ([fm copyItemAtPath:fullSrc toPath:destFile error:nil]) {
+                NSDictionary *attrs = [fm attributesOfItemAtPath:destFile error:nil];
+                [manifestEntries addObject:@{
+                    @"root": label,
+                    @"relative_path": relPath,
+                    @"size_bytes": attrs[NSFileSize] ?: @0
+                }];
+                copiedCount++;
+            }
+        }
+    }
+
+    NSDictionary *manifest = @{
+        @"extracted_at": stamp,
+        @"file_count": @(copiedCount),
+        @"files": manifestEntries
+    };
+    NSData *mData = [NSJSONSerialization dataWithJSONObject:manifest options:NSJSONWritingPrettyPrinted error:nil];
+    if (mData) {
+        [mData writeToFile:[outRoot stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
+    }
+
+    self.toastLabel.text = [NSString stringWithFormat:@"已提取 %lu 个原生存档 -> GameSaves/%@/",
+                            (unsigned long)copiedCount, stamp];
+}
+
+- (void)actionRestoreNativeGameSaves {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *appSupDir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *restoreDir = [docsDir stringByAppendingPathComponent:@"LocalSandbox/GameSaves/Restore"];
+    [fm createDirectoryAtPath:restoreDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:restoreDir];
+    NSString *relPath = nil;
+    NSUInteger restoredCount = 0;
+
+    while ((relPath = [enumerator nextObject]) != nil) {
+        NSString *srcFile = [restoreDir stringByAppendingPathComponent:relPath];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:srcFile isDirectory:&isDir] || isDir) continue;
+        NSString *fileName = srcFile.lastPathComponent;
+        if ([fileName isEqualToString:@"manifest.json"] || [fileName hasPrefix:@"."]) continue;
+        if (![SandboxOverlayManager isNativeSaveFilename:fileName]) continue;
+
+        NSString *targetPath = nil;
+        if ([relPath hasPrefix:@"Documents/"]) {
+            targetPath = [docsDir stringByAppendingPathComponent:[relPath substringFromIndex:10]];
+        } else if ([relPath hasPrefix:@"Library_Application_Support/"] && appSupDir.length > 0) {
+            targetPath = [appSupDir stringByAppendingPathComponent:[relPath substringFromIndex:28]];
+        } else {
+            // Flat filename mapping: config & AssetPack files go to Application Support, profile saves to Documents
+            NSString *lower = fileName.lowercaseString;
+            if (([lower isEqualToString:@"dlsconfig.dat"] || [lower isEqualToString:@"assetpack_config.dat"]) &&
+                appSupDir.length > 0) {
+                targetPath = [appSupDir stringByAppendingPathComponent:fileName];
+            } else if (appSupDir.length > 0 &&
+                       [fm fileExistsAtPath:[appSupDir stringByAppendingPathComponent:fileName]] &&
+                       ![fm fileExistsAtPath:[docsDir stringByAppendingPathComponent:fileName]]) {
+                targetPath = [appSupDir stringByAppendingPathComponent:fileName];
+            } else {
+                targetPath = [docsDir stringByAppendingPathComponent:fileName];
+            }
+        }
+
+        if (targetPath.length > 0) {
+            [fm createDirectoryAtPath:targetPath.stringByDeletingLastPathComponent
+          withIntermediateDirectories:YES
+                           attributes:nil
+                                error:nil];
+            [fm removeItemAtPath:targetPath error:nil];
+            if ([fm copyItemAtPath:srcFile toPath:targetPath error:nil]) {
+                restoredCount++;
+            }
+        }
+    }
+
+    if (restoredCount == 0) {
+        self.toastLabel.text = @"请先将 .dat/.json 放入 文件App -> LocalSandbox/GameSaves/Restore/";
+    } else {
+        self.toastLabel.text = [NSString stringWithFormat:@"已写回覆盖 %lu 个原生存档（杀后台重启生效）",
+                                (unsigned long)restoredCount];
+    }
 }
 
 - (void)actionRefillResources {

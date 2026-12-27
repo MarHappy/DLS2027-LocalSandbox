@@ -574,25 +574,29 @@ def is_ad_or_static_cdn_host(host: str) -> bool:
 def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
     surface = report.get("discovered_network_surface", {})
     discovered_domains = surface.get("candidate_domains", [])
-    discovered_urls = surface.get("discovered_urls", [])
 
     target_domains: List[str] = []
-    path_scoped_domains: Dict[str, List[str]] = {}
+    capture_domains: List[str] = ["ftpub.net", "ftpcf.net"]
     bypass_domains: List[str] = [
         "apple.com",
         "icloud.com",
         "mzstatic.com",
         "cdn-apple.com",
+        "dls7.ftpcf.net",
+        "dls7.cf.cdn.ftpub.net",
         "ftgdls7.b-cdn.net",
         "ftgdls7.cachefly.net",
         "d2rgopxhbo2gka.cloudfront.net",
     ]
 
-    # Classify discovered hosts cleanly: core API/AssetDelivery vs path-scoped CDN vs ad/CDN bypass
+    # Classify discovered hosts cleanly:
+    # - Public ODR/CDN hosts (dls7.ftpcf.net, dls7.cf.cdn.ftpub.net) & ad SDKs -> bypass_domains
+    # - First-party API / IAP gateways (dls7.cf.api.ftpub.net, api.ftpub.net) -> target_domains
     for d in discovered_domains:
         dl = d.lower()
-        if dl == "dls7.cf.cdn.ftpub.net" or ".cdn.ftpub.net" in dl:
-            path_scoped_domains[dl] = ["/dls7/DeviceOnlineCheck.txt"]
+        if dl in ("dls7.ftpcf.net", "dls7.cf.cdn.ftpub.net") or ".cdn.ftpub.net" in dl:
+            if dl not in bypass_domains:
+                bypass_domains.append(dl)
         elif is_ad_or_static_cdn_host(dl):
             if dl not in bypass_domains:
                 bypass_domains.append(dl)
@@ -600,17 +604,9 @@ def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
             if dl not in target_domains:
                 target_domains.append(dl)
 
-    for core_host in ("dls7.cf.api.ftpub.net", "api.ftpub.net", "dls7.ftpcf.net"):
+    for core_host in ("dls7.cf.api.ftpub.net", "api.ftpub.net"):
         if core_host not in target_domains:
             target_domains.append(core_host)
-
-    # Ensure DeviceOnlineCheck host is always scoped if present in URLs
-    for u in discovered_urls:
-        if "DeviceOnlineCheck.txt" in u and "dls7.cf.cdn.ftpub.net" in u:
-            path_scoped_domains.setdefault("dls7.cf.cdn.ftpub.net", ["/dls7/DeviceOnlineCheck.txt"])
-
-    if not path_scoped_domains:
-        path_scoped_domains["dls7.cf.cdn.ftpub.net"] = ["/dls7/DeviceOnlineCheck.txt"]
 
     default_aliases = {
         "/DLS_Frontline_*": "/internal/dls_frontline",
@@ -621,7 +617,6 @@ def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
 
     for src_r, dst_r in surface.get("recommended_route_aliases", {}).items():
         if "%" in src_r:
-            # Convert printf format templates like /DLS_Frontline_%i%s -> /DLS_Frontline_*
             prefix = src_r.split("%", 1)[0]
             if prefix:
                 default_aliases[prefix + "*"] = dst_r
@@ -630,22 +625,24 @@ def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
 
     meta = report.get("bundle_metadata", {})
     return {
-        "config_version": "2027.1.1",
+        "config_version": "2027.2.0",
         "generated_for_bundle_id": meta.get("bundle_identifier", ""),
         "generated_for_version": f"{meta.get('short_version', '')} ({meta.get('build_version', '')})",
         "sandbox_enabled": True,
+        "sandbox_mode": "passthrough_capture",
         "network_interception": {
             "intercept_all_non_apple_hosts": False,
             "beacon_loopback_ip": "127.0.0.77",
             "target_domains": target_domains,
-            "path_scoped_domains": path_scoped_domains,
+            "capture_domains": capture_domains,
+            "path_scoped_domains": {},
             "bypass_domains": bypass_domains,
         },
         "traffic_logger": {
             "enabled": True,
             "log_all_requests": True,
             "log_unmatched_requests": True,
-            "max_payload_capture_bytes": 16384,
+            "max_payload_capture_bytes": 32768,
             "relative_log_path": "logs/traffic_capture.jsonl",
         },
         "route_aliases": dict(sorted(default_aliases.items())),
@@ -804,14 +801,17 @@ def main() -> int:
             assert report["bundle_metadata"]["bundle_identifier"] == "com.ftg.dls2027.qa"
             assert len(report["macho_binary"]["slices"]) == 1
             assert report["macho_binary"]["slices"][0]["architecture"] == "arm64"
+            assert cfg["sandbox_mode"] == "passthrough_capture"
             assert cfg["network_interception"]["intercept_all_non_apple_hosts"] is False
             assert cfg["traffic_logger"]["log_all_requests"] is True
             assert "dls7.cf.api.ftpub.net" in cfg["network_interception"]["target_domains"]
-            assert "dls7.cf.cdn.ftpub.net" in cfg["network_interception"]["path_scoped_domains"]
+            assert "dls7.ftpcf.net" in cfg["network_interception"]["bypass_domains"]
+            assert "dls7.cf.cdn.ftpub.net" in cfg["network_interception"]["bypass_domains"]
+            assert "ftpub.net" in cfg["network_interception"]["capture_domains"]
             assert "ftgdls7.b-cdn.net" in cfg["network_interception"]["bypass_domains"]
             assert cfg["route_aliases"]["/DLS_Frontline_*"] == "/internal/dls_frontline"
             assert cfg["route_aliases"]["/AssetDelivery*"] == "/AssetDelivery"
-            print("[SELF-TEST PASSED] Binary plist + arm64 Mach-O + DLS27 scoped routing verified.")
+            print("[SELF-TEST PASSED] Binary plist + arm64 Mach-O + v2 dual-mode config verified.")
         return 0
 
     if not args.ipa:
