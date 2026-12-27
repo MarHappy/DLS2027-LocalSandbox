@@ -186,7 +186,7 @@
     [self.panelContainer addGestureRecognizer:pan];
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
-    titleLabel.text = @"DLS 2027 LocalSandbox v4.2 - Bảng Điều Khiển";
+    titleLabel.text = @"DLS 2027 LocalSandbox v4.3 - Bảng Điều Khiển";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];

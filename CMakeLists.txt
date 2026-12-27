@@ -25,6 +25,7 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 add_library(LocalSandbox SHARED
     src/SandboxDatabase.cpp
+    src/SandboxAssetDelivery.mm
     src/SandboxEntitlementsCompat.mm
     src/SandboxOverlay.mm
     src/SandboxBootstrap.mm
@@ -33,7 +34,7 @@ add_library(LocalSandbox SHARED
 # Use strict MRC (-fno-objc-arc) for runtime swizzling layer so Clang never inserts implicit
 # objc_retain/objc_release on BOOL or C++ pointer parameters passed through ObjC selectors.
 set_source_files_properties(src/SandboxEntitlementsCompat.mm PROPERTIES COMPILE_FLAGS "-fno-objc-arc")
-set_source_files_properties(src/SandboxOverlay.mm src/SandboxBootstrap.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+set_source_files_properties(src/SandboxAssetDelivery.mm src/SandboxOverlay.mm src/SandboxBootstrap.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 target_include_directories(LocalSandbox PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src

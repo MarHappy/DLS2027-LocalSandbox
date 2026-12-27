@@ -329,9 +329,12 @@ public:
 
             std::lock_guard<std::mutex> lk(mtx_);
 
-            // 1. Cache authentic server `Config` (`b&z` + `el`) for future offline cold boots
+            // 1. Cache authentic server `Config` (`b&z` + `el`) for future offline cold boots,
+            //    patching `AssetDelivery` inside `Config` so `0x100d70130` (`ApplyServerConfig`)
+            //    preserves `AllowAppStore=0, AllowAWS=1` + 4 weighted CDNs across sessions.
             if (outer_resp.contains("Config") && outer_resp["Config"].is_object() &&
                 outer_resp["Config"].contains("b&z") && outer_resp["Config"].contains("el")) {
+                EnsureAwsAssetDeliveryInConfigBlock(outer_resp["Config"]);
                 cached_config_block_ = outer_resp["Config"];
                 has_cached_config_   = true;
                 SaveCachedConfigLocked();
@@ -2267,6 +2270,51 @@ private:
         }
     }
 
+    static void EnsureAwsAssetDeliveryInConfigBlock(json& cfg_block) {
+        if (!cfg_block.is_object() || !cfg_block.contains("b&z") || !cfg_block.contains("el")) {
+            return;
+        }
+        json cfg_inner;
+        if (!TryDecodeBzPayload(cfg_block, cfg_inner) || !cfg_inner.is_object()) {
+            return;
+        }
+        const json aws_delivery = {
+            {"AllowAppStore", 0},
+            {"AllowAWS", 1},
+            {"BandwidthAnalyticsPPM", 0},
+            {"URLs", json::array({
+                {{"URL", "https://ftgdls7.b-cdn.net"}, {"Weight", 40}},
+                {{"URL", "https://d2rgopxhbo2gka.cloudfront.net"}, {"Weight", 30}},
+                {{"URL", "https://ftgdls7.cachefly.net"}, {"Weight", 20}},
+                {{"URL", "https://dls7.ftpcf.net/AssetDelivery"}, {"Weight", 10}}
+            })}
+        };
+
+        bool patched = false;
+        auto patch_section = [&](json& sec) {
+            if (!sec.is_object()) return;
+            if (sec.contains("AssetDelivery") || sec.contains("LaunchPopup") || sec.contains("yecg3qvz")) {
+                sec["AssetDelivery"] = aws_delivery;
+                patched = true;
+            }
+        };
+        patch_section(cfg_inner);
+        for (auto it = cfg_inner.begin(); it != cfg_inner.end(); ++it) {
+            if (it.value().is_object()) {
+                patch_section(it.value());
+            }
+        }
+        if (!patched) {
+            return;
+        }
+
+        std::string serialized = cfg_inner.dump(-1, ' ', false, json::error_handler_t::replace);
+        std::string bz_b64;
+        ZlibCompressToBase64(serialized, bz_b64);
+        cfg_block["b&z"] = std::move(bz_b64);
+        cfg_block["el"]  = static_cast<int32_t>(serialized.size());
+    }
+
     void LoadCachedConfigLocked() {
         if (config_cache_path_.empty()) return;
         std::ifstream ifs(config_cache_path_, std::ios::in | std::ios::binary);
@@ -2276,6 +2324,7 @@ private:
         json parsed = json::parse(oss.str(), nullptr, false);
         if (!parsed.is_discarded() && parsed.is_object() &&
             parsed.contains("b&z") && parsed.contains("el")) {
+            EnsureAwsAssetDeliveryInConfigBlock(parsed);
             cached_config_block_ = std::move(parsed);
             has_cached_config_   = true;
             ParseSeasonPassMetadataFromCachedConfigLocked();

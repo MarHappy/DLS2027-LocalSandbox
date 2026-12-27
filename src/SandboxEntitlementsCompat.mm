@@ -3,6 +3,7 @@
 // Zero implicit ARC retain/release; defers Swift/Host class swizzling until UIApplication launch.
 
 #import "SandboxEntitlementsCompat.h"
+#import "SandboxAssetDelivery.h"
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
@@ -23,12 +24,6 @@ inline void SetBoolIvar(id obj, Class cls, const char* ivarName, BOOL value) {
     ptrdiff_t offset = ivar_getOffset(ivar);
     uint8_t* ptr = reinterpret_cast<uint8_t*>(obj) + offset;
     *ptr = value ? 1 : 0;
-}
-
-inline std::string DescribeTags(NSSet<NSString*>* tags) {
-    if (!tags || [tags count] == 0) return "(none)";
-    NSString* joined = [[tags allObjects] componentsJoinedByString:@","];
-    return joined ? std::string([joined UTF8String]) : "(none)";
 }
 
 // ==================== 1. Keychain C-Layer & ObjC Compat ====================
@@ -212,24 +207,14 @@ static void hooked_GKLocalPlayer_setAuthenticateHandler(id selfObj, SEL _cmd, vo
     });
 }
 
-// ==================== 6. NSBundleResourceRequest (ODR) Fast Fallback ====================
+// ==================== 6. NSBundleResourceRequest (ODR) 4-CDN Streaming Bridge ====================
 
 static void hooked_ODR_conditionallyBegin(NSBundleResourceRequest* selfObj, __unused SEL _cmd, void (^cb)(BOOL)) {
-    sandbox::server::BootTraceLogger::Instance().Log("ODR", "conditionallyBegin tags=[" + DescribeTags([selfObj tags]) + "] -> NO");
-    if (!cb) return;
-    void (^c)(BOOL) = [cb copy];
-    dispatch_async(dispatch_get_main_queue(), ^{ c(NO); [c release]; });
+    SandboxHandleODRConditionallyBegin(selfObj, cb);
 }
 
 static void hooked_ODR_beginAccessing(NSBundleResourceRequest* selfObj, __unused SEL _cmd, void (^cb)(NSError*)) {
-    sandbox::server::BootTraceLogger::Instance().Log("ODR", "beginAccessing tags=[" + DescribeTags([selfObj tags]) + "] -> 4994 AWS fallback");
-    if (!cb) return;
-    void (^c)(NSError*) = [cb copy];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSDictionary* info = @{NSLocalizedDescriptionKey: @"ODR unavailable in sideload sandbox"};
-        c([NSError errorWithDomain:NSCocoaErrorDomain code:4994 userInfo:info]);
-        [c release];
-    });
+    SandboxHandleODRBeginAccessing(selfObj, cb);
 }
 
 inline void SwizzleInstanceMethod(Class cls, const char* selName, IMP newImp, IMP* outOrig) {

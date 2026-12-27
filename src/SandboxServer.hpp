@@ -417,7 +417,7 @@ public:
         EnsureConfigVersionAndSeeded(config_path_,
                                      bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
                                      DefaultSandboxConfigJson(),
-                                     "2027.4.0");
+                                     "2027.4.3");
         EnsureFileSeeded(custom_preset_path_,
                          bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/custom_career_preset.json"),
                          DefaultCareerPresetJson());
@@ -511,10 +511,26 @@ public:
         return beacon_ip_;
     }
 
+    // Official static AssetPack CDNs must NEVER be hijacked, buffered in memory, or redirected to loopback
+    // in ANY mode (even LOCAL_SANDBOX), ensuring extra resources (`Comm_Eng`, `PlayerPhotos`, `Facilities`, etc.)
+    // always stream directly from FTG's global CDNs.
+    static bool IsOfficialAssetCdnHost(const std::string& lower_host) {
+        static const char* kAssetCdns[] = {
+            "ftgdls7.b-cdn.net",
+            "d2rgopxhbo2gka.cloudfront.net",
+            "ftgdls7.cachefly.net",
+            "dls7.ftpcf.net"
+        };
+        for (const char* cdn : kAssetCdns) {
+            if (DomainMatches(lower_host, cdn)) return true;
+        }
+        return false;
+    }
+
     // Used in passthrough_capture mode to decide which TLS peer domains to sample & record
     bool ShouldCapturePeerDomain(const std::string& raw_host) const {
         std::string host = StripPortLower(raw_host);
-        if (host.empty()) return false;
+        if (host.empty() || IsOfficialAssetCdnHost(host)) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
         if (IsLocalhostOrBeaconLocked(host)) return false;
@@ -527,7 +543,7 @@ public:
     // Used in local_sandbox mode to decide whether SecureTransport SSLContext should bypass TLS to loopback
     bool ShouldInterceptLocalSandboxDomain(const std::string& raw_host) const {
         std::string host = StripPortLower(raw_host);
-        if (host.empty()) return false;
+        if (host.empty() || IsOfficialAssetCdnHost(host)) return false;
 
         std::lock_guard<std::mutex> lk(mtx_);
         if (!sandbox_enabled_ || sandbox_mode_ != SandboxMode::kLocalSandbox) return false;
@@ -553,7 +569,7 @@ public:
     // NSURLProtocol entry decision across all 3 modes (smart_auto / local_sandbox / passthrough_capture)
     bool ShouldInterceptUrlProtocol(const std::string& raw_host, const std::string& raw_path) const {
         std::string host = StripPortLower(raw_host);
-        if (host.empty()) return false;
+        if (host.empty() || IsOfficialAssetCdnHost(host)) return false;
         std::string path = NormalizePath(raw_path);
         std::string lower_path = codec::ToLowerCopy(path);
 
@@ -607,7 +623,7 @@ public:
     // Strict local-only interception decision (used when mode == kLocalSandbox)
     bool ShouldInterceptRequest(const std::string& raw_host, const std::string& raw_path) const {
         std::string host = StripPortLower(raw_host);
-        if (host.empty()) return false;
+        if (host.empty() || IsOfficialAssetCdnHost(host)) return false;
         std::string path = NormalizePath(raw_path);
         std::string lower_path = codec::ToLowerCopy(path);
 
@@ -908,7 +924,7 @@ private:
             }
         }
         if (capture_domains_.empty()) {
-            capture_domains_ = {"ftpub.net", "ftpcf.net"};
+            capture_domains_ = {"ftpub.net"};
         }
 
         path_scoped_domains_.clear();
@@ -1008,7 +1024,7 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.4.0"},
+            {"config_version", "2027.4.3"},
             {"sandbox_enabled", true},
             {"sandbox_mode", "smart_auto"},
             {"network_interception", {
@@ -1019,8 +1035,7 @@ private:
                     "api.ftpub.net"
                 }},
                 {"capture_domains", {
-                    "ftpub.net",
-                    "ftpcf.net"
+                    "ftpub.net"
                 }},
                 {"path_scoped_domains", json::object()},
                 {"bypass_domains", {

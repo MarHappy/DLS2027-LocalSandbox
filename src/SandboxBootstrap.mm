@@ -30,6 +30,7 @@
 #include <unordered_map>
 
 #include "MachORebind.hpp"
+#include "SandboxAssetDelivery.h"
 #include "SandboxDatabase.hpp"
 #include "SandboxEntitlementsCompat.h"
 #include "SandboxOverlay.h"
@@ -331,6 +332,12 @@ static NSURLSession* (*orig_sharedSession)(id, SEL) = nullptr;
 
 static const char kCleanPassthroughConfigAssocKey = 0;
 
+extern "C" void SandboxMarkCleanURLSessionConfiguration(NSURLSessionConfiguration *cfg) {
+    if (cfg != nil) {
+        objc_setAssociatedObject(cfg, &kCleanPassthroughConfigAssocKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
 static NSURLSession* GetCleanPassthroughNSURLSession(void) {
     static NSURLSession *s_cleanSession = nil;
     static dispatch_once_t onceToken;
@@ -404,7 +411,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.2-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v4.3-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -569,7 +576,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         @"Content-Type": @"application/json",
                         @"Content-Length": lenHdr,
                         @"Date": dateHdr,
-                        @"X-Sandbox-Backend": @"DLS2027-v4.2-SmartBootstrap"
+                        @"X-Sandbox-Backend": @"DLS2027-v4.3-SmartBootstrap"
                     };
                     NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
                         initWithURL:strongSelf.request.URL
@@ -748,6 +755,12 @@ static void DLS2027LocalSandboxConstructor(void) {
         if (appSupRoot.length > 0) {
             [fm createDirectoryAtPath:appSupRoot withIntermediateDirectories:YES attributes:nil error:nil];
         }
+
+        // 0. Pre-main AssetDelivery Dual-Layer Initialization:
+        //    Writes `SUPPORT:AssetPack_Config.dat` (`AllowAWS=1, AllowAppStore=0` + 4 weighted FTG CDNs)
+        //    before `FTTAssetDelivery::Init` runs, and arms ODR + NSBundle `.pak` fallback hooks.
+        SandboxSeedNativeAwsAssetPackConfig(appSupRoot.length > 0 ? appSupRoot.UTF8String : "");
+        SandboxInstallAssetDeliveryBridgeHooks();
 
         // 1. Seed configs/DB & synchronously bind ephemeral loopback socket port (< 2ms)
         uint16_t boundPort = 0;
