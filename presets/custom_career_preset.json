@@ -1,0 +1,83 @@
+{
+  "preset_name": "Elite Division All-Stars Mid-Season",
+  "preset_version": "2027.1.0",
+  "club": {
+    "club_name": "Apex Titans 2027 FC",
+    "manager_name": "Chief QA Architect",
+    "formation": "4-3-3",
+    "mentality": "ATTACKING"
+  },
+  "career": {
+    "division_tier": 5,
+    "season_number": 3,
+    "simulate_rounds_completed": 10
+  },
+  "wallet": {
+    "coins": 88000000,
+    "gems": 750000,
+    "items": {
+      "coach_tech_common": 9999,
+      "coach_tech_rare": 9999,
+      "coach_tech_legendary": 9999,
+      "coach_fit_common": 9999,
+      "coach_fit_rare": 9999,
+      "coach_fit_legendary": 9999,
+      "coach_gk_common": 9999,
+      "coach_gk_rare": 9999,
+      "coach_gk_legendary": 9999,
+      "physio_heal_pack": 9999,
+      "energy_drink_pack": 9999,
+      "facility_speedup_ticket": 9999,
+      "scout_ticket_legendary": 999
+    }
+  },
+  "facilities": {
+    "stadium_tier": 5,
+    "stadium_capacity": 85000,
+    "commercial_level": 5,
+    "training_level": 5,
+    "medical_level": 5,
+    "accommodation_level": 5,
+    "recruitment_level": 5
+  },
+  "custom_roster": [
+    { "template_id": 9002, "role": "STARTER", "ovr_override": 94, "pot_max": 98 },
+    { "template_id": 9004, "role": "STARTER", "ovr_override": 92, "pot_max": 96 },
+    { "template_id": 9005, "role": "STARTER", "ovr_override": 94, "pot_max": 97 },
+    { "template_id": 9006, "role": "STARTER", "ovr_override": 93, "pot_max": 96 },
+    { "template_id": 9008, "role": "STARTER", "ovr_override": 92, "pot_max": 95 },
+    { "template_id": 9010, "role": "STARTER", "ovr_override": 95, "pot_max": 98 },
+    { "template_id": 9011, "role": "STARTER", "ovr_override": 95, "pot_max": 99 },
+    { "template_id": 9012, "role": "STARTER", "ovr_override": 94, "pot_max": 97 },
+    { "template_id": 9016, "role": "STARTER", "ovr_override": 93, "pot_max": 99 },
+    { "template_id": 9019, "role": "STARTER", "ovr_override": 96, "pot_max": 99 },
+    { "template_id": 9018, "role": "STARTER", "ovr_override": 96, "pot_max": 99 },
+    { "template_id": 9001, "role": "BENCH",   "ovr_override": 91, "pot_max": 95 },
+    { "template_id": 9007, "role": "BENCH",   "ovr_override": 91, "pot_max": 95 },
+    { "template_id": 9009, "role": "BENCH",   "ovr_override": 90, "pot_max": 94 },
+    { "template_id": 9013, "role": "BENCH",   "ovr_override": 92, "pot_max": 96 },
+    { "template_id": 9014, "role": "BENCH",   "ovr_override": 91, "pot_max": 95 },
+    { "template_id": 9015, "role": "BENCH",   "ovr_override": 92, "pot_max": 96 },
+    { "template_id": 9017, "role": "BENCH",   "ovr_override": 95, "pot_max": 98 },
+    { "template_id": 9020, "role": "BENCH",   "ovr_override": 93, "pot_max": 96 },
+    {
+      "template_id": 9901,
+      "role": "BENCH",
+      "name": "L. Legend-Custom",
+      "position": "AM",
+      "preferred_foot": "L",
+      "height_cm": 172,
+      "rarity": "LEGENDARY",
+      "ovr_override": 97,
+      "pot_max": 99,
+      "attributes": {
+        "spd": 95.0,
+        "sho": 97.5,
+        "pas": 98.5,
+        "tac": 58.0,
+        "sta": 92.0,
+        "gk": 12.0
+      }
+    }
+  ]
+}

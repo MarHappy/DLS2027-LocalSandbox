@@ -1,0 +1,100 @@
+name: Build iOS arm64 LocalSandbox Dylib
+
+on:
+  push:
+    branches: [ "main", "master", "develop" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-arm64:
+    name: Cross-Compile arm64 libLocalSandbox.dylib (iphoneos SDK)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify or Fetch Single-Header Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/nlohmann
+          if [ ! -s "third_party/httplib.h" ]; then
+            echo "Fetching cpp-httplib v0.18.3..."
+            curl -fsSL "https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.18.3/httplib.h" -o third_party/httplib.h
+          fi
+          if [ ! -s "third_party/nlohmann/json.hpp" ]; then
+            echo "Fetching nlohmann/json v3.11.3..."
+            curl -fsSL "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp" -o third_party/nlohmann/json.hpp
+          fi
+          ls -lh third_party/httplib.h third_party/nlohmann/json.hpp
+
+      - name: Print Xcode & iphoneos SDK Environment
+        shell: bash
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Configure & Build arm64 Companion Dylib via CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          cmake -B build_ios \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="${IOS_SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake --build build_ios --config Release --parallel
+
+      - name: Normalize @rpath Install Name, Strip Symbols & Audit Mach-O Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          DYLIB_FILE="$(find build_ios -name 'libLocalSandbox.dylib' | head -n 1)"
+          if [ -z "${DYLIB_FILE}" ] || [ ! -f "${DYLIB_FILE}" ]; then
+            echo "ERROR: libLocalSandbox.dylib not produced!"
+            exit 1
+          fi
+
+          install_name_tool -id "@rpath/libLocalSandbox.dylib" "${DYLIB_FILE}"
+          xcrun --sdk iphoneos strip -x "${DYLIB_FILE}"
+
+          echo "=== Architecture Audit (lipo -info) ==="
+          xcrun --sdk iphoneos lipo -info "${DYLIB_FILE}"
+          xcrun --sdk iphoneos lipo -info "${DYLIB_FILE}" | grep -q "arm64"
+
+          echo "=== Dynamic Linkage Audit (otool -L) ==="
+          OTOOL_OUT="$(xcrun --sdk iphoneos otool -L "${DYLIB_FILE}")"
+          echo "${OTOOL_OUT}"
+
+          # Ensure zero third-party external dylib dependencies (only @rpath/self, /System/Library/*, and /usr/lib/* allowed)
+          BAD_DEPS="$(echo "${OTOOL_OUT}" | tail -n +2 | awk '{print $1}' | grep -vE '^(@rpath/libLocalSandbox\.dylib|/System/Library/|/usr/lib/)' || true)"
+          if [ -n "${BAD_DEPS}" ]; then
+            echo "ERROR: Unexpected external dynamic library dependencies detected:"
+            echo "${BAD_DEPS}"
+            exit 1
+          fi
+
+          mkdir -p dist/presets
+          cp -f "${DYLIB_FILE}" dist/libLocalSandbox.dylib
+          cp -f presets/sandbox_config.json dist/presets/sandbox_config.json
+          cp -f presets/custom_career_preset.json dist/presets/custom_career_preset.json
+          (cd dist && shasum -a 256 libLocalSandbox.dylib presets/*.json > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Self-Contained ESign Injection Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DLS2027-LocalSandbox-arm64-ESign-Bundle
+          path: |
+            dist/libLocalSandbox.dylib
+            dist/presets/sandbox_config.json
+            dist/presets/custom_career_preset.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

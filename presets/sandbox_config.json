@@ -1,0 +1,92 @@
+{
+  "config_version": "2027.1.1",
+  "generated_for_bundle_id": "com.firsttouch.dls7",
+  "generated_for_version": "27.040 (1)",
+  "sandbox_enabled": true,
+  "network_interception": {
+    "intercept_all_non_apple_hosts": false,
+    "beacon_loopback_ip": "127.0.0.77",
+    "target_domains": [
+      "api.ftpub.net",
+      "dls7.cf.api.ftpub.net",
+      "dls7.ftpcf.net"
+    ],
+    "path_scoped_domains": {
+      "dls7.cf.cdn.ftpub.net": [
+        "/dls7/DeviceOnlineCheck.txt"
+      ]
+    },
+    "bypass_domains": [
+      "apple.com",
+      "icloud.com",
+      "mzstatic.com",
+      "cdn-apple.com",
+      "ftgdls7.b-cdn.net",
+      "ftgdls7.cachefly.net",
+      "d2rgopxhbo2gka.cloudfront.net",
+      "adjust-skadnetwork.com",
+      "admob-gmats.uc.r.appspot.com",
+      "analytics.adjust.com",
+      "analytics.adjust.io",
+      "app-analytics-services-att.com",
+      "app-analytics-services.com",
+      "badad.googleplex.com",
+      "cdn-adn-https-new.mtgglobals.com",
+      "consent.adjust.cn",
+      "consent.adjust.com",
+      "consent.adjust.io",
+      "consent.eu.adjust.com",
+      "consent.tr.adjust.com",
+      "consent.us.adjust.com",
+      "console.firebase.google.com",
+      "d1tru86qrby720.cloudfront.net",
+      "dream-league-soccer-2020.firebaseio.com",
+      "dummyapiverylong-dummy.google.com",
+      "firebase-settings.crashlytics.com",
+      "firebase.google.com",
+      "fundingchoicesmessages.google.com",
+      "gateway.unityads.unity3d.com",
+      "gdpr.adjust.com",
+      "gdpr.adjust.io",
+      "google.com",
+      "googleads.g.doubleclick-cn.net",
+      "googleads.g.doubleclick.net",
+      "local.com",
+      "muf.app-ads-services.com",
+      "odf.app-ads-services.com",
+      "odm.app-ads-services.com",
+      "pagead2.googlesyndication.com",
+      "ssrv.adjust.com",
+      "ssrv.adjust.io",
+      "subscription.adjust.com",
+      "subscription.adjust.io",
+      "support.ftgames.com",
+      "www.app-ads-services.com",
+      "www.google.com",
+      "www.googleadservices.com"
+    ]
+  },
+  "traffic_logger": {
+    "enabled": true,
+    "log_all_requests": true,
+    "log_unmatched_requests": true,
+    "max_payload_capture_bytes": 16384,
+    "relative_log_path": "logs/traffic_capture.jsonl"
+  },
+  "route_aliases": {
+    "/AssetDelivery": "/AssetDelivery",
+    "/AssetDelivery*": "/AssetDelivery",
+    "/DLS_Frontline_*": "/internal/dls_frontline",
+    "/IAPValidationStage/lambdastart_*": "/internal/iap_validation",
+    "/dls7/DeviceOnlineCheck.txt": "/dls7/DeviceOnlineCheck.txt"
+  },
+  "custom_static_responses": {},
+  "unmatched_fallback_response": {
+    "code": 0,
+    "status": "ok",
+    "success": true,
+    "sandbox_fallback": true,
+    "message": "Captured by LocalSandbox traffic logger",
+    "data": {}
+  }
+}
