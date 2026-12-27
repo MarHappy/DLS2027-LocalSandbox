@@ -431,11 +431,11 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
             forwardReq.HTTPBody = bodyData;
         }
 
-        __weak typeof(self) weakSelf = self;
+        DLS2027SandboxURLProtocol * __weak weakSelf = self;
         NSURLSession *cleanSession = GetCleanPassthroughNSURLSession();
         self.forwardTask = [cleanSession dataTaskWithRequest:forwardReq
                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
+            DLS2027SandboxURLProtocol *strongSelf = weakSelf;
             if (!strongSelf) return;
 
             if (error != nil) {
