@@ -1,11 +1,21 @@
 cmake_minimum_required(VERSION 3.22)
-project(DLS2027LocalSandbox VERSION 2027.1.0 LANGUAGES C CXX OBJC OBJCXX)
 
 if(APPLE)
-    set(CMAKE_OSX_SYSROOT iphoneos CACHE STRING "iOS SDK sysroot" FORCE)
-    set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target iOS architecture" FORCE)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS version" FORCE)
+    if(NOT CMAKE_OSX_SYSROOT OR CMAKE_OSX_SYSROOT STREQUAL "iphoneos" OR NOT EXISTS "${CMAKE_OSX_SYSROOT}")
+        execute_process(
+            COMMAND xcrun --sdk iphoneos --show-sdk-path
+            OUTPUT_VARIABLE _RESOLVED_IOS_SDK_PATH
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+        if(_RESOLVED_IOS_SDK_PATH AND EXISTS "${_RESOLVED_IOS_SDK_PATH}")
+            set(CMAKE_OSX_SYSROOT "${_RESOLVED_IOS_SDK_PATH}" CACHE PATH "iOS SDK sysroot path" FORCE)
+        endif()
+    endif()
+    set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target iOS architecture")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum iOS version")
 endif()
+
+project(DLS2027LocalSandbox VERSION 2027.1.1 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
