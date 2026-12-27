@@ -80,20 +80,6 @@ OSStatus hook_SecItemDelete(CFDictionaryRef query) {
 }
 
 typedef id (*Init0IMP)(id, SEL);
-typedef id (*Init2IMP)(id, SEL, const void*, const void*);
-
-Class g_keychainCls = Nil;
-IMP g_orig_Keychain_init = nullptr;
-
-static id hooked_Keychain_initWithService_withGroup(id selfObj, SEL _cmd, const void* rawService, const void* rawGroup) {
-    if (rawGroup != nullptr) {
-        sandbox::server::BootTraceLogger::Instance().Log("Keychain", "initWithService:withGroup: forced group=nil");
-    }
-    if (g_orig_Keychain_init != nullptr) {
-        return ((Init2IMP)g_orig_Keychain_init)(selfObj, _cmd, rawService, nullptr);
-    }
-    return selfObj;
-}
 
 // ==================== 2. ICloudProtocol Offline Compat ====================
 
@@ -268,12 +254,6 @@ static void InstallHostAndSwiftClassHooksOnce(void) {
     dispatch_once(&onceToken, ^{
         auto& trace = sandbox::server::BootTraceLogger::Instance();
         trace.Log("Compat", "Installing host ObjC & Swift runtime hooks post-main...");
-
-        g_keychainCls = objc_getClass("Keychain");
-        if (g_keychainCls != Nil) {
-            SwizzleInstanceMethod(g_keychainCls, "initWithService:withGroup:",
-                                  reinterpret_cast<IMP>(&hooked_Keychain_initWithService_withGroup), &g_orig_Keychain_init);
-        }
 
         g_icloudCls = objc_getClass("ICloudProtocol");
         if (g_icloudCls != Nil) {
