@@ -82,29 +82,30 @@ OSStatus hook_SecItemDelete(CFDictionaryRef query) {
 typedef id (*Init0IMP)(id, SEL);
 
 // ==================== 2. ICloudProtocol Offline Compat ====================
+// Keep original -[ICloudProtocol init:subscriptionRecord:] intact so all ivars (m_pTempFileName, etc.)
+// are natively initialized; only neutralize methods that touch [CKContainer defaultContainer].
 
 Class g_icloudCls = Nil;
 
-static id hooked_ICloud_init_subscriptionRecord(id selfObj, __unused SEL _cmd, __unused const void* a0, __unused const void* a1) {
-    struct objc_super sup = { selfObj, (g_icloudCls != Nil && class_getSuperclass(g_icloudCls) != Nil)
-                                           ? class_getSuperclass(g_icloudCls)
-                                           : [NSObject class] };
-    id res = ((id (*)(struct objc_super*, SEL))objc_msgSendSuper)(&sup, @selector(init));
-    if (res != nil && g_icloudCls != Nil) {
-        SetBoolIvar(res, g_icloudCls, "m_bIsOn", NO);
-        SetBoolIvar(res, g_icloudCls, "m_bInitialising", NO);
-    }
-    sandbox::server::BootTraceLogger::Instance().Log("ICloudProtocol", "init:subscriptionRecord: skipped CKContainer (m_bInitialising=NO)");
-    return res;
-}
-
-static void hooked_ICloud_void_ptr1(id selfObj, SEL _cmd, __unused const void* rawArg0) {
+static void hooked_ICloud_noop(id selfObj, SEL _cmd) {
     if (selfObj != nil && g_icloudCls != Nil) {
         SetBoolIvar(selfObj, g_icloudCls, "m_bIsOn", NO);
         SetBoolIvar(selfObj, g_icloudCls, "m_bInitialising", NO);
     }
     const char* s = sel_getName(_cmd);
-    sandbox::server::BootTraceLogger::Instance().Log("ICloudProtocol", std::string(s ? s : "call") + " skipped");
+    sandbox::server::BootTraceLogger::Instance().Log("ICloudProtocol", std::string(s ? s : "op") + " -> offline no-op");
+}
+
+static void hooked_ICloud_void_ptr1(id selfObj, SEL _cmd, __unused const void* a0) {
+    hooked_ICloud_noop(selfObj, _cmd);
+}
+
+static void hooked_ICloud_void_ptr3(id selfObj, SEL _cmd, __unused const void* a0, __unused const void* a1, __unused const void* a2) {
+    hooked_ICloud_noop(selfObj, _cmd);
+}
+
+static void hooked_ICloud_void_ptr4(id selfObj, SEL _cmd, __unused const void* a0, __unused const void* a1, __unused const void* a2, __unused const void* a3) {
+    hooked_ICloud_noop(selfObj, _cmd);
 }
 
 static void hooked_ICloud_TurnOn(id selfObj, __unused SEL _cmd, BOOL turnOnVal) {
@@ -147,21 +148,12 @@ static void hooked_GetUserAge(__unused id selfObj,
     });
 }
 
-// ==================== 4. AppleProtocol & 5. GameCenterProtocol ====================
+// ==================== 4. GameCenterProtocol (AppleProtocol left 100% native!) ====================
 
-Class g_appleCls = Nil;
 Class g_gameCenterCls = Nil;
 IMP g_orig_GameCenter_init = nullptr;
 std::mutex g_gcMutex;
 id g_activeGameCenterInstance = nil;
-
-static void hooked_Apple_BootLogin(id selfObj, __unused SEL _cmd, __unused const void* rawArg0) {
-    if (selfObj != nil && g_appleCls != Nil) {
-        SetBoolIvar(selfObj, g_appleCls, "m_bLoggingIn", NO);
-        SetBoolIvar(selfObj, g_appleCls, "m_bLoggedIn", NO);
-    }
-    sandbox::server::BootTraceLogger::Instance().Log("AppleProtocol", "BootLogin: skipped (m_bLoggingIn=NO)");
-}
 
 static id hooked_GameCenter_init(id selfObj, SEL _cmd) {
     id res = g_orig_GameCenter_init ? ((Init0IMP)g_orig_GameCenter_init)(selfObj, _cmd) : selfObj;
@@ -257,14 +249,19 @@ static void InstallHostAndSwiftClassHooksOnce(void) {
 
         g_icloudCls = objc_getClass("ICloudProtocol");
         if (g_icloudCls != Nil) {
-            SwizzleInstanceMethod(g_icloudCls, "init:subscriptionRecord:", reinterpret_cast<IMP>(&hooked_ICloud_init_subscriptionRecord), nullptr);
+            // Leave init:subscriptionRecord: native so m_pTempFileName is initialized properly;
+            // neutralize every method that touches [CKContainer defaultContainer].
             SwizzleInstanceMethod(g_icloudCls, "CloudAvailabilityCheck:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr1), nullptr);
             SwizzleInstanceMethod(g_icloudCls, "CloudAvailabilityNotificationCheck:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr1), nullptr);
+            SwizzleInstanceMethod(g_icloudCls, "DeleteAllSubscriptions", reinterpret_cast<IMP>(&hooked_ICloud_noop), nullptr);
+            SwizzleInstanceMethod(g_icloudCls, "FileAddToCloud:user:key:recordType:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr4), nullptr);
+            SwizzleInstanceMethod(g_icloudCls, "SaveRecord:keyString:assetURL:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr3), nullptr);
+            SwizzleInstanceMethod(g_icloudCls, "FileCopyFromCloud:key:assetURL:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr3), nullptr);
+            SwizzleInstanceMethod(g_icloudCls, "FileDeleteFromCloud:", reinterpret_cast<IMP>(&hooked_ICloud_void_ptr1), nullptr);
             SwizzleInstanceMethod(g_icloudCls, "TurnOn:", reinterpret_cast<IMP>(&hooked_ICloud_TurnOn), nullptr);
             SwizzleInstanceMethod(g_icloudCls, "IsInitialising", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
             SwizzleInstanceMethod(g_icloudCls, "IsAvailable", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
-            SwizzleInstanceMethod(g_icloudCls, "IsOn", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
-            trace.Log("Compat", "Hooked ICloudProtocol (MRC + TurnOn:BOOL safe)");
+            trace.Log("Compat", "Hooked all CKContainer methods on ICloudProtocol (native init preserved)");
         }
 
         @try {
@@ -279,11 +276,8 @@ static void InstallHostAndSwiftClassHooksOnce(void) {
             trace.Log("Compat", "Caught exception hooking Swift UserAge");
         }
 
-        g_appleCls = objc_getClass("AppleProtocol");
-        if (g_appleCls != Nil) {
-            SwizzleInstanceMethod(g_appleCls, "BootLogin:", reinterpret_cast<IMP>(&hooked_Apple_BootLogin), nullptr);
-            SwizzleInstanceMethod(g_appleCls, "LoggingIn", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
-        }
+        // AppleProtocol is intentionally NOT swizzled: its native BootLogin: initializes m_pKeychainName
+        // and m_pKeychain, queries Keychain (sanitized by hook_SecItem*), and safely exits when no Apple ID is stored.
 
         g_gameCenterCls = objc_getClass("GameCenterProtocol");
         if (g_gameCenterCls != Nil) {

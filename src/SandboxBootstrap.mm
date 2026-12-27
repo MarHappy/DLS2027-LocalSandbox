@@ -89,7 +89,7 @@ int hook_getaddrinfo(const char* nodename,
                 local_hints = *hints;
             }
             local_hints.ai_family = AF_INET;
-            local_hints.ai_flags &= ~AI_NUMERICHOST;
+            local_hints.ai_flags = 0;
             return orig_getaddrinfo(beacon_ip.c_str(), servname, &local_hints, res);
         }
 
@@ -329,11 +329,14 @@ static NSURLSession* (*orig_sharedSession)(id, SEL) = nullptr;
 @property (nonatomic, strong) NSURLSessionDataTask *forwardTask;
 @end
 
+static const char kCleanPassthroughConfigAssocKey = 0;
+
 static NSURLSession* GetCleanPassthroughNSURLSession(void) {
     static NSURLSession *s_cleanSession = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSURLSessionConfiguration *cleanCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        objc_setAssociatedObject(cleanCfg, &kCleanPassthroughConfigAssocKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSMutableArray<Class> *filtered = [NSMutableArray array];
         for (Class cls in cleanCfg.protocolClasses) {
             if (cls != [DLS2027SandboxURLProtocol class]) {
@@ -341,14 +344,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
             }
         }
         cleanCfg.protocolClasses = filtered;
-        if (orig_sessionWithConfigDelegateQueue != nullptr) {
-            s_cleanSession = orig_sessionWithConfigDelegateQueue(
-                [NSURLSession class],
-                @selector(sessionWithConfiguration:delegate:delegateQueue:),
-                cleanCfg, nil, nil);
-        } else {
-            s_cleanSession = [NSURLSession sessionWithConfiguration:cleanCfg];
-        }
+        s_cleanSession = [NSURLSession sessionWithConfiguration:cleanCfg];
     });
     return s_cleanSession;
 }
@@ -393,7 +389,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         [stream open];
         NSMutableData *accum = [NSMutableData data];
         uint8_t buffer[4096];
-        while ([stream hasBytesAvailable]) {
+        while (true) {
             NSInteger readBytes = [stream read:buffer maxLength:sizeof(buffer)];
             if (readBytes > 0) {
                 [accum appendBytes:buffer length:static_cast<NSUInteger>(readBytes)];
@@ -432,7 +428,8 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
 
         NSMutableURLRequest *forwardReq = [self.request mutableCopy];
         [NSURLProtocol setProperty:@YES forKey:@"DLS2027SandboxHandled" inRequest:forwardReq];
-        if (forwardReq.HTTPBody == nil && bodyData != nil) {
+        if (bodyData != nil) {
+            forwardReq.HTTPBodyStream = nil;
             forwardReq.HTTPBody = bodyData;
         }
 
@@ -540,6 +537,9 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
 
 static NSArray<Class>* swizzled_session_protocolClasses(id self, SEL _cmd) {
     NSArray<Class> *existing = orig_session_protocolClasses ? orig_session_protocolClasses(self, _cmd) : @[];
+    if (self != nil && objc_getAssociatedObject(self, &kCleanPassthroughConfigAssocKey) != nil) {
+        return existing;
+    }
     // CRITICAL: Never inject custom NSURLProtocol into background NSURLSessionConfiguration!
     // Ad SDKs (Vungle/AppLovin/AdMob) create background sessions ~0.3s after launch; CFNetwork traps
     // when serializing non-system protocol classes over XPC to nsurlsessiond.

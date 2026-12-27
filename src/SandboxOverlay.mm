@@ -138,8 +138,9 @@
     uint64_t dnsCnt = trace.DnsQueryCount();
     uint64_t evCnt  = trace.EventCount();
     std::string lastEv = trace.LastEvent();
-    self.bootTraceLabel.text = [NSString stringWithFormat:@"DNS:%llu | Trace#%llu: %s",
-                                dnsCnt, evCnt, lastEv.c_str()];
+    NSString *lastEvObj = [NSString stringWithUTF8String:lastEv.c_str()] ?: @"";
+    self.bootTraceLabel.text = [NSString stringWithFormat:@"DNS:%llu | Trace#%llu: %@",
+                                dnsCnt, evCnt, lastEvObj];
 
     if (self.modeToggleButton) {
         if (isLocal) {
