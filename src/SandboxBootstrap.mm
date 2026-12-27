@@ -394,12 +394,17 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
 
     NSString *contentType = [NSString stringWithUTF8String:pkt.content_type.c_str()];
     if (contentType.length == 0) {
-        contentType = @"application/json; charset=utf-8";
+        contentType = @"application/json";
     }
+    std::string rfcDate = sandbox::server::codec::BuildHttpRfc1123DateUtc();
+    NSString *dateStr   = [NSString stringWithUTF8String:rfcDate.c_str()] ?: @"Sun, 27 Dec 2026 22:00:00 GMT";
+    NSString *lenStr    = [NSString stringWithFormat:@"%lu", static_cast<unsigned long>(pkt.body.size())];
 
     NSDictionary<NSString *, NSString *> *respHeaders = @{
         @"Content-Type": contentType,
-        @"X-Sandbox-Backend": @"DLS2027-v4.0-ARM64",
+        @"Content-Length": lenStr,
+        @"Date": dateStr,
+        @"X-Sandbox-Backend": @"DLS2027-v4.1-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -554,9 +559,17 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         reqBodyStr, respBodyStr, mutatedBody) &&
                     !mutatedBody.empty()) {
                     NSData *mutatedData = [NSData dataWithBytes:mutatedBody.data() length:mutatedBody.size()];
+                    std::string srvDate = sandbox::server::codec::FindHeaderCaseInsensitive(respHeaders, "date");
+                    if (srvDate.empty()) {
+                        srvDate = sandbox::server::codec::BuildHttpRfc1123DateUtc();
+                    }
+                    NSString *dateHdr = [NSString stringWithUTF8String:srvDate.c_str()] ?: @"Sun, 27 Dec 2026 22:00:00 GMT";
+                    NSString *lenHdr  = [NSString stringWithFormat:@"%lu", static_cast<unsigned long>(mutatedData.length)];
                     NSDictionary<NSString *, NSString *> *cleanHdrs = @{
-                        @"Content-Type": @"application/json; charset=utf-8",
-                        @"X-Sandbox-Backend": @"DLS2027-v4.0-SmartBootstrap"
+                        @"Content-Type": @"application/json",
+                        @"Content-Length": lenHdr,
+                        @"Date": dateHdr,
+                        @"X-Sandbox-Backend": @"DLS2027-v4.1-SmartBootstrap"
                     };
                     NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
                         initWithURL:strongSelf.request.URL
@@ -564,7 +577,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         HTTPVersion:@"HTTP/1.1"
                        headerFields:cleanHdrs];
                     sandbox::server::BootTraceLogger::Instance().Log(
-                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff into bootstrap response (" +
+                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff into CAREERINIT (" +
                         std::to_string(mutatedBody.size()) + "B)");
                     [strongSelf.client URLProtocol:strongSelf
                                 didReceiveResponse:cleanResp

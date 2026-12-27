@@ -364,6 +364,31 @@ inline std::string SanitizeUriForCaptureFilename(const std::string& uri) {
     return out;
 }
 
+// Format exact English RFC 1123 GMT timestamp ("Sun, 27 Dec 2026 21:52:54 GMT")
+// REQUIRED by DLS27 0x1007157e8..0x100715938 & 0x100d8c26c (prevents 0x20 MISSING_DATE / 0x1f INVALID_DATE).
+inline std::string BuildHttpRfc1123DateUtc() {
+    static constexpr const char* kWdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char* kMons[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    std::time_t now = std::time(nullptr);
+    struct tm utc_tm{};
+    gmtime_r(&now, &utc_tm);
+    int wd = (utc_tm.tm_wday >= 0 && utc_tm.tm_wday < 7) ? utc_tm.tm_wday : 0;
+    int mo = (utc_tm.tm_mon >= 0 && utc_tm.tm_mon < 12) ? utc_tm.tm_mon : 0;
+    char buf[48]{};
+    std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %02d:%02d:%02d GMT",
+                  kWdays[wd],
+                  utc_tm.tm_mday,
+                  kMons[mo],
+                  utc_tm.tm_year + 1900,
+                  utc_tm.tm_hour,
+                  utc_tm.tm_min,
+                  utc_tm.tm_sec);
+    return std::string(buf);
+}
+
 } // namespace codec
 
 class SandboxConfigManager {
@@ -2105,7 +2130,8 @@ private:
 
             auto pkt = SandboxRouter::Instance().Dispatch(ctx);
             res.status = pkt.status_code;
-            res.set_header("X-Sandbox-Backend", "DLS2027-InProcess-ARM64");
+            res.set_header("Date", codec::BuildHttpRfc1123DateUtc());
+            res.set_header("X-Sandbox-Backend", "DLS2027-v4.1-ARM64");
             res.set_header("X-Sandbox-Route-Matched", pkt.matched_route ? "1" : "0");
             res.set_content(pkt.body, pkt.content_type);
         };

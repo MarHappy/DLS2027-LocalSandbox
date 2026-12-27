@@ -334,9 +334,10 @@ public:
                 SaveCachedConfigLocked();
             }
 
-            // 2. Merge client's `PMd` (team name, kit, badge, manager appearance) then server's `PrD`
-            if (!prd_state_.is_object()) {
-                prd_state_ = BuildFallbackBasePrD();
+            // 2. On brand-new `NEWUSER`, reset any stale half-bootstrapped state cleanly;
+            //    then merge client's `PMd` (team name, kit, badge, manager appearance) and server's `PrD`.
+            if (tx_type == "NEWUSER" || !prd_state_.is_object()) {
+                prd_state_ = json::object();
             }
             if (plain_req.contains("values") && plain_req["values"].is_object() &&
                 plain_req["values"].contains("PMd") && plain_req["values"]["PMd"].is_object()) {
@@ -348,27 +349,34 @@ public:
             has_prd_state_ = true;
             last_tx_type_  = tx_type.empty() ? "BOOTSTRAP" : tx_type;
 
-            // 3. Once career is initialized (or on CAREERINIT), inject full resources!
+            // 3. Do NOT mutate raw NEWUSER response before captain & club creation (`CAREERINIT`)!
+            //    Only inject full resources once Career is actually initialized (`CAREERINIT` or existing club).
             if (tx_type == "CAREERINIT") {
                 prd_state_["Prf"]["Car"]["Mai"]["Ini"] = true;
             }
-            const bool career_ready = IsCareerInitializedLocked() || (tx_type == "CAREERINIT");
-            if (career_ready) {
-                EnforceFullResourcesLocked(prd_state_);
-                if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
-                    inner_resp["PrD"] = json::object();
-                }
-                if (!inner_resp["PrD"].contains("Prf") || !inner_resp["PrD"]["Prf"].is_object()) {
-                    inner_resp["PrD"]["Prf"] = json::object();
-                }
-                if (!inner_resp["PrD"]["Prf"].contains("DrT") || !inner_resp["PrD"]["Prf"]["DrT"].is_object()) {
-                    inner_resp["PrD"]["Prf"]["DrT"] = json::object();
-                }
-                inner_resp["PrD"]["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
-                inner_resp["PrD"]["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
-                inner_resp["PrD"]["Prf"]["DrT"]["CKU"] = true;
-                inner_resp["PrD"]["Prf"]["DrT"]["CLU"] = true;
+            const bool career_ready = (tx_type != "NEWUSER") &&
+                                      (IsCareerInitializedLocked() || (tx_type == "CAREERINIT"));
+            if (!career_ready) {
+                SavePrdStateToDiskLocked();
+                // Return false so caller forwards the exact untouched official NEWUSER response & headers
+                out_mutated_resp_body.clear();
+                return false;
             }
+
+            EnforceFullResourcesLocked(prd_state_);
+            if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
+                inner_resp["PrD"] = json::object();
+            }
+            if (!inner_resp["PrD"].contains("Prf") || !inner_resp["PrD"]["Prf"].is_object()) {
+                inner_resp["PrD"]["Prf"] = json::object();
+            }
+            if (!inner_resp["PrD"]["Prf"].contains("DrT") || !inner_resp["PrD"]["Prf"]["DrT"].is_object()) {
+                inner_resp["PrD"]["Prf"]["DrT"] = json::object();
+            }
+            inner_resp["PrD"]["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
+            inner_resp["PrD"]["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
+            inner_resp["PrD"]["Prf"]["DrT"]["CKU"] = true;
+            inner_resp["PrD"]["Prf"]["DrT"]["CLU"] = true;
             SavePrdStateToDiskLocked();
 
             const json* cfg_ptr = (outer_resp.contains("Config") && outer_resp["Config"].is_object())
@@ -448,6 +456,17 @@ public:
                 EnforceFullResourcesLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(false);
                 attach_full_prd = true;
+                std::time_t t_now = std::time(nullptr);
+                struct tm utc_tm{};
+                gmtime_r(&t_now, &utc_tm);
+                int32_t ymd = (utc_tm.tm_year + 1900) * 10000 + (utc_tm.tm_mon + 1) * 100 + utc_tm.tm_mday;
+                int32_t hm  = utc_tm.tm_hour * 100 + utc_tm.tm_min;
+                extra = {
+                    {"Date", ymd},
+                    {"Time", hm},
+                    {"FrL", json::array()},
+                    {"ASt", false}
+                };
             } else if (tx_type == "CAREERINIT") {
                 HandleCareerInitLocked(values);
                 EnforceFullResourcesLocked(prd_state_);
@@ -808,20 +827,18 @@ private:
         return ifs.tellg() > 64;
     }
 
+    // Strictly checks whether Career club creation (`CAREERINIT`) has completed.
+    // NOTE: Raw `NEWUSER` has `Car.Mai.Ini = false` and `Car.Mai.NFx = {HID:0, AID:0, TID:0}`,
+    // so `NFx.TID == 0` MUST NOT be treated as initialized!
     bool IsCareerInitializedLocked() const {
         if (!prd_state_.is_object() || !prd_state_.contains("Prf") || !prd_state_["Prf"].is_object()) {
             return false;
         }
         const auto& prf = prd_state_["Prf"];
         if (prf.contains("Car") && prf["Car"].is_object() &&
-            prf["Car"].contains("Mai") && prf["Car"]["Mai"].is_object()) {
-            if (prf["Car"]["Mai"].value("Ini", false)) {
-                return true;
-            }
-            if (prf["Car"]["Mai"].contains("NFx") && prf["Car"]["Mai"]["NFx"].is_object() &&
-                prf["Car"]["Mai"]["NFx"].contains("TID")) {
-                return true;
-            }
+            prf["Car"].contains("Mai") && prf["Car"]["Mai"].is_object() &&
+            prf["Car"]["Mai"].value("Ini", false)) {
+            return true;
         }
         if (prf.contains("Onb") && prf["Onb"].is_object() &&
             prf["Onb"].value("PkC", false) && prf["Onb"].value("PkM", false)) {
@@ -1359,7 +1376,12 @@ private:
             }
         }
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
-        extra = {{"PlayerID", pid}};
+        extra = {
+            {"PlayerID", pid},
+            {"BoostCost", 0},
+            {"BoostLevel", lev},
+            {"BoostMatches", nga}
+        };
     }
 
     void HandleAgentOrScoutLocked(const std::string& tx_type,
@@ -1529,6 +1551,15 @@ private:
         int32_t mat_done = car["Mai"].value("Mat", 0) + 1;
         car["Mai"]["Mat"] = mat_done;
 
+        bool season_finished = false;
+        int32_t settled_league_tid = active_tid;
+        int32_t settled_next_round = 1;
+        int32_t settled_nt = 16;
+        json prev_round_tids   = json::array();
+        json prev_round_scores = json::array();
+        json tbl_tids = json::array(), tbl_pla = json::array(), tbl_win = json::array();
+        json tbl_los  = json::array(), tbl_gof = json::array(), tbl_goa = json::array();
+
         if (car.contains("TIn") && car["TIn"].contains("Tou") && car["TIn"]["Tou"].is_array() &&
             !car["TIn"]["Tou"].empty()) {
             // Locate active league tournament (`Lea == true` or index 0)
@@ -1544,6 +1575,8 @@ private:
             const int32_t nro        = std::max(1, league.value("NRo", 15));
             auto& sta_arr            = league["Tab"]["Sta"];
             const int32_t nt         = std::clamp(league["Tab"].value("NT", 16), 2, 16);
+            settled_league_tid       = league_tid;
+            settled_nt               = nt;
 
             // `Fix` indices reference `SIn.Tea[0..nt-1]` (Seed Info team table), NOT `Tab.Sta`!
             auto resolve_seed_tid = [&](int32_t seed_idx) -> int32_t {
@@ -1653,8 +1686,17 @@ private:
                     return a.value("GoF", 0) > b.value("GoF", 0);
                 });
                 for (size_t i = 0; i < active_rows.size(); ++i) {
+                    tbl_tids.push_back(active_rows[i].value("TID", 0));
+                    tbl_pla.push_back(active_rows[i].value("Pla", 0));
+                    tbl_win.push_back(active_rows[i].value("Win", 0));
+                    tbl_los.push_back(active_rows[i].value("Los", 0));
+                    tbl_gof.push_back(active_rows[i].value("GoF", 0));
+                    tbl_goa.push_back(active_rows[i].value("GoA", 0));
                     sta_arr[i] = std::move(active_rows[i]);
                 }
+
+                prev_round_tids   = pro_tea;
+                prev_round_scores = pro_sco;
 
                 // Store settled round into `PRo` (padded to 128 ints like official schema)
                 while (pro_tea.size() < 128) pro_tea.push_back(0);
@@ -1662,6 +1704,8 @@ private:
                 league["PRo"] = {{"NT", nt}, {"NG", 1}, {"Tea", std::move(pro_tea)}, {"Sco", std::move(pro_sco)}};
 
                 const int32_t next_round = cur_round + 1;
+                settled_next_round = next_round;
+                season_finished    = (next_round >= nro);
                 league["Rou"] = next_round;
                 car["Mai"]["Rou"] = next_round;
 
@@ -1709,10 +1753,30 @@ private:
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
 
         extra = {
-            {"Finish", false},
+            {"Finish", season_finished},
+            {"TournID", settled_league_tid},
+            {"League", true},
+            {"Round", settled_next_round},
+            {"PrevRoundNumTeams", settled_nt},
+            {"PrevRoundNumGroups", 1},
+            {"PrevRoundUserGroup", 0},
+            {"PrevRoundTeamIDs", std::move(prev_round_tids)},
+            {"PrevRoundScores", std::move(prev_round_scores)},
+            {"LeagueTableNumTeams", settled_nt},
+            {"LeagueTableNumGroups", 1},
+            {"LeagueTableTeamIDs", std::move(tbl_tids)},
+            {"LeagueTablePlayed", std::move(tbl_pla)},
+            {"LeagueTableWin", std::move(tbl_win)},
+            {"LeagueTableLoss", std::move(tbl_los)},
+            {"LeagueTableGoalsFor", std::move(tbl_gof)},
+            {"LeagueTableGoalsAgainst", std::move(tbl_goa)},
             {"PMCredits", {{"Mat", 150}, {"Win", 100}, {"Gol", (hsc + asc) * 20}, {"Sta", 250}}},
             {"NewInjuryPlayerIDs", json::array()},
-            {"NewSuspensionPlayerIDs", json::array()}
+            {"NewInjuryIDs", json::array()},
+            {"NewInjuryNumGames", json::array()},
+            {"FinishedInjuryPlayerIDs", json::array()},
+            {"NewSuspensionPlayerIDs", json::array()},
+            {"FinishedSuspensionPlayerIDs", json::array()}
         };
     }
 
@@ -1925,6 +1989,9 @@ private:
         while (fix.size() < 512) fix.push_back(0);
 
         json base = {
+            {"UId", 1432490595},
+            {"PrDBv", 270100},
+            {"Tok", {{"TkS", "100669dc-b209-a2e6-b49e-33cc03d9920d"}}},
             {"Sys", {{"VDa", 27122026}, {"ERT", now_sec + 86400}, {"ClMT", now_sec}, {"SMT", now_sec}}},
             {"Prf", {
                 {"Onb", {{"PkC", true}, {"PkM", true}}},
