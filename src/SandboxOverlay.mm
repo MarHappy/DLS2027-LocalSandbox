@@ -30,6 +30,7 @@
 @property (nonatomic, strong) SandboxPassthroughWindow *overlayWindow;
 @property (nonatomic, strong) UIVisualEffectView *panelContainer;
 @property (nonatomic, strong) UILabel *metricsLabel;
+@property (nonatomic, strong) UILabel *bootTraceLabel;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) UIButton *modeToggleButton;
 @end
@@ -133,6 +134,13 @@
         @"MODE: %@ | ST_Pairs:%llu | Tpl:%zu | Rev:%lld | C:%lld G:%lld",
         modeBadge, st_pairs, cap_tpls, rev, coins, gems];
 
+    auto& trace = sandbox::server::BootTraceLogger::Instance();
+    uint64_t dnsCnt = trace.DnsQueryCount();
+    uint64_t evCnt  = trace.EventCount();
+    std::string lastEv = trace.LastEvent();
+    self.bootTraceLabel.text = [NSString stringWithFormat:@"DNS:%llu | Trace#%llu: %s",
+                                dnsCnt, evCnt, lastEv.c_str()];
+
     if (self.modeToggleButton) {
         if (isLocal) {
             self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.84 green:0.42 blue:0.12 alpha:0.92];
@@ -177,23 +185,30 @@
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
 
-    self.metricsLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 31.0, 382.0, 16.0)];
-    self.metricsLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.2 weight:UIFontWeightMedium];
+    self.metricsLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 31.0, 382.0, 15.0)];
+    self.metricsLabel.font = [UIFont monospacedDigitSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.metricsLabel.textColor = [UIColor colorWithRed:0.42 green:0.95 blue:0.66 alpha:1.0];
     self.metricsLabel.adjustsFontSizeToFitWidth = YES;
-    self.metricsLabel.minimumScaleFactor = 0.75;
+    self.metricsLabel.minimumScaleFactor = 0.72;
     self.metricsLabel.text = @"MODE: PASSTHROUGH_CAPTURE";
     [self.panelContainer.contentView addSubview:self.metricsLabel];
 
-    self.toastLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 48.0, 382.0, 16.0)];
-    self.toastLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    self.bootTraceLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 47.0, 382.0, 15.0)];
+    self.bootTraceLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.8 weight:UIFontWeightRegular];
+    self.bootTraceLabel.textColor = [UIColor colorWithRed:0.64 green:0.84 blue:1.0 alpha:1.0];
+    self.bootTraceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.bootTraceLabel.text = @"DNS:0 | Trace#0: Waiting...";
+    [self.panelContainer.contentView addSubview:self.bootTraceLabel];
+
+    self.toastLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 63.0, 382.0, 15.0)];
+    self.toastLabel.font = [UIFont systemFontOfSize:10.8 weight:UIFontWeightRegular];
     self.toastLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.42 alpha:1.0];
     self.toastLabel.adjustsFontSizeToFitWidth = YES;
     self.toastLabel.minimumScaleFactor = 0.75;
     self.toastLabel.text = @"3-Finger Double-Tap anywhere to show/hide";
     [self.panelContainer.contentView addSubview:self.toastLabel];
 
-    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 68.0, 410.0, 268.0)];
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 82.0, 410.0, 254.0)];
     scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     scroll.showsVerticalScrollIndicator = YES;
 

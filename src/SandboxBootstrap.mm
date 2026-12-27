@@ -1,7 +1,7 @@
 // SandboxBootstrap.mm
-// __attribute__((constructor)) Lifecycle Entry, Dual-Mode Network Rerouting,
-// Full <Security/SecureTransport.h> Hook Chain (Passthrough Capture & Local Plaintext Bypass),
-// NSURLProtocol Swizzling, and Background Loopback Microservice.
+// __attribute__((constructor)) Lifecycle Entry, Sideload Entitlement Compat,
+// Full <Security/SecureTransport.h> Hook Chain, NSURLSession sharedSession +
+// Passthrough Capture Forwarding, and Background Loopback Microservice.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -26,6 +26,7 @@
 
 #include "MachORebind.hpp"
 #include "SandboxDatabase.hpp"
+#include "SandboxEntitlementsCompat.h"
 #include "SandboxOverlay.h"
 #include "SandboxServer.hpp"
 
@@ -71,16 +72,25 @@ int hook_getaddrinfo(const char* nodename,
                      const char* servname,
                      const struct addrinfo* hints,
                      struct addrinfo** res) {
-    if (nodename != nullptr &&
-        sandbox::server::SandboxConfigManager::Instance().ShouldInterceptDnsHost(nodename)) {
-        std::string beacon_ip = sandbox::server::SandboxConfigManager::Instance().GetBeaconIP();
-        struct addrinfo local_hints{};
-        if (hints != nullptr) {
-            local_hints = *hints;
+    if (nodename != nullptr) {
+        auto& trace = sandbox::server::BootTraceLogger::Instance();
+        trace.IncrementDnsCount();
+
+        if (sandbox::server::SandboxConfigManager::Instance().ShouldInterceptDnsHost(nodename)) {
+            trace.Log("DNS", std::string("getaddrinfo(") + nodename + ") -> local_sandbox beacon");
+            std::string beacon_ip = sandbox::server::SandboxConfigManager::Instance().GetBeaconIP();
+            struct addrinfo local_hints{};
+            if (hints != nullptr) {
+                local_hints = *hints;
+            }
+            local_hints.ai_family = AF_INET;
+            local_hints.ai_flags &= ~AI_NUMERICHOST;
+            return orig_getaddrinfo(beacon_ip.c_str(), servname, &local_hints, res);
         }
-        local_hints.ai_family = AF_INET;
-        local_hints.ai_flags &= ~AI_NUMERICHOST;
-        return orig_getaddrinfo(beacon_ip.c_str(), servname, &local_hints, res);
+
+        if (sandbox::server::SandboxConfigManager::Instance().ShouldCapturePeerDomain(nodename)) {
+            trace.Log("DNS", std::string("getaddrinfo(") + nodename + ") -> passthrough");
+        }
     }
     return orig_getaddrinfo(nodename, servname, hints, res);
 }
@@ -160,6 +170,10 @@ OSStatus hook_SSLSetPeerDomainName(SSLContextRef context, const char* peerName, 
                              cfg.GetSandboxMode() == sandbox::server::SandboxMode::kPassthroughCapture &&
                              cfg.ShouldCapturePeerDomain(domain));
 
+        sandbox::server::BootTraceLogger::Instance().Log(
+            "SSL", "SSLSetPeerDomainName(" + domain + ") bypass=" +
+            (local_bypass ? "1" : "0") + " capture=" + (cap_enabled ? "1" : "0"));
+
         std::lock_guard<std::mutex> lk(g_ssl_mtx);
         auto& st = g_ssl_states[context];
         st.peer_domain               = std::move(domain);
@@ -181,7 +195,6 @@ OSStatus hook_SSLHandshake(SSLContextRef context) {
         }
     }
     if (local_bypass) {
-        // Plaintext loopback mode: immediately satisfy TLS handshake without sending ClientHello
         return errSecSuccess;
     }
     return orig_SSLHandshake ? orig_SSLHandshake(context) : errSecParam;
@@ -301,10 +314,39 @@ OSStatus hook_SSLClose(SSLContextRef context) {
 
 #pragma clang diagnostic pop
 
-// ==================== Objective-C NSURLProtocol Interceptor ====================
+// ==================== Objective-C NSURLSession & NSURLProtocol Interceptor ====================
+
+static NSArray<Class>* (*orig_session_protocolClasses)(id, SEL) = nullptr;
+static NSURLSession* (*orig_sessionWithConfigDelegateQueue)(id, SEL, NSURLSessionConfiguration*, id<NSURLSessionDelegate>, NSOperationQueue*) = nullptr;
+static NSURLSession* (*orig_sharedSession)(id, SEL) = nullptr;
 
 @interface DLS2027SandboxURLProtocol : NSURLProtocol
+@property (nonatomic, strong) NSURLSessionDataTask *forwardTask;
 @end
+
+static NSURLSession* GetCleanPassthroughNSURLSession(void) {
+    static NSURLSession *s_cleanSession = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *cleanCfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        NSMutableArray<Class> *filtered = [NSMutableArray array];
+        for (Class cls in cleanCfg.protocolClasses) {
+            if (cls != [DLS2027SandboxURLProtocol class]) {
+                [filtered addObject:cls];
+            }
+        }
+        cleanCfg.protocolClasses = filtered;
+        if (orig_sessionWithConfigDelegateQueue != nullptr) {
+            s_cleanSession = orig_sessionWithConfigDelegateQueue(
+                [NSURLSession class],
+                @selector(sessionWithConfiguration:delegate:delegateQueue:),
+                cleanCfg, nil, nil);
+        } else {
+            s_cleanSession = [NSURLSession sessionWithConfiguration:cleanCfg];
+        }
+    });
+    return s_cleanSession;
+}
 
 @implementation DLS2027SandboxURLProtocol
 
@@ -321,8 +363,18 @@ OSStatus hook_SSLClose(SSLContextRef context) {
         return NO;
     }
     NSString *path = request.URL.path.length > 0 ? request.URL.path : @"/";
-    return sandbox::server::SandboxConfigManager::Instance().ShouldInterceptRequest(
-        host.UTF8String, path.UTF8String);
+    std::string stdHost = host.UTF8String;
+    std::string stdPath = path.UTF8String;
+
+    auto& cfg = sandbox::server::SandboxConfigManager::Instance();
+    if (cfg.GetSandboxMode() == sandbox::server::SandboxMode::kPassthroughCapture) {
+        if (sandbox::server::SandboxConfigManager::IsStaticMediaPath(
+                sandbox::server::codec::ToLowerCopy(stdPath))) {
+            return NO;
+        }
+        return cfg.ShouldCapturePeerDomain(stdHost);
+    }
+    return cfg.ShouldInterceptRequest(stdHost, stdPath);
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
@@ -330,9 +382,6 @@ OSStatus hook_SSLClose(SSLContextRef context) {
 }
 
 - (void)startLoading {
-    NSMutableURLRequest *markedReq = [self.request mutableCopy];
-    [NSURLProtocol setProperty:@YES forKey:@"DLS2027SandboxHandled" inRequest:markedReq];
-
     NSData *bodyData = self.request.HTTPBody;
     if (bodyData == nil && self.request.HTTPBodyStream != nil) {
         NSInputStream *stream = self.request.HTTPBodyStream;
@@ -351,24 +400,104 @@ OSStatus hook_SSLClose(SSLContextRef context) {
         bodyData = accum;
     }
 
-    sandbox::server::HttpRequestContext ctx;
-    ctx.transport = "NSURLProtocol";
-    ctx.method    = self.request.HTTPMethod ? self.request.HTTPMethod.UTF8String : "GET";
-    ctx.host      = self.request.URL.host ? self.request.URL.host.UTF8String : "";
-    ctx.raw_path  = self.request.URL.path.length > 0 ? self.request.URL.path.UTF8String : "/";
-    ctx.query     = self.request.URL.query ? self.request.URL.query.UTF8String : "";
+    std::string method = self.request.HTTPMethod ? self.request.HTTPMethod.UTF8String : "GET";
+    std::string host   = self.request.URL.host ? self.request.URL.host.UTF8String : "";
+    std::string path   = self.request.URL.path.length > 0 ? self.request.URL.path.UTF8String : "/";
+    std::string query  = self.request.URL.query ? self.request.URL.query.UTF8String : "";
+    std::string fullUri = query.empty() ? path : (path + "?" + query);
 
+    std::map<std::string, std::string> reqHeaders;
     NSDictionary<NSString *, NSString *> *hdrs = self.request.allHTTPHeaderFields;
     for (NSString *k in hdrs) {
         NSString *v = hdrs[k];
         if (k && v) {
-            ctx.headers[k.UTF8String] = v.UTF8String;
+            reqHeaders[k.UTF8String] = v.UTF8String;
         }
     }
 
+    std::string reqBodyStr;
     if (bodyData != nil && bodyData.length > 0) {
-        ctx.body.assign(reinterpret_cast<const char *>(bodyData.bytes), bodyData.length);
+        reqBodyStr.assign(reinterpret_cast<const char *>(bodyData.bytes), bodyData.length);
     }
+
+    auto& cfg = sandbox::server::SandboxConfigManager::Instance();
+    if (cfg.GetSandboxMode() == sandbox::server::SandboxMode::kPassthroughCapture) {
+        sandbox::server::BootTraceLogger::Instance().Log(
+            "NSURL_PASS", method + " https://" + host + fullUri);
+
+        NSMutableURLRequest *forwardReq = [self.request mutableCopy];
+        [NSURLProtocol setProperty:@YES forKey:@"DLS2027SandboxHandled" inRequest:forwardReq];
+        if (forwardReq.HTTPBody == nil && bodyData != nil) {
+            forwardReq.HTTPBody = bodyData;
+        }
+
+        __weak typeof(self) weakSelf = self;
+        NSURLSession *cleanSession = GetCleanPassthroughNSURLSession();
+        self.forwardTask = [cleanSession dataTaskWithRequest:forwardReq
+                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+
+            if (error != nil) {
+                std::string errMsg = error.localizedDescription ? error.localizedDescription.UTF8String : "error";
+                sandbox::server::BootTraceLogger::Instance().Log(
+                    "NSURL_ERR", host + fullUri + " -> " + errMsg);
+                [strongSelf.client URLProtocol:strongSelf didFailWithError:error];
+                return;
+            }
+
+            int statusCode = 200;
+            std::map<std::string, std::string> respHeaders;
+            if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
+                statusCode = static_cast<int>(httpResp.statusCode);
+                NSDictionary *rh = httpResp.allHeaderFields;
+                for (id key in rh) {
+                    id val = rh[key];
+                    NSString *ks = [key description];
+                    NSString *vs = [val description];
+                    if (ks && vs) {
+                        respHeaders[ks.UTF8String] = vs.UTF8String;
+                    }
+                }
+            }
+
+            std::string respBodyStr;
+            if (data != nil && data.length > 0) {
+                respBodyStr.assign(reinterpret_cast<const char *>(data.bytes), data.length);
+            }
+
+            sandbox::server::SecureTransportCaptureManager::Instance().RecordExternalCapturedPair(
+                "NSURLProtocol", host, method, fullUri,
+                reqHeaders, reqBodyStr,
+                statusCode, respHeaders, respBodyStr);
+
+            if (response != nil) {
+                [strongSelf.client URLProtocol:strongSelf
+                            didReceiveResponse:response
+                            cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+            }
+            if (data != nil && data.length > 0) {
+                [strongSelf.client URLProtocol:strongSelf didLoadData:data];
+            }
+            [strongSelf.client URLProtocolDidFinishLoading:strongSelf];
+        }];
+        [self.forwardTask resume];
+        return;
+    }
+
+    // Local Sandbox Mode
+    sandbox::server::BootTraceLogger::Instance().Log(
+        "NSURL_SANDBOX", method + " https://" + host + fullUri);
+
+    sandbox::server::HttpRequestContext ctx;
+    ctx.transport = "NSURLProtocol";
+    ctx.method    = std::move(method);
+    ctx.host      = std::move(host);
+    ctx.raw_path  = std::move(path);
+    ctx.query     = std::move(query);
+    ctx.headers   = std::move(reqHeaders);
+    ctx.body      = std::move(reqBodyStr);
 
     auto pkt = sandbox::server::SandboxRouter::Instance().Dispatch(ctx);
 
@@ -396,11 +525,13 @@ OSStatus hook_SSLClose(SSLContextRef context) {
 }
 
 - (void)stopLoading {
+    if (self.forwardTask != nil) {
+        [self.forwardTask cancel];
+        self.forwardTask = nil;
+    }
 }
 
 @end
-
-static NSArray<Class>* (*orig_session_protocolClasses)(id, SEL) = nullptr;
 
 static NSArray<Class>* swizzled_session_protocolClasses(id self, SEL _cmd) {
     NSArray<Class> *existing = orig_session_protocolClasses ? orig_session_protocolClasses(self, _cmd) : @[];
@@ -413,14 +544,68 @@ static NSArray<Class>* swizzled_session_protocolClasses(id self, SEL _cmd) {
     return merged;
 }
 
+static NSURLSession* swizzled_sessionWithConfiguration_delegate_queue(id self,
+                                                                      SEL _cmd,
+                                                                      NSURLSessionConfiguration *configuration,
+                                                                      id<NSURLSessionDelegate> delegate,
+                                                                      NSOperationQueue *queue) {
+    if (configuration != nil) {
+        NSMutableArray<Class> *protos = [NSMutableArray arrayWithObject:[DLS2027SandboxURLProtocol class]];
+        for (Class cls in configuration.protocolClasses) {
+            if (cls != [DLS2027SandboxURLProtocol class]) {
+                [protos addObject:cls];
+            }
+        }
+        configuration.protocolClasses = protos;
+    }
+    return orig_sessionWithConfigDelegateQueue
+               ? orig_sessionWithConfigDelegateQueue(self, _cmd, configuration, delegate, queue)
+               : nil;
+}
+
+static NSURLSession* swizzled_sharedSession(__unused id self, __unused SEL _cmd) {
+    static NSURLSession *s_wrappedShared = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.protocolClasses = swizzled_session_protocolClasses(cfg, @selector(protocolClasses));
+        if (orig_sessionWithConfigDelegateQueue != nullptr) {
+            s_wrappedShared = orig_sessionWithConfigDelegateQueue(
+                [NSURLSession class],
+                @selector(sessionWithConfiguration:delegate:delegateQueue:),
+                cfg, nil, nil);
+        } else {
+            s_wrappedShared = orig_sharedSession ? orig_sharedSession(self, _cmd) : nil;
+        }
+    });
+    return s_wrappedShared ?: (orig_sharedSession ? orig_sharedSession(self, _cmd) : nil);
+}
+
 static void InstallNSURLSessionInterception() {
     [NSURLProtocol registerClass:[DLS2027SandboxURLProtocol class]];
+
     Class cfgClass = [NSURLSessionConfiguration class];
     Method protoMethod = class_getInstanceMethod(cfgClass, @selector(protocolClasses));
     if (protoMethod != nullptr) {
         orig_session_protocolClasses = reinterpret_cast<NSArray<Class>* (*)(id, SEL)>(
             method_setImplementation(protoMethod, reinterpret_cast<IMP>(swizzled_session_protocolClasses)));
     }
+
+    Class sessionCls = [NSURLSession class];
+    Method swcMethod = class_getClassMethod(sessionCls, @selector(sessionWithConfiguration:delegate:delegateQueue:));
+    if (swcMethod != nullptr) {
+        orig_sessionWithConfigDelegateQueue = reinterpret_cast<NSURLSession* (*)(id, SEL, NSURLSessionConfiguration*, id<NSURLSessionDelegate>, NSOperationQueue*)>(
+            method_setImplementation(swcMethod, reinterpret_cast<IMP>(swizzled_sessionWithConfiguration_delegate_queue)));
+    }
+
+    Method sharedMethod = class_getClassMethod(sessionCls, @selector(sharedSession));
+    if (sharedMethod != nullptr) {
+        orig_sharedSession = reinterpret_cast<NSURLSession* (*)(id, SEL)>(
+            method_setImplementation(sharedMethod, reinterpret_cast<IMP>(swizzled_sharedSession)));
+    }
+
+    sandbox::server::BootTraceLogger::Instance().Log(
+        "NSURLSession", "Swizzled protocolClasses + sharedSession + sessionWithConfiguration");
 }
 
 // ==================== Dynamic Library Constructor Entry ====================
@@ -454,6 +639,9 @@ static void DLS2027LocalSandboxConstructor(void) {
                                 error:nil];
         }
 
+        std::string bootTracePath = std::string(sandboxRoot.UTF8String) + "/logs/boot_trace.log";
+        sandbox::server::BootTraceLogger::Instance().Initialize(bootTracePath);
+
         NSString *bundlePresetsPath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"presets"];
         BOOL isDir = NO;
         std::string bundlePresetsStd;
@@ -466,6 +654,9 @@ static void DLS2027LocalSandboxConstructor(void) {
         sandbox::server::SandboxHttpServer::Instance().PreparePort(
             sandboxRoot.UTF8String, bundlePresetsStd, boundPort);
         g_loopback_port.store(boundPort, std::memory_order_release);
+        sandbox::server::BootTraceLogger::Instance().Log(
+            "Server", "Mode=" + sandbox::server::SandboxConfigManager::Instance().GetSandboxModeString() +
+            " LoopbackPort=" + std::to_string(boundPort));
 
         // 2. Install Non-Jailbroken W^X compliant BSD Socket + SecureTransport + ObjC URLProtocol hooks
         sandbox::hook::InstallRebindings({
@@ -484,18 +675,23 @@ static void DLS2027LocalSandboxConstructor(void) {
         });
         InstallNSURLSessionInterception();
 
-        // 3. Spawn background microservice event loop without blocking main UI / Metal render thread
+        // 3. Install Sideload Re-Signed Entitlement & ODR Compatibility Hooks
+        InstallSandboxEntitlementsCompatHooks();
+
+        // 4. Spawn background microservice event loop without blocking main UI / Metal render thread
         std::thread([]() {
             pthread_setname_np("com.dls2027.qa.localsandbox");
             sandbox::server::SandboxHttpServer::Instance().RunLoop();
         }).detach();
 
-        // 4. Defer UIKit floating QA console attachment until UIApplication finishes launching
+        // 5. Defer UIKit floating QA console attachment until UIApplication finishes launching
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
+                        sandbox::server::BootTraceLogger::Instance().Log(
+                            "UIKit", "UIApplicationDidFinishLaunchingNotification received");
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                                        dispatch_get_main_queue(), ^{
                             [SandboxOverlayManager installOverlayGesture];

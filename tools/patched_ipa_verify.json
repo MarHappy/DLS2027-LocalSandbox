@@ -1,0 +1,1171 @@
+{
+  "inspected_at_utc": "2026-12-27T06:20:24Z",
+  "ipa_file": "E:\\DLS27_v27.040_LocalSandbox_v2.ipa",
+  "ipa_size_bytes": 223183345,
+  "bundle_metadata": {
+    "bundle_identifier": "com.firsttouch.dls7",
+    "bundle_name": "DLS27",
+    "executable_name": "DLS",
+    "short_version": "27.040",
+    "build_version": "1",
+    "minimum_ios_version": "15.0",
+    "ui_file_sharing_enabled": true,
+    "ats_exception_domains": []
+  },
+  "macho_binary": {
+    "binary_path_in_ipa": "Payload/DLS.app/DLS",
+    "binary_size_bytes": 37093472,
+    "slices": [
+      {
+        "architecture": "arm64",
+        "uuid": "4FF595AA-7D88-3635-AD82-D56C24FB8995",
+        "filetype": 2,
+        "flags": "0x00a18085",
+        "rpaths": [
+          "/usr/lib/swift",
+          "@executable_path/Frameworks"
+        ],
+        "has_frameworks_rpath": true,
+        "linked_dylibs": [
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libc++.1.dylib",
+            "current_version": "2200.32.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libxml2.2.dylib",
+            "current_version": "10.9.0",
+            "compatibility_version": "10.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/WebKit.framework/WebKit",
+            "current_version": "625.2.8",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/AdSupport.framework/AdSupport",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+            "current_version": "1000.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+            "current_version": "2.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CFNetwork.framework/CFNetwork",
+            "current_version": "3896.200.61",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            "current_version": "2050.1.6",
+            "compatibility_version": "64.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreMedia.framework/CoreMedia",
+            "current_version": "3385.14.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony",
+            "current_version": "0.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreVideo.framework/CoreVideo",
+            "current_version": "776.2.0",
+            "compatibility_version": "1.2.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Foundation.framework/Foundation",
+            "current_version": "5027.1.8",
+            "compatibility_version": "300.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+            "current_version": "625.2.8",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/MarketplaceKit.framework/MarketplaceKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/MessageUI.framework/MessageUI",
+            "current_version": "3901.200.71",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+            "current_version": "1226.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Network.framework/Network",
+            "current_version": "6681.42.3",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+            "current_version": "1223.10.19",
+            "compatibility_version": "1.2.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/SafariServices.framework/SafariServices",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Security.framework/Security",
+            "current_version": "62460.40.78",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/StoreKit.framework/StoreKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration",
+            "current_version": "1453.40.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/UIKit.framework/UIKit",
+            "current_version": "9127.1.13",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libsqlite3.dylib",
+            "current_version": "408.0.0",
+            "compatibility_version": "9.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libz.1.dylib",
+            "current_version": "1.2.12",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/AppTrackingTransparency.framework/AppTrackingTransparency",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreMotion.framework/CoreMotion",
+            "current_version": "3186.0.22",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+            "current_version": "4.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libresolv.9.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libbz2.1.0.dylib",
+            "current_version": "1.0.8",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libiconv.2.dylib",
+            "current_version": "7.0.0",
+            "compatibility_version": "7.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libc++abi.dylib",
+            "current_version": "2200.32.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+            "current_version": "5027.1.8",
+            "compatibility_version": "150.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CloudKit.framework/CloudKit",
+            "current_version": "2720.17.6",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/PassKit.framework/PassKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreData.framework/CoreData",
+            "current_version": "1634.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreImage.framework/CoreImage",
+            "current_version": "7.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/EventKit.framework/EventKit",
+            "current_version": "1976.2.2",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/EventKitUI.framework/EventKitUI",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreBluetooth.framework/CoreBluetooth",
+            "current_version": "2701.7.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Social.framework/Social",
+            "current_version": "87.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+            "current_version": "1226.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Accounts.framework/Accounts",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/UserNotifications.framework/UserNotifications",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/WatchConnectivity.framework/WatchConnectivity",
+            "current_version": "224.100.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreLocation.framework/CoreLocation",
+            "current_version": "3186.0.22",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/OpenAL.framework/OpenAL",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Metal.framework/Metal",
+            "current_version": "383.1.2",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/MetalFX.framework/MetalFX",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/Contacts.framework/Contacts",
+            "current_version": "3846.200.91",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/GameKit.framework/GameKit",
+            "current_version": "821.1.16",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/AuthenticationServices.framework/AuthenticationServices",
+            "current_version": "625.2.8",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/AdServices.framework/AdServices",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/LinkPresentation.framework/LinkPresentation",
+            "current_version": "317.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/GameController.framework/GameController",
+            "current_version": "14.1.2",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/AdjustSigSdk.framework/AdjustSigSdk",
+            "current_version": "0.0.0",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/AppLovinSDK.framework/AppLovinSDK",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/MolocoSDK.framework/MolocoSDK",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/FBAudienceNetwork.framework/FBAudienceNetwork",
+            "current_version": "0.0.0",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/VungleAdsSDK.framework/VungleAdsSDK",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libobjc.A.dylib",
+            "current_version": "228.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libSystem.B.dylib",
+            "current_version": "1359.40.3",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/AdAttributionKit.framework/AdAttributionKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CoreText.framework/CoreText",
+            "current_version": "910.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/CryptoKit.framework/CryptoKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/DeclaredAgeRange.framework/DeclaredAgeRange",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/System/Library/Frameworks/MetricKit.framework/MetricKit",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/libcompression.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftAVFoundation.dylib",
+            "current_version": "2475.13.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftCore.dylib",
+            "current_version": "0.0.0",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreAudio.dylib",
+            "current_version": "482.208.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreFoundation.dylib",
+            "current_version": "120.100.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreImage.dylib",
+            "current_version": "3.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreLocation.dylib",
+            "current_version": "57.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreMIDI.dylib",
+            "current_version": "6.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftDarwin.dylib",
+            "current_version": "428.40.1",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftDispatch.dylib",
+            "current_version": "1605.40.4",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftMetal.dylib",
+            "current_version": "383.1.2",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftOSLog.dylib",
+            "current_version": "10.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftObjectiveC.dylib",
+            "current_version": "973.1.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftQuartzCore.dylib",
+            "current_version": "5.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftSpatial.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftUniformTypeIdentifiers.dylib",
+            "current_version": "919.1.13",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftXPC.dylib",
+            "current_version": "167.0.2",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswift_Concurrency.dylib",
+            "current_version": "0.0.0",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswift_StringProcessing.dylib",
+            "current_version": "0.0.0",
+            "compatibility_version": "0.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftos.dylib",
+            "current_version": "1090.40.3",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftsimd.dylib",
+            "current_version": "25.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftCoreGraphics.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftFoundation.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/usr/lib/swift/libswiftNetwork.dylib",
+            "current_version": "6681.42.3",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_WEAK_DYLIB",
+            "path": "/usr/lib/swift/libswiftUIKit.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+            "current_version": "8.1.13",
+            "compatibility_version": "1.0.0"
+          },
+          {
+            "load_command": "LC_LOAD_DYLIB",
+            "path": "@rpath/libLocalSandbox.dylib",
+            "current_version": "1.0.0",
+            "compatibility_version": "1.0.0"
+          }
+        ],
+        "segments": [
+          {
+            "segname": "__PAGEZERO",
+            "fileoff": 0,
+            "filesize": 0,
+            "initprot": 0,
+            "sections": []
+          },
+          {
+            "segname": "__TEXT",
+            "fileoff": 0,
+            "filesize": 32014336,
+            "initprot": 5,
+            "sections": [
+              {
+                "sectname": "__text",
+                "offset": 16384,
+                "size": 26403896
+              },
+              {
+                "sectname": "__stubs",
+                "offset": 26420280,
+                "size": 19680
+              },
+              {
+                "sectname": "__objc_stubs",
+                "offset": 26439968,
+                "size": 497792
+              },
+              {
+                "sectname": "__init_offsets",
+                "offset": 26937760,
+                "size": 4416
+              },
+              {
+                "sectname": "__objc_methlist",
+                "offset": 26942176,
+                "size": 390552
+              },
+              {
+                "sectname": "__const",
+                "offset": 27332736,
+                "size": 968564
+              },
+              {
+                "sectname": "__swift5_typeref",
+                "offset": 28301300,
+                "size": 80952
+              },
+              {
+                "sectname": "__objc_classname",
+                "offset": 28382256,
+                "size": 46781
+              },
+              {
+                "sectname": "__constg_swiftt",
+                "offset": 28429040,
+                "size": 116940
+              },
+              {
+                "sectname": "__swift5_fieldmd",
+                "offset": 28545980,
+                "size": 103352
+              },
+              {
+                "sectname": "__swift5_reflstr",
+                "offset": 28649344,
+                "size": 83385
+              },
+              {
+                "sectname": "__swift5_proto",
+                "offset": 28732732,
+                "size": 14556
+              },
+              {
+                "sectname": "__swift5_types",
+                "offset": 28747288,
+                "size": 6708
+              },
+              {
+                "sectname": "__cstring",
+                "offset": 28754000,
+                "size": 1274617
+              },
+              {
+                "sectname": "__objc_methname",
+                "offset": 30028624,
+                "size": 684316
+              },
+              {
+                "sectname": "__objc_methtype",
+                "offset": 30712944,
+                "size": 77958
+              },
+              {
+                "sectname": "__gcc_except_tab",
+                "offset": 30790904,
+                "size": 638408
+              },
+              {
+                "sectname": "__swift5_builtin",
+                "offset": 31429312,
+                "size": 1080
+              },
+              {
+                "sectname": "__swift5_assocty",
+                "offset": 31430392,
+                "size": 7712
+              },
+              {
+                "sectname": "__swift5_capture",
+                "offset": 31438104,
+                "size": 22444
+              },
+              {
+                "sectname": "__swift5_protos",
+                "offset": 31460548,
+                "size": 2048
+              },
+              {
+                "sectname": "__swift5_mpenum",
+                "offset": 31462596,
+                "size": 220
+              },
+              {
+                "sectname": "__ustring",
+                "offset": 31462816,
+                "size": 96116
+              },
+              {
+                "sectname": "__swift_as_entry",
+                "offset": 31558932,
+                "size": 124
+              },
+              {
+                "sectname": "__swift_as_ret",
+                "offset": 31559056,
+                "size": 136
+              },
+              {
+                "sectname": "__swift_as_cont",
+                "offset": 31559192,
+                "size": 48
+              },
+              {
+                "sectname": "__unwind_info",
+                "offset": 31559240,
+                "size": 297176
+              },
+              {
+                "sectname": "__eh_frame",
+                "offset": 31856416,
+                "size": 133820
+              },
+              {
+                "sectname": "__oslogstring",
+                "offset": 31997952,
+                "size": 47
+              }
+            ]
+          },
+          {
+            "segname": "__DATA_CONST",
+            "fileoff": 32014336,
+            "filesize": 1212416,
+            "initprot": 3,
+            "sections": [
+              {
+                "sectname": "__const",
+                "offset": 32014336,
+                "size": 785808
+              },
+              {
+                "sectname": "__cfstring",
+                "offset": 32800144,
+                "size": 365536
+              },
+              {
+                "sectname": "__objc_classlist",
+                "offset": 33165680,
+                "size": 16840
+              },
+              {
+                "sectname": "__objc_nlclslist",
+                "offset": 33182520,
+                "size": 104
+              },
+              {
+                "sectname": "__objc_catlist",
+                "offset": 33182624,
+                "size": 160
+              },
+              {
+                "sectname": "__objc_nlcatlist",
+                "offset": 33182784,
+                "size": 8
+              },
+              {
+                "sectname": "__objc_protolist",
+                "offset": 33182792,
+                "size": 3368
+              },
+              {
+                "sectname": "__objc_imageinfo",
+                "offset": 33186160,
+                "size": 8
+              },
+              {
+                "sectname": "__objc_intobj",
+                "offset": 33186168,
+                "size": 3024
+              },
+              {
+                "sectname": "__objc_arraydata",
+                "offset": 33189192,
+                "size": 480
+              },
+              {
+                "sectname": "__objc_arrayobj",
+                "offset": 33189672,
+                "size": 216
+              },
+              {
+                "sectname": "__objc_dictobj",
+                "offset": 33189888,
+                "size": 200
+              },
+              {
+                "sectname": "__got",
+                "offset": 33190088,
+                "size": 25656
+              }
+            ]
+          },
+          {
+            "segname": "__DATA",
+            "fileoff": 33226752,
+            "filesize": 1785856,
+            "initprot": 3,
+            "sections": [
+              {
+                "sectname": "__objc_const",
+                "offset": 33226752,
+                "size": 831096
+              },
+              {
+                "sectname": "__objc_selrefs",
+                "offset": 34057848,
+                "size": 150536
+              },
+              {
+                "sectname": "__objc_protorefs",
+                "offset": 34208384,
+                "size": 840
+              },
+              {
+                "sectname": "__objc_classrefs",
+                "offset": 34209224,
+                "size": 13128
+              },
+              {
+                "sectname": "__objc_superrefs",
+                "offset": 34222352,
+                "size": 8784
+              },
+              {
+                "sectname": "__objc_ivar",
+                "offset": 34231136,
+                "size": 30836
+              },
+              {
+                "sectname": "__objc_data",
+                "offset": 34261976,
+                "size": 147992
+              },
+              {
+                "sectname": "__data",
+                "offset": 34409968,
+                "size": 591347
+              },
+              {
+                "sectname": "__swift51_hooks",
+                "offset": 35001320,
+                "size": 184
+              },
+              {
+                "sectname": "__s_async_hook",
+                "offset": 35001504,
+                "size": 416
+              },
+              {
+                "sectname": "__swift56_hooks",
+                "offset": 35001920,
+                "size": 176
+              },
+              {
+                "sectname": "__thread_vars",
+                "offset": 35002096,
+                "size": 312
+              },
+              {
+                "sectname": "__thread_bss",
+                "offset": 0,
+                "size": 104
+              },
+              {
+                "sectname": "__common",
+                "offset": 0,
+                "size": 3095344
+              },
+              {
+                "sectname": "__bss",
+                "offset": 0,
+                "size": 770160
+              }
+            ]
+          },
+          {
+            "segname": "__LINKEDIT",
+            "fileoff": 35012608,
+            "filesize": 2080864,
+            "initprot": 1,
+            "sections": []
+          }
+        ]
+      }
+    ],
+    "bundled_frameworks": [
+      "AdjustSigSdk.framework/AdjustSigSdk",
+      "AdjustSigSdk.framework/Info.plist",
+      "AdjustSigSdk.framework/PrivacyInfo.xcprivacy",
+      "AppLovinAdapter.framework/AppLovinAdapter",
+      "AppLovinAdapter.framework/Info.plist",
+      "AppLovinSDK.framework/AppLovinSDK",
+      "AppLovinSDK.framework/Info.plist",
+      "AppLovinSDK.framework/PrivacyInfo.xcprivacy",
+      "FBAudienceNetwork.framework/FBAudienceNetwork",
+      "FBAudienceNetwork.framework/Info.plist",
+      "FBAudienceNetwork.framework/PkgInfo",
+      "FBAudienceNetwork.framework/PrivacyInfo.xcprivacy",
+      "FirebaseAnalytics.framework/FirebaseAnalytics",
+      "FirebaseAnalytics.framework/Info.plist",
+      "GoogleAdsOnDeviceConversion.framework/GoogleAdsOnDeviceConversion",
+      "GoogleAdsOnDeviceConversion.framework/Info.plist",
+      "GoogleAppMeasurement.framework/GoogleAppMeasurement",
+      "GoogleAppMeasurement.framework/Info.plist",
+      "GoogleAppMeasurementIdentitySupport.framework/GoogleAppMeasurementIdentitySupport",
+      "GoogleAppMeasurementIdentitySupport.framework/Info.plist",
+      "GoogleMobileAds.framework/GoogleMobileAds",
+      "GoogleMobileAds.framework/Info.plist",
+      "GoogleMobileAds.framework/PrivacyInfo.xcprivacy",
+      "LiftoffMonetizeAdapter.framework/Info.plist",
+      "LiftoffMonetizeAdapter.framework/LiftoffMonetizeAdapter",
+      "MTGSDK.framework/Info.plist",
+      "MTGSDK.framework/MTGSDK",
+      "MTGSDK.framework/PrivacyInfo.xcprivacy",
+      "MTGSDKBanner.framework/Info.plist",
+      "MTGSDKBanner.framework/MTGSDKBanner",
+      "MTGSDKBidding.framework/Info.plist",
+      "MTGSDKBidding.framework/MTGSDKBidding",
+      "MTGSDKInterstitialVideo.framework/Info.plist",
+      "MTGSDKInterstitialVideo.framework/MTGSDKInterstitialVideo",
+      "MTGSDKNativeAdvanced.framework/Info.plist",
+      "MTGSDKNativeAdvanced.framework/MTGSDKNativeAdvanced",
+      "MTGSDKNewInterstitial.framework/Info.plist",
+      "MTGSDKNewInterstitial.framework/MTGSDKNewInterstitial",
+      "MTGSDKReward.framework/Info.plist",
+      "MTGSDKReward.framework/MTGSDKReward",
+      "MTGSDKSplash.framework/Info.plist",
+      "MTGSDKSplash.framework/MTGSDKSplash",
+      "MetaAdapter.framework/Info.plist",
+      "MetaAdapter.framework/MetaAdapter",
+      "MintegralAdapter.framework/Info.plist",
+      "MintegralAdapter.framework/MintegralAdapter",
+      "MolocoAdapter.framework/Info.plist",
+      "MolocoAdapter.framework/MolocoAdapter",
+      "MolocoSDK.framework/Assets.car",
+      "MolocoSDK.framework/Info.plist",
+      "MolocoSDK.framework/MolocoSDK",
+      "MolocoSDK.framework/PrivacyInfo.xcprivacy",
+      "MolocoSDK.framework/mraid.js.ignore",
+      "UnityAdapter.framework/Info.plist",
+      "UnityAdapter.framework/UnityAdapter",
+      "UnityAds.framework/Info.plist",
+      "UnityAds.framework/PrivacyInfo.xcprivacy",
+      "UnityAds.framework/UnityAds",
+      "UnityAds.framework/omid-session-client-v1.js",
+      "UnityAds.framework/omsdk-v1.js",
+      "UserMessagingPlatform.framework/Info.plist",
+      "UserMessagingPlatform.framework/PrivacyInfo.xcprivacy",
+      "UserMessagingPlatform.framework/UserMessagingPlatform",
+      "VungleAdsSDK.framework/Info.plist",
+      "VungleAdsSDK.framework/PrivacyInfo.xcprivacy",
+      "VungleAdsSDK.framework/VungleAdsSDK",
+      "libLocalSandbox.dylib"
+    ]
+  },
+  "discovered_network_surface": {
+    "candidate_domains": [
+      "adjust-skadnetwork.com",
+      "admob-gmats.uc.r.appspot.com",
+      "analytics.adjust.com",
+      "analytics.adjust.io",
+      "api.ftpub.net",
+      "app-analytics-services-att.com",
+      "app-analytics-services.com",
+      "badad.googleplex.com",
+      "cdn-adn-https-new.mtgglobals.com",
+      "consent.adjust.cn",
+      "consent.adjust.com",
+      "consent.adjust.io",
+      "consent.eu.adjust.com",
+      "consent.tr.adjust.com",
+      "consent.us.adjust.com",
+      "console.firebase.google.com",
+      "d1tru86qrby720.cloudfront.net",
+      "d2rgopxhbo2gka.cloudfront.net",
+      "dls7.cf.api.ftpub.net",
+      "dls7.cf.cdn.ftpub.net",
+      "dls7.ftpcf.net",
+      "dream-league-soccer-2020.firebaseio.com",
+      "dummyapiverylong-dummy.google.com",
+      "firebase-settings.crashlytics.com",
+      "firebase.google.com",
+      "ftgdls7.b-cdn.net",
+      "ftgdls7.cachefly.net",
+      "fundingchoicesmessages.google.com",
+      "gateway.unityads.unity3d.com",
+      "gdpr.adjust.com",
+      "gdpr.adjust.io",
+      "google.com",
+      "googleads.g.doubleclick-cn.net",
+      "googleads.g.doubleclick.net",
+      "local.com",
+      "muf.app-ads-services.com",
+      "odf.app-ads-services.com",
+      "odm.app-ads-services.com",
+      "pagead2.googlesyndication.com",
+      "ssrv.adjust.com",
+      "ssrv.adjust.io",
+      "subscription.adjust.com",
+      "subscription.adjust.io",
+      "support.ftgames.com",
+      "www.app-ads-services.com",
+      "www.google.com",
+      "www.googleadservices.com"
+    ],
+    "discovered_urls": [
+      "https://adjust-skadnetwork.com",
+      "https://admob-gmats.uc.r.appspot.com",
+      "https://analytics.adjust.com",
+      "https://analytics.adjust.io",
+      "https://api.ftpub.net/IAPValidationStage/lambdastart_%i",
+      "https://app-analytics-services-att.com/a",
+      "https://app-analytics-services.com/a",
+      "https://app-analytics-services.com/config/app/%@?",
+      "https://app-analytics-services.com/sdk-exp",
+      "https://app-analytics-services.com/skan",
+      "https://badad.googleplex.com/s/reportAd",
+      "https://cdn-adn-https-new.mtgglobals.com/i/25/03/14/18/50/u-5Imr25zC1Z.jpg",
+      "https://consent.adjust.cn",
+      "https://consent.adjust.com",
+      "https://consent.adjust.io",
+      "https://consent.eu.adjust.com",
+      "https://consent.tr.adjust.com",
+      "https://consent.us.adjust.com",
+      "https://console.firebase.google.com/",
+      "https://d1tru86qrby720.cloudfront.net/hostsetting",
+      "https://d1tru86qrby720.cloudfront.net/hostsetting-mtgglobals",
+      "https://d2rgopxhbo2gka.cloudfront.net",
+      "https://dls7.cf.api.ftpub.net/DLS_Frontline_%i%s",
+      "https://dls7.cf.cdn.ftpub.net/dls7/DeviceOnlineCheck.txt",
+      "https://dls7.cf.cdn.ftpub.net/dls7/html_ios/appreview.html",
+      "https://dls7.cf.cdn.ftpub.net/dls7/html_ios/customdata.html",
+      "https://dls7.cf.cdn.ftpub.net/dls7/html_ios/privacypolicy.html",
+      "https://dls7.cf.cdn.ftpub.net/dls7/html_ios/termsofservice.html",
+      "https://dls7.cf.cdn.ftpub.net/dls7/html_ios/updateapp.html",
+      "https://dls7.cf.cdn.ftpub.net/dls7/playerphotos/%i_%i.webp",
+      "https://dls7.ftpcf.net/AssetDelivery",
+      "https://dream-league-soccer-2020.firebaseio.com",
+      "https://dummyapiverylong-dummy.google.com/dummy/api/very/long",
+      "https://firebase-settings.crashlytics.com",
+      "https://firebase.google.com/docs/cloud-messaging/ios/client#fetching-the-current-registration-token.",
+      "https://firebase.google.com/docs/crashlytics/get-started?platform=ios#force-test-crash",
+      "https://firebase.google.com/docs/ios/setup#initialize_firebase_in_your_app",
+      "https://ftgdls7.b-cdn.net",
+      "https://ftgdls7.cachefly.net",
+      "https://fundingchoicesmessages.google.com/a/consent",
+      "https://gdpr.adjust.com",
+      "https://gdpr.adjust.io",
+      "https://google.com/dfp.",
+      "https://googleads.g.doubleclick-cn.net/getconfig/pubsetting",
+      "https://googleads.g.doubleclick-cn.net/mads/static/mad/sdk/native/sdk-core-loader-inline.html?rcd=1",
+      "https://googleads.g.doubleclick.net/getconfig/pubsetting",
+      "https://googleads.g.doubleclick.net/mads/static/mad/sdk/native/production/mraid/v3/mraid_app_banner.js",
+      "https://googleads.g.doubleclick.net/mads/static/mad/sdk/native/production/mraid/v3/mraid_app_expanded_banner.js",
+      "https://googleads.g.doubleclick.net/mads/static/mad/sdk/native/production/native_ads.html",
+      "https://googleads.g.doubleclick.net/mads/static/sdk/native/sdk-core-v40.html",
+      "https://local.com/sct/ios/8.0.1/1111/ecPlayable.zip",
+      "https://local.com/sct/ios/8.0.1/1111/video904.zip",
+      "https://local.com/sct/ios/8.0.7/260430/customWebview.zip",
+      "https://local.com/sct/ios/8.0.7/260511/big201.zip",
+      "https://local.com/sct/ios/8.0.7/260722/native_default.zip",
+      "https://local.com/sct/ios/8.1.6/260714/banner_default.zip",
+      "https://local.com/sct/ios/8.1.6/260723/mtg_uikit.zip",
+      "https://local.com/sct/ios/8.1.6/260807/ec404.zip",
+      "https://muf.app-ads-services.com/muf/psm/config?%@",
+      "https://muf.app-ads-services.com/muf/psm/groupids?%@",
+      "https://muf.app-ads-services.com/muf/psm/groupids?version=1.0&bundle_id=%@&retry_count=%d",
+      "https://odf.app-ads-services.com/odf/config?version=1.0&bundle_id=%@&sdk_version=odm-sdk-i-v%@",
+      "https://odm.app-ads-services.com/odm/config?%@",
+      "https://odm.app-ads-services.com/odm/psm?%@&tfo=%0.f",
+      "https://odm.app-ads-services.com/odm/psm?%@&tss=%0.f",
+      "https://odm.app-ads-services.com/odm/validate?%@",
+      "https://pagead2.googlesyndication.com/pagead/gen_204",
+      "https://ssrv.adjust.com",
+      "https://ssrv.adjust.io",
+      "https://subscription.adjust.com",
+      "https://subscription.adjust.io",
+      "https://support.ftgames.com/hc/en-us/articles/360008904718-DLS20-Why-have-I-been-blocked-from-playing-DLS20-",
+      "https://www.app-ads-services.com/pagead/conversion/app/psm?version=1.1&retry_count=%d",
+      "https://www.google.com/dfp/debugSignals",
+      "https://www.google.com/dfp/inAppPreview",
+      "https://www.google.com/dfp/linkDevice",
+      "https://www.google.com/dfp/sendDebugData",
+      "https://www.googleadservices.com/pagead/conversion/app/deeplink?sdk_version=%@&rdid=%@&id_type=idfa&bundleid=%@&retry=%@"
+    ],
+    "discovered_api_routes": [
+      "/AssetDelivery",
+      "/DLS_Frontline_%i%s",
+      "/IAPValidationStage/lambdastart_%i",
+      "/config/app/%@",
+      "/dls7/DeviceOnlineCheck.txt",
+      "/v1/projects/%",
+      "/v2/purchase",
+      "/v6/P3Ozs7c3Nzl5eX19fXg4OChoaHf39",
+      "/v8/Pz"
+    ],
+    "recommended_route_aliases": {
+      "/AssetDelivery": "/AssetDelivery",
+      "/DLS_Frontline_%i%s": "/internal/dls_frontline",
+      "/IAPValidationStage/lambdastart_%i": "/internal/iap_validation",
+      "/dls7/DeviceOnlineCheck.txt": "/dls7/DeviceOnlineCheck.txt"
+    },
+    "unmapped_routes_for_traffic_logger": [
+      "/config/app/%@",
+      "/v1/projects/%",
+      "/v2/purchase",
+      "/v6/P3Ozs7c3Nzl5eX19fXg4OChoaHf39",
+      "/v8/Pz"
+    ]
+  }
+}

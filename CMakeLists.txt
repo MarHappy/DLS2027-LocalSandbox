@@ -25,6 +25,7 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 add_library(LocalSandbox SHARED
     src/SandboxDatabase.cpp
+    src/SandboxEntitlementsCompat.mm
     src/SandboxOverlay.mm
     src/SandboxBootstrap.mm
 )

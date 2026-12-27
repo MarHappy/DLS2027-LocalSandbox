@@ -999,6 +999,82 @@ private:
     json fallback_template_;
 };
 
+class BootTraceLogger {
+public:
+    static BootTraceLogger& Instance() {
+        static BootTraceLogger s_boot;
+        return s_boot;
+    }
+
+    void Initialize(const std::string& log_file_path) noexcept {
+        try {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                log_path_ = log_file_path;
+            }
+            Log("BOOT", "DLS2027LocalSandbox v3 BootTraceLogger initialized");
+        } catch (...) {
+        }
+    }
+
+    void IncrementDnsCount() noexcept {
+        dns_queries_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Log(const std::string& tag, const std::string& message) noexcept {
+        try {
+            struct timespec ts{};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            struct tm utc_tm{};
+            gmtime_r(&ts.tv_sec, &utc_tm);
+            char ts_buf[40]{};
+            long ms = ts.tv_nsec / 1000000L;
+            std::snprintf(ts_buf, sizeof(ts_buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03ldZ",
+                          utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
+                          utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec, ms);
+
+            std::string clean_tag = codec::SanitizeUtf8(tag);
+            std::string clean_msg = codec::SanitizeUtf8(message);
+            std::string summary   = "[" + clean_tag + "] " + clean_msg;
+            std::string line      = "[" + std::string(ts_buf) + "] " + summary + "\n";
+
+            event_count_.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(mtx_);
+            last_event_ = summary;
+            if (!log_path_.empty()) {
+                FILE* fp = std::fopen(log_path_.c_str(), "ab");
+                if (fp != nullptr) {
+                    std::fwrite(line.data(), 1, line.size(), fp);
+                    std::fflush(fp);
+                    std::fclose(fp);
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    uint64_t EventCount() const noexcept {
+        return event_count_.load(std::memory_order_relaxed);
+    }
+
+    uint64_t DnsQueryCount() const noexcept {
+        return dns_queries_.load(std::memory_order_relaxed);
+    }
+
+    std::string LastEvent() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return last_event_;
+    }
+
+private:
+    BootTraceLogger() = default;
+    mutable std::mutex mtx_;
+    std::string log_path_;
+    std::string last_event_{"[BOOT] Waiting..."};
+    std::atomic<uint64_t> event_count_{0};
+    std::atomic<uint64_t> dns_queries_{0};
+};
+
 class TrafficLogger {
 public:
     static TrafficLogger& Instance() {
@@ -1066,7 +1142,8 @@ public:
                                    const std::map<std::string, std::string>& resp_headers,
                                    const std::string& resp_decoded_body,
                                    const std::string& resp_compression,
-                                   const std::string& saved_capture_file) noexcept {
+                                   const std::string& saved_capture_file,
+                                   const std::string& transport_name = "SecureTransport") noexcept {
         total_requests_.fetch_add(1, std::memory_order_relaxed);
         secure_transport_pairs_.fetch_add(1, std::memory_order_relaxed);
 
@@ -1113,7 +1190,7 @@ public:
                 {"timestamp_ms", NowMs()},
                 {"iso_utc", NowIsoUtc()},
                 {"mode", "passthrough_capture"},
-                {"transport", "SecureTransport"},
+                {"transport", transport_name},
                 {"capture_template_file", saved_capture_file},
                 {"request", req_block},
                 {"response", resp_block}
@@ -1298,8 +1375,32 @@ public:
         }
 
         for (const auto& pair : flushed) {
-            PersistCapturedPair(resolved_domain, pair.first, pair.second);
+            PersistCapturedPair(resolved_domain, pair.first, pair.second, "SecureTransport");
         }
+    }
+
+    void RecordExternalCapturedPair(const std::string& transport_name,
+                                    const std::string& host,
+                                    const std::string& method,
+                                    const std::string& uri,
+                                    const std::map<std::string, std::string>& req_headers,
+                                    const std::string& req_raw_body,
+                                    int resp_status,
+                                    const std::map<std::string, std::string>& resp_headers,
+                                    const std::string& resp_raw_body) noexcept {
+        ParsedHttpRequest req;
+        req.method   = method;
+        req.uri      = uri;
+        req.host     = host;
+        req.headers  = req_headers;
+        req.raw_body = req_raw_body;
+
+        ParsedHttpResponse resp;
+        resp.status_code = resp_status;
+        resp.headers     = resp_headers;
+        resp.raw_body    = resp_raw_body;
+
+        PersistCapturedPair(host, req, resp, transport_name);
     }
 
     size_t CountSavedTemplates() const {
@@ -1590,7 +1691,8 @@ private:
 
     void PersistCapturedPair(const std::string& peer_domain,
                              const ParsedHttpRequest& req,
-                             const ParsedHttpResponse& resp) noexcept {
+                             const ParsedHttpResponse& resp,
+                             const std::string& transport_name = "SecureTransport") noexcept {
         try {
             std::string decoded_req, req_comp;
             codec::DecodeCompressedBody(req.raw_body, req.headers, decoded_req, req_comp);
@@ -1630,6 +1732,7 @@ private:
                     }
 
                     json meta = {
+                        {"transport", transport_name},
                         {"method", codec::SanitizeUtf8(req.method)},
                         {"host", codec::SanitizeUtf8(peer_domain.empty() ? req.host : peer_domain)},
                         {"uri", codec::SanitizeUtf8(req.uri)},
@@ -1656,7 +1759,13 @@ private:
                 peer_domain.empty() ? req.host : peer_domain,
                 req.method, req.uri, req.headers, decoded_req, req_comp,
                 resp.status_code, resp.headers, decoded_resp, resp_comp,
-                saved_rel);
+                saved_rel, transport_name);
+
+            BootTraceLogger::Instance().Log(
+                transport_name,
+                req.method + " " + (peer_domain.empty() ? req.host : peer_domain) + req.uri +
+                " -> HTTP " + std::to_string(resp.status_code) +
+                " (" + std::to_string(decoded_resp.size()) + "B)");
         } catch (...) {
         }
     }
