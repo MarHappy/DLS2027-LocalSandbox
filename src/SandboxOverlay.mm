@@ -131,8 +131,8 @@
     NSString *lastTxObj = [NSString stringWithUTF8String:snap.last_tx.c_str()] ?: @"NONE";
 
     self.metricsLabel.text = [NSString stringWithFormat:
-        @"CHẾ ĐỘ: %@ | CLB: %@ | Cầu thủ: %zu",
-        modeBadge, clubObj, snap.squad_size];
+        @"CHẾ ĐỘ: %@ | CLB: %@ | Cầu thủ: %zu | SP: PREMIUM (%d/21)",
+        modeBadge, clubObj, snap.squad_size, static_cast<int>(snap.season_pass_tier)];
 
     self.bootTraceLabel.text = [NSString stringWithFormat:
         @"Vàng: %lld | KC: %lld | TX#%llu: %@",
@@ -186,7 +186,7 @@
     [self.panelContainer addGestureRecognizer:pan];
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
-    titleLabel.text = @"DLS 2027 LocalSandbox v4.1 - Bảng Điều Khiển";
+    titleLabel.text = @"DLS 2027 LocalSandbox v4.2 - Bảng Điều Khiển";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
@@ -220,6 +220,7 @@
 
     NSArray<NSString *> *btnTitles = @[
         @"Bơm Full Tài Nguyên (88M Vàng, 888K KC, 999 Full HLV/Scout)",
+        @"Kích Hoạt Season Pass Premium & Mở Khóa Full Cấp 21",
         @"Nâng Max Chỉ Số Đội Hình Hiện Tại (Full 100 / Thẻ Đen)",
         @"Làm Mới TTCN Toàn Siêu Sao 84-87+ & Hồi 100% Thể Lực",
         @"Chế Độ: [SMART_AUTO] -> Chuyển Sang LOCAL_SANDBOX",
@@ -228,8 +229,9 @@
         @"Đóng Bảng Điều Khiển"
     ];
 
-    SEL actions[7] = {
+    SEL actions[8] = {
         @selector(actionRefillResources),
+        @selector(actionUnlockFullSeasonPass),
         @selector(actionMaxOutSquadStats),
         @selector(actionHealAndRefreshMarket),
         @selector(actionToggleSandboxMode),
@@ -243,12 +245,14 @@
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.frame = CGRectMake(14.0, curY, 382.0, 34.0);
         btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        if (i == 3) {
+        if (i == 1) {
+            btn.backgroundColor = [UIColor colorWithRed:0.78 green:0.54 blue:0.10 alpha:0.94];
+        } else if (i == 4) {
             self.modeToggleButton = btn;
             btn.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
-        } else if (i == 4 || i == 5) {
+        } else if (i == 5 || i == 6) {
             btn.backgroundColor = [UIColor colorWithRed:0.42 green:0.32 blue:0.78 alpha:0.90];
-        } else if (i == 6) {
+        } else if (i == 7) {
             btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
         } else {
             btn.backgroundColor = [UIColor colorWithRed:0.15 green:0.46 blue:0.90 alpha:0.90];
@@ -428,7 +432,15 @@
     sandbox::dls27::DLS27PrDEngine::Instance().QARefillAllResources();
     (void)sandbox::db::SandboxDatabase::Instance().QARefillResources();
     [self refreshMetricsHeader];
-    self.toastLabel.text = @"Đã nạp 88,888,888 Vàng + 888,888 KC + 999 Full HLV/Scout!";
+    self.toastLabel.text = @"Đã nạp 88M Vàng + 888K KC + 999 HLV/Scout & Active Season Pass!";
+}
+
+- (void)actionUnlockFullSeasonPass {
+    int32_t tier = sandbox::dls27::DLS27PrDEngine::Instance().QAUnlockFullSeasonPassTiers();
+    [self refreshMetricsHeader];
+    self.toastLabel.text = [NSString stringWithFormat:
+        @"Đã kích hoạt Season Pass Premium + Mở Cấp %d/21 (vào Season Pass để nhận quà)",
+        static_cast<int>(tier)];
 }
 
 - (void)actionMaxOutSquadStats {
@@ -451,7 +463,7 @@
     bool ok = sandbox::server::SandboxConfigManager::Instance().ReloadConfig(summary);
     [self refreshMetricsHeader];
     self.toastLabel.text = [NSString stringWithFormat:@"%@: %s",
-                            ok ? @"配置重载成功" : @"配置重载告警", summary.c_str()];
+                            ok ? @"Đã tải lại cấu hình" : @"Cảnh báo cấu hình", summary.c_str()];
 }
 
 - (void)actionExportSnapshot {
@@ -470,8 +482,8 @@
     std::string msg;
     bool ok = sandbox::db::SandboxDatabase::Instance().ExportSnapshot(destPath.UTF8String, msg);
     self.toastLabel.text = ok
-        ? [NSString stringWithFormat:@"已导出至 文件App -> LocalSandbox/Exports/%@", fileName]
-        : [NSString stringWithFormat:@"导出失败: %s", msg.c_str()];
+        ? [NSString stringWithFormat:@"Đã xuất -> Tệp/LocalSandbox/Exports/%@", fileName]
+        : [NSString stringWithFormat:@"Xuất thất bại: %s", msg.c_str()];
 }
 
 - (void)actionImportSnapshot {
@@ -491,7 +503,7 @@
         }
     }
     if (!candidate) {
-        self.toastLabel.text = @"请先将备份 .db 放入 文件App -> LocalSandbox/Imports/";
+        self.toastLabel.text = @"Hãy chép tệp .db vào Tệp -> LocalSandbox/Imports/";
         return;
     }
 
@@ -499,7 +511,7 @@
     bool ok = sandbox::db::SandboxDatabase::Instance().HotSwapImport(candidate.UTF8String, msg);
     [self refreshMetricsHeader];
     self.toastLabel.text = [NSString stringWithFormat:@"%@ (%s)",
-                            ok ? @"存档热替换成功" : @"热替换拒绝", msg.c_str()];
+                            ok ? @"Đã nhập snapshot thành công" : @"Nhập thất bại", msg.c_str()];
 }
 
 - (void)actionCloseOverlay {

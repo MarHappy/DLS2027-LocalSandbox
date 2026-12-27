@@ -259,11 +259,13 @@ public:
             // Attempt zero-friction takeover from host's existing DOCS:RemoteProfile.dat
             if (TryImportHostRemoteProfileDatLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(false);
                 SavePrdStateToDiskLocked();
             }
         } else {
             EnforceFullResourcesLocked(prd_state_);
+            EnsureSeasonPassActivatedLocked(prd_state_);
             SavePrdStateToDiskLocked();
         }
     }
@@ -298,6 +300,7 @@ public:
             // Lazy re-check host RemoteProfile.dat in case host wrote it during session
             if (TryImportHostRemoteProfileDatLocked() && IsCareerInitializedLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
                 SavePrdStateToDiskLocked();
                 return false;
             }
@@ -364,6 +367,7 @@ public:
             }
 
             EnforceFullResourcesLocked(prd_state_);
+            EnsureSeasonPassActivatedLocked(prd_state_);
             if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
                 inner_resp["PrD"] = json::object();
             }
@@ -375,6 +379,7 @@ public:
             }
             inner_resp["PrD"]["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
             inner_resp["PrD"]["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
+            inner_resp["PrD"]["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
             inner_resp["PrD"]["Prf"]["DrT"]["CKU"] = true;
             inner_resp["PrD"]["Prf"]["DrT"]["CLU"] = true;
             SavePrdStateToDiskLocked();
@@ -436,6 +441,15 @@ public:
                 EnsureStarMarketPopulatedLocked(true);
                 pending_qa_star_market_ = false;
                 force_qa_full_sync      = true;
+            }
+            if (pending_qa_max_season_pass_) {
+                EnsureSeasonPassActivatedLocked(prd_state_);
+                prd_state_["Prf"]["SPa"]["CuT"] = 21;
+                prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(prd_state_["Prf"]["SPa"].value("SXP", 0), 8800);
+                prd_state_["Prf"]["SPa"]["PoT"] = 0;
+                prd_state_["Prf"]["SPa"]["PTW"] = true;
+                pending_qa_max_season_pass_ = false;
+                force_qa_full_sync          = true;
             }
             pending_full_prd_sync_ = false;
 
@@ -510,6 +524,18 @@ public:
                 HandleCareerEndMatchLocked(values, prd_delta, extra);
             } else if (tx_type == "CAREERNEXTSEASON") {
                 HandleCareerNextSeasonLocked(prd_delta, extra);
+            } else if (tx_type == "SEASONPASS_PAYTHROUGHTIER" || tx_type == "SEASONPASS_COLLECTPRIZE" ||
+                       tx_type == "SEASONPASS_COLLECTBANK" || tx_type == "SEASONPASS_STARTSEASON" ||
+                       tx_type == "SEASONPASS_ENDSEASON") {
+                HandleSeasonPassActionLocked(tx_type, values, prd_delta, extra);
+            } else if (tx_type == "DAILYOBJECTIVESCOLLECTREWARDS") {
+                HandleDailyObjectivesCollectLocked(values, prd_delta, extra);
+            } else if (tx_type == "DREAMPOINTSBOOST_BUY") {
+                extra["PBL"] = values.value("Lev", 2);
+            } else if (tx_type == "CLAIMANNUITYREWARD" || tx_type == "STARTFREEANNUITY") {
+                extra["AnID"] = values.value("ID", 1);
+            } else if (tx_type == "EXCHANGE_AGENTS") {
+                extra["SpecialPlayerReplacementCommonCoaches"] = 1;
             } else if (tx_type == "IAP_UPDATESTOREDIAP" || tx_type == "IAP_VERIFY" ||
                        tx_type == "BUY_PROMO_GEMS" || tx_type == "CURRENCY_CONVERT") {
                 HandleStoreIapLocked(tx_type, values, extra);
@@ -520,8 +546,9 @@ public:
                 extra["Dv"] = json::array({{{"Nm", "iPhone"}, {"Cur", true}}});
             }
 
-            // 3. Enforce topped-up resources & unlocks after every transaction and persist state
+            // 3. Enforce topped-up resources, Season Pass Premium/Boost & unlocks after every transaction
             EnforceFullResourcesLocked(prd_state_);
+            EnsureSeasonPassActivatedLocked(prd_state_);
             SavePrdStateToDiskLocked();
 
             json inner_resp = json::object();
@@ -536,6 +563,7 @@ public:
                 prd_delta["Sys"] = prd_state_["Sys"];
                 prd_delta["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
                 prd_delta["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
+                prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
                 prd_delta["Prf"]["DrT"]["CKU"] = true;
                 prd_delta["Prf"]["DrT"]["CLU"] = true;
                 inner_resp["PrD"] = std::move(prd_delta);
@@ -589,6 +617,8 @@ public:
         int64_t coins{kFullCoinsTarget};
         int64_t gems{kFullGemsTarget};
         size_t squad_size{16};
+        bool season_pass_premium{true};
+        int32_t season_pass_tier{1};
         uint64_t tx_count{0};
         std::string last_tx{"NONE"};
     };
@@ -613,6 +643,10 @@ public:
                     snap.coins = prf["Cur"].value("Cr", kFullCoinsTarget);
                     snap.gems  = prf["Cur"].value("Gm", kFullGemsTarget);
                 }
+                if (prf.contains("SPa") && prf["SPa"].is_object()) {
+                    snap.season_pass_premium = prf["SPa"].value("PrU", true);
+                    snap.season_pass_tier    = std::clamp(prf["SPa"].value("CuT", 1), 1, 21);
+                }
             }
         } catch (...) {
         }
@@ -625,8 +659,24 @@ public:
         prd_state_["Prf"]["Cur"]["Cr"] = kFullCoinsTarget;
         prd_state_["Prf"]["Cur"]["Gm"] = kFullGemsTarget;
         EnforceFullResourcesLocked(prd_state_);
+        EnsureSeasonPassActivatedLocked(prd_state_);
         pending_full_prd_sync_ = true;
         SavePrdStateToDiskLocked();
+    }
+
+    int32_t QAUnlockFullSeasonPassTiers() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        EnsureStateReadyLocked();
+        EnforceFullResourcesLocked(prd_state_);
+        EnsureSeasonPassActivatedLocked(prd_state_);
+        prd_state_["Prf"]["SPa"]["CuT"] = 21;
+        prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(prd_state_["Prf"]["SPa"].value("SXP", 0), 8800);
+        prd_state_["Prf"]["SPa"]["PoT"] = 0;
+        prd_state_["Prf"]["SPa"]["PTW"] = true;
+        pending_qa_max_season_pass_ = true;
+        pending_full_prd_sync_      = true;
+        SavePrdStateToDiskLocked();
+        return 21;
     }
 
     size_t QAMaxOutCurrentSquadStats() noexcept {
@@ -914,12 +964,139 @@ private:
         prf["DrT"]["CLU"] = true;
     }
 
+    int32_t ResolveLatestConfigSeasonIdLocked(int32_t fallback_sid = 225) const {
+        if (cached_sp_latest_sid_ > 0) {
+            return cached_sp_latest_sid_;
+        }
+        return (fallback_sid > 0) ? fallback_sid : 225;
+    }
+
+    // Parses cached `Config` (`b&z`) once to cache active Season Pass `SID` (`t4fwd3de`)
+    // and any tier special-player PID (`l3mvbdjt`) rewards across seasons.
+    void ParseSeasonPassMetadataFromCachedConfigLocked() {
+        if (!has_cached_config_) return;
+        json cfg_inner;
+        if (!TryDecodeBzPayload(cached_config_block_, cfg_inner)) return;
+        if (!cfg_inner.contains("Common") || !cfg_inner["Common"].is_object()) return;
+        const auto& common = cfg_inner["Common"];
+        if (!common.contains("nlsvbotd") || !common["nlsvbotd"].is_object()) return;
+        const auto& sp_root = common["nlsvbotd"];
+        if (!sp_root.contains("itavvqlx") || !sp_root["itavvqlx"].is_array() ||
+            sp_root["itavvqlx"].empty()) {
+            return;
+        }
+        const auto& seasons = sp_root["itavvqlx"];
+        const auto& last_s  = seasons.back();
+        if (last_s.is_object() && last_s.value("t4fwd3de", 0) > 0) {
+            cached_sp_latest_sid_ = last_s.value("t4fwd3de", 225);
+        }
+        cached_sp_seasons_ = seasons;
+    }
+
+    int32_t ResolveSeasonPassTierPlayerRewardLocked(int32_t sid,
+                                                    bool is_premium,
+                                                    int32_t tier_zero_idx,
+                                                    bool second_choice_sprp) const {
+        if (tier_zero_idx < 0 || tier_zero_idx >= 21) return 0;
+        if (cached_sp_seasons_.is_array()) {
+            for (const auto& s : cached_sp_seasons_) {
+                if (!s.is_object() || s.value("t4fwd3de", -1) != sid) continue;
+                if (!s.contains("hw2ddkhh") || !s["hw2ddkhh"].is_object()) break;
+                const char* track_key = is_premium ? "4hzh7c3b" : "hy7ckbpk";
+                if (!s["hw2ddkhh"].contains(track_key) || !s["hw2ddkhh"][track_key].is_array()) break;
+                const auto& tiers = s["hw2ddkhh"][track_key];
+                if (static_cast<size_t>(tier_zero_idx) >= tiers.size()) break;
+                const auto& tier_obj = tiers[static_cast<size_t>(tier_zero_idx)];
+                if (!tier_obj.is_object()) break;
+                const char* choice_key = (is_premium && second_choice_sprp && tier_obj.contains("kbppwfcd"))
+                                             ? "kbppwfcd"
+                                             : "t6mguxbo";
+                if (tier_obj.contains(choice_key) && tier_obj[choice_key].is_object() &&
+                    tier_obj[choice_key].contains("l3mvbdjt") &&
+                    tier_obj[choice_key]["l3mvbdjt"].is_number_integer()) {
+                    return tier_obj[choice_key]["l3mvbdjt"].get<int32_t>();
+                }
+                break;
+            }
+        }
+        // Fallback for Season 224/225 Tier 15 (0-based index 14) Premium Kick-Off Stars POTW choice
+        if (is_premium && tier_zero_idx == 14) {
+            return second_choice_sprp ? 29402 : 29403;
+        }
+        return 0;
+    }
+
+    // Verified from Prf.SPa reflection 0x1008abee0..0x1008ac1d8 & 0x10089327c..0x100893568:
+    //   - `Unl` (bool): Season Pass unlocked
+    //   - `SID` (int32): Active season ID matching dlsconfig.dat (e.g. 225)
+    //   - `PrU` (bool): Premium Season Pass activated!
+    //   - `BoU` (bool): Boost / Plus Season Pass activated (XP multiplier + Season Pass Bank)!
+    //   - `CuT` (int32): Current unlocked tier (1..21)
+    //   - `StP` (int32): Sequential Standard prizes claimed count (0..21)
+    //   - `PrP` (int32): Sequential Premium prizes claimed count (0..21)
+    //   - `SPC` (bool[21]): Per-tier Premium choice flag (`SPrP`)
+    void EnsureSeasonPassActivatedLocked(json& prd) {
+        if (!prd.is_object()) prd = json::object();
+        if (!prd.contains("Prf") || !prd["Prf"].is_object()) {
+            prd["Prf"] = json::object();
+        }
+        auto& prf = prd["Prf"];
+        if (!prf.contains("SPa") || !prf["SPa"].is_object()) {
+            prf["SPa"] = json::object();
+        }
+        auto& spa = prf["SPa"];
+
+        int32_t cur_sid = spa.value("SID", 0);
+        if (cur_sid <= 0) {
+            cur_sid = ResolveLatestConfigSeasonIdLocked(225);
+        }
+        spa["SID"] = cur_sid;
+        spa["Unl"] = true;
+        spa["PrU"] = true;
+        spa["BoU"] = true;
+
+        int32_t cut = std::clamp(spa.value("CuT", 1), 1, 21);
+        spa["CuT"] = cut;
+        spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0), (cut - 1) * 400);
+        if (!spa.contains("PTW") || !spa["PTW"].is_boolean()) spa["PTW"] = false;
+        if (!spa.contains("PoT") || !spa["PoT"].is_number_integer()) spa["PoT"] = 0;
+        spa["StP"] = std::clamp(spa.value("StP", 0), 0, 21);
+        spa["PrP"] = std::clamp(spa.value("PrP", 0), 0, 21);
+
+        if (!spa.contains("SPC") || !spa["SPC"].is_array() || spa["SPC"].size() != 21) {
+            json spc = json::array();
+            for (size_t i = 0; i < 21; ++i) {
+                bool prev = (spa.contains("SPC") && spa["SPC"].is_array() &&
+                             i < spa["SPC"].size() && spa["SPC"][i].is_boolean())
+                                ? spa["SPC"][i].get<bool>()
+                                : false;
+                spc.push_back(prev);
+            }
+            spa["SPC"] = std::move(spc);
+        }
+
+        if (!spa.contains("PBC") || !spa["PBC"].is_boolean()) spa["PBC"] = false;
+        if (!spa.contains("BDU") || !spa["BDU"].is_number_integer()) spa["BDU"] = 0;
+        if (!spa.contains("TSO") || !spa["TSO"].is_number_integer()) spa["TSO"] = 0;
+        if (!spa.contains("PES") || !spa["PES"].is_number_integer()) spa["PES"] = 0;
+        if (!spa.contains("PER") || !spa["PER"].is_number_integer()) spa["PER"] = 0;
+        if (!spa.contains("OAS") || !spa["OAS"].is_number_integer()) spa["OAS"] = 0;
+        if (!spa.contains("PrL") || !spa["PrL"].is_object()) {
+            spa["PrL"] = {{"CuT", 0}, {"PoT", 0}, {"PrC", 0}};
+        }
+    }
+
     // ==================== Core Gameplay Transaction Implementations ====================
 
     static const AuthenticPlayerEntry* FindCatalogStar(int32_t pid) {
         for (size_t i = 0; i < kAuthenticStarCatalogCount; ++i) {
             if (kAuthenticStarCatalog[i].pid == pid) {
                 return &kAuthenticStarCatalog[i];
+            }
+        }
+        for (size_t i = 0; i < kSeasonPassSpecialCatalogCount; ++i) {
+            if (kSeasonPassSpecialCatalog[i].pid == pid) {
+                return &kSeasonPassSpecialCatalog[i];
             }
         }
         return nullptr;
@@ -1361,26 +1538,155 @@ private:
         };
     }
 
+    // Verified from 0x100719a3c..0x100719bf8 (`sub w8, w8, #7; cmp w8, #1`):
+    //   `8: FORMBOOST` shares the `0x100719bac` block with `7: PERMANENTBOOST` and dereferences
+    //   `Extra.NumPlayers` (int32), `Extra.PlayerIDs` (int32[]), and `Extra.Breakthrough` (bool)
+    //   WITHOUT null checks! All three MUST be present alongside `PlayerID`, `BoostCost`, `BoostLevel`, `BoostMatches`.
     void HandleFormBoostLocked(const json& values, json& prd_delta, json& extra) {
         int32_t pid = values.value("PID", -1);
         int32_t lev = std::clamp(values.value("Lev", 2), 0, 2);
         int32_t nga = std::max(1, values.value("NGa", 3));
 
-        auto& prpl = EnsurePrPlArrayLocked();
-        for (auto& slot : prpl) {
-            if (slot.is_object() && slot.value("PID", -1) == pid) {
-                slot["FoBL"] = lev + 1;
-                slot["FBG"]  = nga;
-                slot["En"]   = 1000;
-                break;
-            }
+        if (pid <= 0) {
+            auto squad = GetSquadPidSetLocked();
+            pid = squad.empty() ? 17101 : *squad.begin();
+        }
+
+        int slot_idx = FindOrUpsertPrPlSlotLocked(pid, true);
+        auto& prpl   = EnsurePrPlArrayLocked();
+        if (slot_idx >= 0 && static_cast<size_t>(slot_idx) < prpl.size() &&
+            prpl[static_cast<size_t>(slot_idx)].is_object()) {
+            auto& slot   = prpl[static_cast<size_t>(slot_idx)];
+            slot["FoBL"] = lev + 1;
+            slot["FBG"]  = nga;
+            slot["En"]   = 1000;
         }
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
         extra = {
+            {"NumPlayers", 1},
+            {"PlayerIDs", json::array({pid})},
+            {"Breakthrough", false},
             {"PlayerID", pid},
             {"BoostCost", 0},
             {"BoostLevel", lev},
             {"BoostMatches", nga}
+        };
+    }
+
+    // Verified from 0x1018ebb14 (TX 47), 0x100a51518 (TX 48), 0x1006105a0 (TX 50), 0x100564468 (TX 60),
+    // 0x100893488..0x100893568, and 0x10071dc34..0x10071e428.
+    void HandleSeasonPassActionLocked(const std::string& tx_type,
+                                      const json& values,
+                                      json& prd_delta,
+                                      json& extra) {
+        EnsureSeasonPassActivatedLocked(prd_state_);
+        auto& spa = prd_state_["Prf"]["SPa"];
+
+        if (tx_type == "SEASONPASS_PAYTHROUGHTIER") {
+            int32_t cur_tier  = std::clamp(spa.value("CuT", 1), 1, 21);
+            int32_t next_tier = std::min<int32_t>(21, cur_tier + 1);
+            spa["CuT"] = next_tier;
+            spa["PoT"] = 0;
+            spa["PTW"] = (next_tier >= 21);
+            spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0), next_tier * 400);
+        } else if (tx_type == "SEASONPASS_COLLECTPRIZE") {
+            const bool is_prem = values.value("Pr", false);
+            const bool sprp    = values.value("SPrP", false);
+            const int32_t sid  = spa.value("SID", 225);
+            int32_t reward_pid = 0;
+
+            if (is_prem) {
+                int32_t idx = std::clamp(spa.value("PrP", 0), 0, 20);
+                if (spa["SPC"].is_array() && static_cast<size_t>(idx) < spa["SPC"].size()) {
+                    spa["SPC"][static_cast<size_t>(idx)] = sprp;
+                }
+                reward_pid = ResolveSeasonPassTierPlayerRewardLocked(sid, true, idx, sprp);
+                spa["PrP"] = std::min<int32_t>(21, idx + 1);
+            } else {
+                int32_t idx = std::clamp(spa.value("StP", 0), 0, 20);
+                reward_pid = ResolveSeasonPassTierPlayerRewardLocked(sid, false, idx, false);
+                spa["StP"] = std::min<int32_t>(21, idx + 1);
+            }
+
+            if (reward_pid > 0) {
+                FindOrUpsertPrPlSlotLocked(reward_pid, true);
+                RegisterPlayerInSquadTrackingLocked(reward_pid);
+                prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
+                prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
+                prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
+                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", 1}}});
+                extra["CNw"]                   = 1;
+            }
+        } else if (tx_type == "SEASONPASS_COLLECTBANK") {
+            spa["PBC"] = true;
+            prd_state_["Prf"]["Cur"]["Cr"] = std::max<int64_t>(
+                prd_state_["Prf"]["Cur"].value("Cr", kFullCoinsTarget) + 100000LL, kFullCoinsTarget);
+            prd_state_["Prf"]["Cur"]["Gm"] = std::max<int64_t>(
+                prd_state_["Prf"]["Cur"].value("Gm", kFullGemsTarget) + 500LL, kFullGemsTarget);
+        } else if (tx_type == "SEASONPASS_STARTSEASON") {
+            spa["SID"] = ResolveLatestConfigSeasonIdLocked(spa.value("SID", 225));
+            spa["Unl"] = true;
+            spa["PrU"] = true;
+            spa["BoU"] = true;
+            spa["CuT"] = 1;
+            spa["SXP"] = 0;
+            spa["PoT"] = 0;
+            spa["PTW"] = false;
+            spa["StP"] = 0;
+            spa["PrP"] = 0;
+            spa["PBC"] = false;
+            spa["SPC"] = json::array({
+                false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false
+            });
+        } else if (tx_type == "SEASONPASS_ENDSEASON") {
+            int32_t sid = spa.value("SID", 225);
+            int32_t sxp = spa.value("SXP", 8400);
+            extra = {
+                {"CollectBank", true},
+                {"XP", sxp},
+                {"Gems", 250},
+                {"Coins", 50000},
+                {"SeasonID", sid}
+            };
+            if (values.value("St", false)) {
+                spa["SID"] = ResolveLatestConfigSeasonIdLocked(sid);
+                spa["CuT"] = 1;
+                spa["SXP"] = 0;
+                spa["PoT"] = 0;
+                spa["PTW"] = false;
+                spa["StP"] = 0;
+                spa["PrP"] = 0;
+                spa["PBC"] = false;
+            }
+        }
+
+        prd_delta["Prf"]["SPa"] = spa;
+    }
+
+    // Verified from CASE 63 `DAILYOBJECTIVESCOLLECTREWARDS` @ 0x10071e904..0x10071eae8:
+    //   Client dereferences `Extra.{Reward, RewardType, RewardLevel, Reward2, RewardType2, RewardLevel2}`
+    //   without null checks!
+    void HandleDailyObjectivesCollectLocked(const json& values, json& prd_delta, json& extra) {
+        EnsureSeasonPassActivatedLocked(prd_state_);
+        auto& spa = prd_state_["Prf"]["SPa"];
+        int32_t cur_tier = std::clamp(spa.value("CuT", 1), 1, 21);
+        int32_t next_sxp = spa.value("SXP", 0) + 200;
+        spa["SXP"] = next_sxp;
+        if (cur_tier < 21 && next_sxp >= cur_tier * 400) {
+            spa["CuT"] = std::min<int32_t>(21, cur_tier + 1);
+            spa["PoT"] = 0;
+        }
+        prd_delta["Prf"]["SPa"] = spa;
+
+        extra = {
+            {"Reward", values.value("Rew", 50)},
+            {"RewardType", values.value("RTy", 0)},
+            {"RewardLevel", values.value("RLe", 0)},
+            {"Reward2", values.value("Re2", 0)},
+            {"RewardType2", values.value("RT2", 0)},
+            {"RewardLevel2", values.value("RL2", 0)}
         };
     }
 
@@ -1557,6 +1863,8 @@ private:
         int32_t settled_nt = 16;
         json prev_round_tids   = json::array();
         json prev_round_scores = json::array();
+        json prev_round_pens   = json::array();
+        json cur_round_tids    = json::array();
         json tbl_tids = json::array(), tbl_pla = json::array(), tbl_win = json::array();
         json tbl_los  = json::array(), tbl_gof = json::array(), tbl_goa = json::array();
 
@@ -1718,6 +2026,8 @@ private:
                         int32_t idx_a = fix[next_base + m + 1].get<int32_t>();
                         int32_t th = resolve_seed_tid(idx_h);
                         int32_t ta = resolve_seed_tid(idx_a);
+                        cur_round_tids.push_back(th > 0 ? th : 146);
+                        cur_round_tids.push_back(ta > 0 ? ta : 258);
                         cro_sco.push_back(static_cast<int32_t>(rng_() % 4));
                         cro_sco.push_back(static_cast<int32_t>(rng_() % 3));
                         if (!found_next && (th == user_team_id || ta == user_team_id)) {
@@ -1745,23 +2055,61 @@ private:
             }
         }
 
+        // Pad/ensure exact array lengths so unchecked client loops in 0x10071bf20..0x10071c260 never OOB/null-deref
+        while (static_cast<int32_t>(prev_round_tids.size()) < settled_nt) prev_round_tids.push_back(0);
+        while (static_cast<int32_t>(prev_round_scores.size()) < settled_nt) prev_round_scores.push_back(0);
+        for (int32_t i = 0; i < settled_nt; ++i) prev_round_pens.push_back(false);
+        if (!season_finished) {
+            while (static_cast<int32_t>(cur_round_tids.size()) < settled_nt) cur_round_tids.push_back(0);
+        }
+        while (static_cast<int32_t>(tbl_tids.size()) < settled_nt) {
+            tbl_tids.push_back(0);
+            tbl_pla.push_back(0);
+            tbl_win.push_back(0);
+            tbl_los.push_back(0);
+            tbl_gof.push_back(0);
+            tbl_goa.push_back(0);
+        }
+
+        // Advance Season Pass XP & Tier after every completed Career match
+        EnsureSeasonPassActivatedLocked(prd_state_);
+        {
+            auto& spa = prd_state_["Prf"]["SPa"];
+            int32_t old_cut = std::clamp(spa.value("CuT", 1), 1, 21);
+            int32_t new_cut = std::min<int32_t>(21, old_cut + 1);
+            spa["CuT"] = new_cut;
+            spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0) + 400, new_cut * 400);
+            spa["PoT"] = 0;
+        }
+
         // Refresh transfer market after every match with fresh top stars
         EnsureStarMarketPopulatedLocked(true);
 
         prd_delta["Prf"]["Car"]  = car;
+        prd_delta["Prf"]["SPa"]  = prd_state_["Prf"]["SPa"];
         prd_delta["Prf"]["TrMP"] = prd_state_["Prf"]["TrMP"];
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
 
+        const int32_t user_league_in_tree =
+            (car.contains("Mai") && car["Mai"].is_object()) ? car["Mai"].value("Msk", 21) : 21;
+
+        // Verified from 0x10071bf20..0x10071c260:
+        //   `Finish` MUST be int32 (0 or 1), `League` MUST be int32 (1),
+        //   and `UserLeagueInTree`, `PrevRoundPens`, `CurRoundNumTeams`, `CurRoundTeamIDs` are all UNCHECKED!
         extra = {
-            {"Finish", season_finished},
+            {"Finish", season_finished ? 1 : 0},
+            {"UserLeagueInTree", user_league_in_tree},
             {"TournID", settled_league_tid},
-            {"League", true},
+            {"League", 1},
             {"Round", settled_next_round},
             {"PrevRoundNumTeams", settled_nt},
             {"PrevRoundNumGroups", 1},
             {"PrevRoundUserGroup", 0},
             {"PrevRoundTeamIDs", std::move(prev_round_tids)},
             {"PrevRoundScores", std::move(prev_round_scores)},
+            {"PrevRoundPens", std::move(prev_round_pens)},
+            {"CurRoundNumTeams", season_finished ? 0 : settled_nt},
+            {"CurRoundTeamIDs", std::move(cur_round_tids)},
             {"LeagueTableNumTeams", settled_nt},
             {"LeagueTableNumGroups", 1},
             {"LeagueTableTeamIDs", std::move(tbl_tids)},
@@ -1771,12 +2119,19 @@ private:
             {"LeagueTableGoalsFor", std::move(tbl_gof)},
             {"LeagueTableGoalsAgainst", std::move(tbl_goa)},
             {"PMCredits", {{"Mat", 150}, {"Win", 100}, {"Gol", (hsc + asc) * 20}, {"Sta", 250}}},
+            {"ObjectivesComplete", json::array()},
+            {"ObjectivesFailed", json::array()},
+            {"ObjectiveGems", 0},
+            {"ObjectiveCoins", 0},
             {"NewInjuryPlayerIDs", json::array()},
             {"NewInjuryIDs", json::array()},
             {"NewInjuryNumGames", json::array()},
             {"FinishedInjuryPlayerIDs", json::array()},
             {"NewSuspensionPlayerIDs", json::array()},
-            {"FinishedSuspensionPlayerIDs", json::array()}
+            {"FinishedSuspensionPlayerIDs", json::array()},
+            {"MilestoneStatTypes", json::array()},
+            {"MilestonePlayerIDs", json::array()},
+            {"MilestoneStats", json::array()}
         };
     }
 
@@ -1873,6 +2228,7 @@ private:
         if (LoadPrdStateFromDiskLocked()) return;
         if (TryImportHostRemoteProfileDatLocked()) {
             EnforceFullResourcesLocked(prd_state_);
+            EnsureSeasonPassActivatedLocked(prd_state_);
             EnsureStarMarketPopulatedLocked(false);
             SavePrdStateToDiskLocked();
             return;
@@ -1922,10 +2278,12 @@ private:
             parsed.contains("b&z") && parsed.contains("el")) {
             cached_config_block_ = std::move(parsed);
             has_cached_config_   = true;
+            ParseSeasonPassMetadataFromCachedConfigLocked();
         }
     }
 
-    void SaveCachedConfigLocked() const {
+    void SaveCachedConfigLocked() {
+        ParseSeasonPassMetadataFromCachedConfigLocked();
         if (config_cache_path_.empty() || !has_cached_config_) return;
         std::string data = cached_config_block_.dump(2) + "\n";
         FILE* fp = std::fopen(config_cache_path_.c_str(), "wb");
@@ -2027,6 +2385,7 @@ private:
             }}
         };
         EnforceFullResourcesLocked(base);
+        EnsureSeasonPassActivatedLocked(base);
         return base;
     }
 
@@ -2043,10 +2402,13 @@ private:
 
     bool has_cached_config_{false};
     json cached_config_block_;
+    int32_t cached_sp_latest_sid_{225};
+    json cached_sp_seasons_;
 
     bool pending_full_prd_sync_{false};
     bool pending_qa_max_squad_{false};
     bool pending_qa_star_market_{false};
+    bool pending_qa_max_season_pass_{false};
 
     uint64_t tx_counter_{0};
     std::string last_tx_type_{"NONE"};

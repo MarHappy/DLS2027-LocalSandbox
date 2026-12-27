@@ -1150,7 +1150,7 @@ public:
                 std::lock_guard<std::mutex> lk(mtx_);
                 log_path_ = log_file_path;
             }
-            Log("BOOT", "DLS2027LocalSandbox v4.0 BootTraceLogger initialized");
+            Log("BOOT", "DLS2027LocalSandbox v4.2 BootTraceLogger initialized");
         } catch (...) {
         }
     }
@@ -2131,7 +2131,7 @@ private:
             auto pkt = SandboxRouter::Instance().Dispatch(ctx);
             res.status = pkt.status_code;
             res.set_header("Date", codec::BuildHttpRfc1123DateUtc());
-            res.set_header("X-Sandbox-Backend", "DLS2027-v4.1-ARM64");
+            res.set_header("X-Sandbox-Backend", "DLS2027-v4.2-ARM64");
             res.set_header("X-Sandbox-Route-Matched", pkt.matched_route ? "1" : "0");
             res.set_content(pkt.body, pkt.content_type);
         };

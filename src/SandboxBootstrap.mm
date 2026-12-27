@@ -404,7 +404,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.1-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v4.2-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -569,7 +569,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         @"Content-Type": @"application/json",
                         @"Content-Length": lenHdr,
                         @"Date": dateHdr,
-                        @"X-Sandbox-Backend": @"DLS2027-v4.1-SmartBootstrap"
+                        @"X-Sandbox-Backend": @"DLS2027-v4.2-SmartBootstrap"
                     };
                     NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
                         initWithURL:strongSelf.request.URL
@@ -577,7 +577,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         HTTPVersion:@"HTTP/1.1"
                        headerFields:cleanHdrs];
                     sandbox::server::BootTraceLogger::Instance().Log(
-                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff into CAREERINIT (" +
+                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff + SeasonPass Premium into CAREERINIT (" +
                         std::to_string(mutatedBody.size()) + "B)");
                     [strongSelf.client URLProtocol:strongSelf
                                 didReceiveResponse:cleanResp

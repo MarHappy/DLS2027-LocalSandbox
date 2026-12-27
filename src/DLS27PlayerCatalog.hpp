@@ -223,5 +223,15 @@ inline constexpr AuthenticPlayerEntry kAuthenticStarCatalog[] = {
 
 inline constexpr size_t kAuthenticStarCatalogCount = sizeof(kAuthenticStarCatalog) / sizeof(kAuthenticStarCatalog[0]);
 
+// Authentic Season Pass / Kick-Off Stars POTW special cards extracted from players.dat (dbv=270100)
+// Kept separate from kAuthenticStarCatalog so standard Transfer Market draws only regular club stars.
+inline constexpr AuthenticPlayerEntry kSeasonPassSpecialCatalog[] = {
+    {29402, 8982, 300, 19, 11, 11, {710, 901, 870, 890, 880, 890, 930, 540, 140, 146}, "Raphael Belloli"},
+    {29403, 8730, 300, 18, 8, 10, {699, 929, 769, 789, 859, 949, 839, 739, 146, 148}, "Bruno Fernandes"},
+    {29315, 8542, 300, 18, 10, 12, {710, 851, 820, 800, 880, 860, 860, 570, 182, 139}, "Nico Paz"},
+};
+
+inline constexpr size_t kSeasonPassSpecialCatalogCount = sizeof(kSeasonPassSpecialCatalog) / sizeof(kSeasonPassSpecialCatalog[0]);
+
 } // namespace dls27
 } // namespace sandbox
