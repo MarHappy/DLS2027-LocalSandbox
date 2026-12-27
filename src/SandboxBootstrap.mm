@@ -13,11 +13,16 @@
 #import <objc/runtime.h>
 #include <arpa/inet.h>
 #include <csignal>
+#include <dlfcn.h>
+#include <execinfo.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -535,6 +540,15 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
 
 static NSArray<Class>* swizzled_session_protocolClasses(id self, SEL _cmd) {
     NSArray<Class> *existing = orig_session_protocolClasses ? orig_session_protocolClasses(self, _cmd) : @[];
+    // CRITICAL: Never inject custom NSURLProtocol into background NSURLSessionConfiguration!
+    // Ad SDKs (Vungle/AppLovin/AdMob) create background sessions ~0.3s after launch; CFNetwork traps
+    // when serializing non-system protocol classes over XPC to nsurlsessiond.
+    if ([self isKindOfClass:[NSURLSessionConfiguration class]]) {
+        NSString *bgId = [(NSURLSessionConfiguration *)self identifier];
+        if (bgId != nil && bgId.length > 0) {
+            return existing;
+        }
+    }
     NSMutableArray<Class> *merged = [NSMutableArray arrayWithObject:[DLS2027SandboxURLProtocol class]];
     for (Class cls in existing) {
         if (cls != [DLS2027SandboxURLProtocol class]) {
@@ -544,50 +558,44 @@ static NSArray<Class>* swizzled_session_protocolClasses(id self, SEL _cmd) {
     return merged;
 }
 
-static NSURLSession* swizzled_sessionWithConfiguration_delegate_queue(id self,
-                                                                      SEL _cmd,
-                                                                      NSURLSessionConfiguration *configuration,
-                                                                      id<NSURLSessionDelegate> delegate,
-                                                                      NSOperationQueue *queue) {
-    NSURLSessionConfiguration *effectiveCfg = configuration;
-    if (configuration != nil) {
-        @try {
-            NSURLSessionConfiguration *mutableCopy = [configuration copy];
-            if (mutableCopy != nil) {
-                NSMutableArray<Class> *protos = [NSMutableArray arrayWithObject:[DLS2027SandboxURLProtocol class]];
-                for (Class cls in mutableCopy.protocolClasses) {
-                    if (cls != [DLS2027SandboxURLProtocol class]) {
-                        [protos addObject:cls];
-                    }
-                }
-                mutableCopy.protocolClasses = protos;
-                effectiveCfg = mutableCopy;
-            }
-        } @catch (__unused NSException *ex) {
-            effectiveCfg = configuration;
-        }
-    }
-    return orig_sessionWithConfigDelegateQueue
-               ? orig_sessionWithConfigDelegateQueue(self, _cmd, effectiveCfg, delegate, queue)
-               : nil;
-}
-
-static NSURLSession* swizzled_sharedSession(__unused id self, __unused SEL _cmd) {
-    static NSURLSession *s_wrappedShared = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
-        cfg.protocolClasses = swizzled_session_protocolClasses(cfg, @selector(protocolClasses));
-        if (orig_sessionWithConfigDelegateQueue != nullptr) {
-            s_wrappedShared = orig_sessionWithConfigDelegateQueue(
-                [NSURLSession class],
-                @selector(sessionWithConfiguration:delegate:delegateQueue:),
-                cfg, nil, nil);
-        } else {
-            s_wrappedShared = orig_sharedSession ? orig_sharedSession(self, _cmd) : nil;
-        }
+static void InstallCrashDiagnosticsHandlers(void) {
+    NSSetUncaughtExceptionHandler([](NSException *exception) {
+        std::string name = exception.name ? exception.name.UTF8String : "UnknownException";
+        std::string reason = exception.reason ? exception.reason.UTF8String : "no reason";
+        NSString *stackStr = [[exception callStackSymbols] componentsJoinedByString:@" | "];
+        std::string stack = stackStr ? stackStr.UTF8String : "";
+        sandbox::server::BootTraceLogger::Instance().Log(
+            "CRASH_EXC", name + ": " + reason + " || Stack: " + stack);
     });
-    return s_wrappedShared ?: (orig_sharedSession ? orig_sharedSession(self, _cmd) : nil);
+
+    static auto sigHandler = +[](int sig, siginfo_t *info, __unused void *uap) {
+        void *frames[24]{};
+        int count = backtrace(frames, 24);
+        std::string traceStr = "sig=" + std::to_string(sig) +
+                               " addr=" + std::to_string(reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr));
+        for (int i = 0; i < count && i < 12; ++i) {
+            Dl_info dli{};
+            if (dladdr(frames[i], &dli) != 0 && dli.dli_fname != nullptr) {
+                const char *slash = std::strrchr(dli.dli_fname, '/');
+                const char *base = slash ? (slash + 1) : dli.dli_fname;
+                uintptr_t off = reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(dli.dli_fbase);
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), " #%d:%s+0x%lx", i, base, static_cast<unsigned long>(off));
+                traceStr += buf;
+            }
+        }
+        sandbox::server::BootTraceLogger::Instance().Log("CRASH_SIG", traceStr);
+        std::signal(sig, SIG_DFL);
+        std::raise(sig);
+    };
+
+    const int kSigs[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP};
+    for (int s : kSigs) {
+        struct sigaction sa{};
+        sa.sa_sigaction = sigHandler;
+        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+        sigaction(s, &sa, nullptr);
+    }
 }
 
 static void InstallNSURLSessionInterception() {
@@ -600,21 +608,8 @@ static void InstallNSURLSessionInterception() {
             method_setImplementation(protoMethod, reinterpret_cast<IMP>(swizzled_session_protocolClasses)));
     }
 
-    Class sessionCls = [NSURLSession class];
-    Method swcMethod = class_getClassMethod(sessionCls, @selector(sessionWithConfiguration:delegate:delegateQueue:));
-    if (swcMethod != nullptr) {
-        orig_sessionWithConfigDelegateQueue = reinterpret_cast<NSURLSession* (*)(id, SEL, NSURLSessionConfiguration*, id<NSURLSessionDelegate>, NSOperationQueue*)>(
-            method_setImplementation(swcMethod, reinterpret_cast<IMP>(swizzled_sessionWithConfiguration_delegate_queue)));
-    }
-
-    Method sharedMethod = class_getClassMethod(sessionCls, @selector(sharedSession));
-    if (sharedMethod != nullptr) {
-        orig_sharedSession = reinterpret_cast<NSURLSession* (*)(id, SEL)>(
-            method_setImplementation(sharedMethod, reinterpret_cast<IMP>(swizzled_sharedSession)));
-    }
-
     sandbox::server::BootTraceLogger::Instance().Log(
-        "NSURLSession", "Swizzled protocolClasses + sharedSession + sessionWithConfiguration");
+        "NSURLSession", "Swizzled protocolClasses (background sessions exempted)");
 }
 
 // ==================== Dynamic Library Constructor Entry ====================
@@ -650,6 +645,7 @@ static void DLS2027LocalSandboxConstructor(void) {
 
         std::string bootTracePath = std::string(sandboxRoot.UTF8String) + "/logs/boot_trace.log";
         sandbox::server::BootTraceLogger::Instance().Initialize(bootTracePath);
+        InstallCrashDiagnosticsHandlers();
 
         NSString *bundlePresetsPath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"presets"];
         BOOL isDir = NO;

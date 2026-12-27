@@ -248,7 +248,8 @@ static void hooked_ODR_beginAccessing(NSBundleResourceRequest* selfObj, __unused
     if (!cb) return;
     void (^c)(NSError*) = [cb copy];
     dispatch_async(dispatch_get_main_queue(), ^{
-        c([NSError errorWithDomain:NSCocoaErrorDomain code:4994 userInfo:nil]);
+        NSDictionary* info = @{NSLocalizedDescriptionKey: @"ODR unavailable in sideload sandbox"};
+        c([NSError errorWithDomain:NSCocoaErrorDomain code:4994 userInfo:info]);
         [c release];
     });
 }
