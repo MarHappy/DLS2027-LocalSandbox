@@ -549,17 +549,26 @@ static NSURLSession* swizzled_sessionWithConfiguration_delegate_queue(id self,
                                                                       NSURLSessionConfiguration *configuration,
                                                                       id<NSURLSessionDelegate> delegate,
                                                                       NSOperationQueue *queue) {
+    NSURLSessionConfiguration *effectiveCfg = configuration;
     if (configuration != nil) {
-        NSMutableArray<Class> *protos = [NSMutableArray arrayWithObject:[DLS2027SandboxURLProtocol class]];
-        for (Class cls in configuration.protocolClasses) {
-            if (cls != [DLS2027SandboxURLProtocol class]) {
-                [protos addObject:cls];
+        @try {
+            NSURLSessionConfiguration *mutableCopy = [configuration copy];
+            if (mutableCopy != nil) {
+                NSMutableArray<Class> *protos = [NSMutableArray arrayWithObject:[DLS2027SandboxURLProtocol class]];
+                for (Class cls in mutableCopy.protocolClasses) {
+                    if (cls != [DLS2027SandboxURLProtocol class]) {
+                        [protos addObject:cls];
+                    }
+                }
+                mutableCopy.protocolClasses = protos;
+                effectiveCfg = mutableCopy;
             }
+        } @catch (__unused NSException *ex) {
+            effectiveCfg = configuration;
         }
-        configuration.protocolClasses = protos;
     }
     return orig_sessionWithConfigDelegateQueue
-               ? orig_sessionWithConfigDelegateQueue(self, _cmd, configuration, delegate, queue)
+               ? orig_sessionWithConfigDelegateQueue(self, _cmd, effectiveCfg, delegate, queue)
                : nil;
 }
 

@@ -30,6 +30,11 @@ add_library(LocalSandbox SHARED
     src/SandboxBootstrap.mm
 )
 
+# Use strict MRC (-fno-objc-arc) for runtime swizzling layer so Clang never inserts implicit
+# objc_retain/objc_release on BOOL or C++ pointer parameters passed through ObjC selectors.
+set_source_files_properties(src/SandboxEntitlementsCompat.mm PROPERTIES COMPILE_FLAGS "-fno-objc-arc")
+set_source_files_properties(src/SandboxOverlay.mm src/SandboxBootstrap.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
 target_include_directories(LocalSandbox PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
@@ -47,7 +52,6 @@ target_compile_options(LocalSandbox PRIVATE
     -Wno-unused-parameter
     -Wno-deprecated-declarations
     $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-fexceptions>
-    $<$<COMPILE_LANGUAGE:OBJC,OBJCXX>:-fobjc-arc>
 )
 
 set_target_properties(LocalSandbox PROPERTIES
