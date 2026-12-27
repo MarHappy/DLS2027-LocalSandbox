@@ -368,18 +368,51 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
     std::string stdPath = path.UTF8String;
 
     auto& cfg = sandbox::server::SandboxConfigManager::Instance();
-    if (cfg.GetSandboxMode() == sandbox::server::SandboxMode::kPassthroughCapture) {
-        if (sandbox::server::SandboxConfigManager::IsStaticMediaPath(
-                sandbox::server::codec::ToLowerCopy(stdPath))) {
-            return NO;
-        }
-        return cfg.ShouldCapturePeerDomain(stdHost);
-    }
-    return cfg.ShouldInterceptRequest(stdHost, stdPath);
+    return cfg.ShouldInterceptUrlProtocol(stdHost, stdPath) ? YES : NO;
 }
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request {
     return request;
+}
+
+- (void)completeWithLocalDispatchForMethod:(const std::string &)method
+                                      host:(const std::string &)host
+                                      path:(const std::string &)path
+                                     query:(const std::string &)query
+                                   headers:(const std::map<std::string, std::string> &)reqHeaders
+                                      body:(const std::string &)reqBodyStr {
+    sandbox::server::HttpRequestContext ctx;
+    ctx.transport = "NSURLProtocol";
+    ctx.method    = method;
+    ctx.host      = host;
+    ctx.raw_path  = path;
+    ctx.query     = query;
+    ctx.headers   = reqHeaders;
+    ctx.body      = reqBodyStr;
+
+    auto pkt = sandbox::server::SandboxRouter::Instance().Dispatch(ctx);
+
+    NSString *contentType = [NSString stringWithUTF8String:pkt.content_type.c_str()];
+    if (contentType.length == 0) {
+        contentType = @"application/json; charset=utf-8";
+    }
+
+    NSDictionary<NSString *, NSString *> *respHeaders = @{
+        @"Content-Type": contentType,
+        @"X-Sandbox-Backend": @"DLS2027-v4.0-ARM64",
+        @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
+    };
+
+    NSHTTPURLResponse *httpResp = [[NSHTTPURLResponse alloc]
+        initWithURL:self.request.URL
+         statusCode:pkt.status_code
+        HTTPVersion:@"HTTP/1.1"
+       headerFields:respHeaders];
+
+    NSData *respData = [NSData dataWithBytes:pkt.body.data() length:pkt.body.size()];
+    [self.client URLProtocol:self didReceiveResponse:httpResp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [self.client URLProtocol:self didLoadData:respData];
+    [self.client URLProtocolDidFinishLoading:self];
 }
 
 - (void)startLoading {
@@ -422,9 +455,40 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
     }
 
     auto& cfg = sandbox::server::SandboxConfigManager::Instance();
-    if (cfg.GetSandboxMode() == sandbox::server::SandboxMode::kPassthroughCapture) {
+    const auto mode = cfg.GetSandboxMode();
+    const std::string canonical = cfg.ResolveCanonicalRoute(path);
+
+    bool forwardOnline      = false;
+    bool isSmartBootstrap   = false;
+    bool fallbackLocalOnErr = false;
+
+    if (mode == sandbox::server::SandboxMode::kPassthroughCapture) {
+        forwardOnline = true;
+    } else if (mode == sandbox::server::SandboxMode::kSmartAuto) {
+        if (canonical == "/internal/dls_frontline") {
+            std::string txType;
+            if (sandbox::dls27::DLS27PrDEngine::Instance().ShouldBootstrapViaServer(reqBodyStr, txType)) {
+                forwardOnline      = true;
+                isSmartBootstrap   = true;
+                fallbackLocalOnErr = true;
+                sandbox::server::BootTraceLogger::Instance().Log(
+                    "SMART_BOOT", "Bootstrap TX=" + txType + " via server -> inject full resources");
+            } else {
+                forwardOnline = false;
+            }
+        } else if (canonical == "/internal/iap_validation" || canonical == "/dls7/DeviceOnlineCheck.txt") {
+            forwardOnline = false;
+        } else {
+            // /AssetDelivery and auxiliary endpoints forward to CDN, with offline local fallback
+            forwardOnline      = true;
+            fallbackLocalOnErr = true;
+        }
+    }
+
+    if (forwardOnline) {
         sandbox::server::BootTraceLogger::Instance().Log(
-            "NSURL_PASS", method + " https://" + host + fullUri);
+            isSmartBootstrap ? "NSURL_BOOT" : "NSURL_PASS",
+            method + " https://" + host + fullUri);
 
         NSMutableURLRequest *forwardReq = [self.request mutableCopy];
         [NSURLProtocol setProperty:@YES forKey:@"DLS2027SandboxHandled" inRequest:forwardReq];
@@ -443,7 +507,17 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
             if (error != nil) {
                 std::string errMsg = error.localizedDescription ? error.localizedDescription.UTF8String : "error";
                 sandbox::server::BootTraceLogger::Instance().Log(
-                    "NSURL_ERR", host + fullUri + " -> " + errMsg);
+                    "NSURL_ERR", host + fullUri + " -> " + errMsg +
+                    (fallbackLocalOnErr ? " (offline fallback -> local engine)" : ""));
+                if (fallbackLocalOnErr) {
+                    [strongSelf completeWithLocalDispatchForMethod:method
+                                                              host:host
+                                                              path:path
+                                                             query:query
+                                                           headers:reqHeaders
+                                                              body:reqBodyStr];
+                    return;
+                }
                 [strongSelf.client URLProtocol:strongSelf didFailWithError:error];
                 return;
             }
@@ -474,6 +548,33 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                 reqHeaders, reqBodyStr,
                 statusCode, respHeaders, respBodyStr);
 
+            if (isSmartBootstrap && statusCode == 200 && !respBodyStr.empty()) {
+                std::string mutatedBody;
+                if (sandbox::dls27::DLS27PrDEngine::Instance().OnBootstrapServerResponse(
+                        reqBodyStr, respBodyStr, mutatedBody) &&
+                    !mutatedBody.empty()) {
+                    NSData *mutatedData = [NSData dataWithBytes:mutatedBody.data() length:mutatedBody.size()];
+                    NSDictionary<NSString *, NSString *> *cleanHdrs = @{
+                        @"Content-Type": @"application/json; charset=utf-8",
+                        @"X-Sandbox-Backend": @"DLS2027-v4.0-SmartBootstrap"
+                    };
+                    NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
+                        initWithURL:strongSelf.request.URL
+                         statusCode:200
+                        HTTPVersion:@"HTTP/1.1"
+                       headerFields:cleanHdrs];
+                    sandbox::server::BootTraceLogger::Instance().Log(
+                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff into bootstrap response (" +
+                        std::to_string(mutatedBody.size()) + "B)");
+                    [strongSelf.client URLProtocol:strongSelf
+                                didReceiveResponse:cleanResp
+                                cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                    [strongSelf.client URLProtocol:strongSelf didLoadData:mutatedData];
+                    [strongSelf.client URLProtocolDidFinishLoading:strongSelf];
+                    return;
+                }
+            }
+
             if (response != nil) {
                 [strongSelf.client URLProtocol:strongSelf
                             didReceiveResponse:response
@@ -488,42 +589,16 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         return;
     }
 
-    // Local Sandbox Mode
+    // Authoritative Local Sandbox / Smart-Auto Local Dispatch
     sandbox::server::BootTraceLogger::Instance().Log(
         "NSURL_SANDBOX", method + " https://" + host + fullUri);
 
-    sandbox::server::HttpRequestContext ctx;
-    ctx.transport = "NSURLProtocol";
-    ctx.method    = std::move(method);
-    ctx.host      = std::move(host);
-    ctx.raw_path  = std::move(path);
-    ctx.query     = std::move(query);
-    ctx.headers   = std::move(reqHeaders);
-    ctx.body      = std::move(reqBodyStr);
-
-    auto pkt = sandbox::server::SandboxRouter::Instance().Dispatch(ctx);
-
-    NSString *contentType = [NSString stringWithUTF8String:pkt.content_type.c_str()];
-    if (contentType.length == 0) {
-        contentType = @"application/json; charset=utf-8";
-    }
-
-    NSDictionary<NSString *, NSString *> *respHeaders = @{
-        @"Content-Type": contentType,
-        @"X-Sandbox-Backend": @"DLS2027-InProcess-ARM64",
-        @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
-    };
-
-    NSHTTPURLResponse *httpResp = [[NSHTTPURLResponse alloc]
-        initWithURL:self.request.URL
-         statusCode:pkt.status_code
-        HTTPVersion:@"HTTP/1.1"
-       headerFields:respHeaders];
-
-    NSData *respData = [NSData dataWithBytes:pkt.body.data() length:pkt.body.size()];
-    [self.client URLProtocol:self didReceiveResponse:httpResp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-    [self.client URLProtocol:self didLoadData:respData];
-    [self.client URLProtocolDidFinishLoading:self];
+    [self completeWithLocalDispatchForMethod:method
+                                        host:host
+                                        path:path
+                                       query:query
+                                     headers:reqHeaders
+                                        body:reqBodyStr];
 }
 
 - (void)stopLoading {
@@ -654,14 +729,30 @@ static void DLS2027LocalSandboxConstructor(void) {
             bundlePresetsStd = bundlePresetsPath.UTF8String;
         }
 
+        NSArray<NSString *> *appSupPaths =
+            NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+        NSString *appSupRoot = appSupPaths.firstObject ?: @"";
+        if (appSupRoot.length > 0) {
+            [fm createDirectoryAtPath:appSupRoot withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+
         // 1. Seed configs/DB & synchronously bind ephemeral loopback socket port (< 2ms)
         uint16_t boundPort = 0;
         sandbox::server::SandboxHttpServer::Instance().PreparePort(
             sandboxRoot.UTF8String, bundlePresetsStd, boundPort);
         g_loopback_port.store(boundPort, std::memory_order_release);
+
+        // 1b. Initialize DLS27 v27.040 PrDEngine (auto-imports existing DOCS:RemoteProfile.dat via XXTEA if present)
+        sandbox::dls27::DLS27PrDEngine::Instance().Initialize(
+            sandboxRoot.UTF8String,
+            docRoot.UTF8String,
+            appSupRoot.length > 0 ? appSupRoot.UTF8String : "");
+        auto prdSnap = sandbox::dls27::DLS27PrDEngine::Instance().GetOverlaySnapshot();
         sandbox::server::BootTraceLogger::Instance().Log(
             "Server", "Mode=" + sandbox::server::SandboxConfigManager::Instance().GetSandboxModeString() +
-            " LoopbackPort=" + std::to_string(boundPort));
+            " LoopbackPort=" + std::to_string(boundPort) +
+            " CareerReady=" + (prdSnap.initialized ? "1" : "0") +
+            " Club=" + prdSnap.club_name);
 
         // 2. Install Non-Jailbroken W^X compliant BSD Socket + SecureTransport + ObjC URLProtocol hooks
         sandbox::hook::InstallRebindings({

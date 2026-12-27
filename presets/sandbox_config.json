@@ -1,9 +1,9 @@
 {
-  "config_version": "2027.2.0",
+  "config_version": "2027.4.0",
   "generated_for_bundle_id": "com.firsttouch.dls7",
   "generated_for_version": "27.040 (1)",
   "sandbox_enabled": true,
-  "sandbox_mode": "passthrough_capture",
+  "sandbox_mode": "smart_auto",
   "network_interception": {
     "intercept_all_non_apple_hosts": false,
     "beacon_loopback_ip": "127.0.0.77",
@@ -72,7 +72,7 @@
     "enabled": true,
     "log_all_requests": true,
     "log_unmatched_requests": true,
-    "max_payload_capture_bytes": 32768,
+    "max_payload_capture_bytes": 524288,
     "relative_log_path": "logs/traffic_capture.jsonl"
   },
   "route_aliases": {

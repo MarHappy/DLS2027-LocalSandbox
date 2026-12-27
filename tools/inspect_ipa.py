@@ -625,11 +625,11 @@ def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
 
     meta = report.get("bundle_metadata", {})
     return {
-        "config_version": "2027.2.0",
+        "config_version": "2027.4.0",
         "generated_for_bundle_id": meta.get("bundle_identifier", ""),
         "generated_for_version": f"{meta.get('short_version', '')} ({meta.get('build_version', '')})",
         "sandbox_enabled": True,
-        "sandbox_mode": "passthrough_capture",
+        "sandbox_mode": "smart_auto",
         "network_interception": {
             "intercept_all_non_apple_hosts": False,
             "beacon_loopback_ip": "127.0.0.77",
@@ -642,7 +642,7 @@ def build_sandbox_config_from_report(report: Dict[str, Any]) -> Dict[str, Any]:
             "enabled": True,
             "log_all_requests": True,
             "log_unmatched_requests": True,
-            "max_payload_capture_bytes": 32768,
+            "max_payload_capture_bytes": 524288,
             "relative_log_path": "logs/traffic_capture.jsonl",
         },
         "route_aliases": dict(sorted(default_aliases.items())),
@@ -801,7 +801,9 @@ def main() -> int:
             assert report["bundle_metadata"]["bundle_identifier"] == "com.ftg.dls2027.qa"
             assert len(report["macho_binary"]["slices"]) == 1
             assert report["macho_binary"]["slices"][0]["architecture"] == "arm64"
-            assert cfg["sandbox_mode"] == "passthrough_capture"
+            assert cfg["config_version"] == "2027.4.0"
+            assert cfg["sandbox_mode"] == "smart_auto"
+            assert cfg["traffic_logger"]["max_payload_capture_bytes"] == 524288
             assert cfg["network_interception"]["intercept_all_non_apple_hosts"] is False
             assert cfg["traffic_logger"]["log_all_requests"] is True
             assert "dls7.cf.api.ftpub.net" in cfg["network_interception"]["target_domains"]
@@ -811,7 +813,7 @@ def main() -> int:
             assert "ftgdls7.b-cdn.net" in cfg["network_interception"]["bypass_domains"]
             assert cfg["route_aliases"]["/DLS_Frontline_*"] == "/internal/dls_frontline"
             assert cfg["route_aliases"]["/AssetDelivery*"] == "/AssetDelivery"
-            print("[SELF-TEST PASSED] Binary plist + arm64 Mach-O + v2 dual-mode config verified.")
+            print("[SELF-TEST PASSED] Binary plist + arm64 Mach-O + v4.0 smart_auto config verified.")
         return 0
 
     if not args.ipa:

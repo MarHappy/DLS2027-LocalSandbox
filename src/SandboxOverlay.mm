@@ -119,36 +119,41 @@
 
 - (void)refreshMetricsHeader {
     auto mode = sandbox::server::SandboxConfigManager::Instance().GetSandboxMode();
-    BOOL isLocal = (mode == sandbox::server::SandboxMode::kLocalSandbox);
-    NSString *modeBadge = isLocal ? @"LOCAL_SANDBOX" : @"PASSTHROUGH_CAPTURE";
+    NSString *modeBadge = @"SMART_AUTO";
+    if (mode == sandbox::server::SandboxMode::kLocalSandbox) {
+        modeBadge = @"LOCAL_SANDBOX";
+    } else if (mode == sandbox::server::SandboxMode::kPassthroughCapture) {
+        modeBadge = @"PASSTHROUGH";
+    }
 
-    uint64_t st_pairs = sandbox::server::TrafficLogger::Instance().SecureTransportPairs();
-    size_t cap_tpls   = sandbox::server::SecureTransportCaptureManager::Instance().CountSavedTemplates();
-
-    auto prof = sandbox::db::SandboxDatabase::Instance().HandleGetFullProfile();
-    int64_t rev   = prof["account"].value("revision", 1LL);
-    int64_t coins = prof["wallet"].value("coins", 0LL);
-    int64_t gems  = prof["wallet"].value("gems", 0LL);
+    auto snap = sandbox::dls27::DLS27PrDEngine::Instance().GetOverlaySnapshot();
+    NSString *clubObj = [NSString stringWithUTF8String:snap.club_name.c_str()] ?: @"DLS27 FC";
+    NSString *lastTxObj = [NSString stringWithUTF8String:snap.last_tx.c_str()] ?: @"NONE";
 
     self.metricsLabel.text = [NSString stringWithFormat:
-        @"MODE: %@ | ST_Pairs:%llu | Tpl:%zu | Rev:%lld | C:%lld G:%lld",
-        modeBadge, st_pairs, cap_tpls, rev, coins, gems];
+        @"CHẾ ĐỘ: %@ | CLB: %@ | Cầu thủ: %zu",
+        modeBadge, clubObj, snap.squad_size];
 
-    auto& trace = sandbox::server::BootTraceLogger::Instance();
-    uint64_t dnsCnt = trace.DnsQueryCount();
-    uint64_t evCnt  = trace.EventCount();
-    std::string lastEv = trace.LastEvent();
-    NSString *lastEvObj = [NSString stringWithUTF8String:lastEv.c_str()] ?: @"";
-    self.bootTraceLabel.text = [NSString stringWithFormat:@"DNS:%llu | Trace#%llu: %@",
-                                dnsCnt, evCnt, lastEvObj];
+    self.bootTraceLabel.text = [NSString stringWithFormat:
+        @"Vàng: %lld | KC: %lld | TX#%llu: %@",
+        static_cast<long long>(snap.coins),
+        static_cast<long long>(snap.gems),
+        static_cast<unsigned long long>(snap.tx_count),
+        lastTxObj];
 
     if (self.modeToggleButton) {
-        if (isLocal) {
-            self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.84 green:0.42 blue:0.12 alpha:0.92];
-            [self.modeToggleButton setTitle:@"切换模式: 当前[本地沙盒] -> 切回透传抓包" forState:UIControlStateNormal];
-        } else {
+        if (mode == sandbox::server::SandboxMode::kSmartAuto) {
             self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
-            [self.modeToggleButton setTitle:@"切换模式: 当前[透传抓包] -> 切至本地沙盒" forState:UIControlStateNormal];
+            [self.modeToggleButton setTitle:@"Chế Độ: [SMART_AUTO] -> Chuyển Sang LOCAL_SANDBOX"
+                                   forState:UIControlStateNormal];
+        } else if (mode == sandbox::server::SandboxMode::kLocalSandbox) {
+            self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.84 green:0.42 blue:0.12 alpha:0.92];
+            [self.modeToggleButton setTitle:@"Chế Độ: [LOCAL_SANDBOX] -> Chuyển Sang PASSTHROUGH"
+                                   forState:UIControlStateNormal];
+        } else {
+            self.modeToggleButton.backgroundColor = [UIColor colorWithRed:0.35 green:0.42 blue:0.55 alpha:0.92];
+            [self.modeToggleButton setTitle:@"Chế Độ: [PASSTHROUGH] -> Chuyển Sang SMART_AUTO"
+                                   forState:UIControlStateNormal];
         }
     }
 }
@@ -181,7 +186,7 @@
     [self.panelContainer addGestureRecognizer:pan];
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
-    titleLabel.text = @"DLS27 Dual-Mode QA Console (SecureTransport arm64)";
+    titleLabel.text = @"DLS 2027 LocalSandbox v4.0 - Bảng Điều Khiển";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
@@ -191,14 +196,14 @@
     self.metricsLabel.textColor = [UIColor colorWithRed:0.42 green:0.95 blue:0.66 alpha:1.0];
     self.metricsLabel.adjustsFontSizeToFitWidth = YES;
     self.metricsLabel.minimumScaleFactor = 0.72;
-    self.metricsLabel.text = @"MODE: PASSTHROUGH_CAPTURE";
+    self.metricsLabel.text = @"CHẾ ĐỘ: SMART_AUTO";
     [self.panelContainer.contentView addSubview:self.metricsLabel];
 
     self.bootTraceLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 47.0, 382.0, 15.0)];
     self.bootTraceLabel.font = [UIFont monospacedDigitSystemFontOfSize:9.8 weight:UIFontWeightRegular];
     self.bootTraceLabel.textColor = [UIColor colorWithRed:0.64 green:0.84 blue:1.0 alpha:1.0];
     self.bootTraceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.bootTraceLabel.text = @"DNS:0 | Trace#0: Waiting...";
+    self.bootTraceLabel.text = @"Vàng: 88888888 | KC: 888888";
     [self.panelContainer.contentView addSubview:self.bootTraceLabel];
 
     self.toastLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 63.0, 382.0, 15.0)];
@@ -206,7 +211,7 @@
     self.toastLabel.textColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.42 alpha:1.0];
     self.toastLabel.adjustsFontSizeToFitWidth = YES;
     self.toastLabel.minimumScaleFactor = 0.75;
-    self.toastLabel.text = @"3-Finger Double-Tap anywhere to show/hide";
+    self.toastLabel.text = @"Chạm đúp 3 ngón tay bất kỳ đâu để ẩn/hiện bảng";
     [self.panelContainer.contentView addSubview:self.toastLabel];
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0.0, 82.0, 410.0, 254.0)];
@@ -214,28 +219,22 @@
     scroll.showsVerticalScrollIndicator = YES;
 
     NSArray<NSString *> *btnTitles = @[
-        @"切换模式：透传抓包进游戏 <-> 本地沙盒接管",
-        @"提取游戏原生存档 (RemoteProfile.dat / LocalSave.dat / dlsconfig.dat)",
-        @"从 GameSaves/Restore/ 写回覆盖游戏原生存档",
-        @"补满本地沙盒货币与教练道具配额 (Ledger Refill)",
-        @"加载自定义阵容预设 (presets/custom_career_preset.json)",
-        @"全队满体能消伤停 + 强制刷新转会市场",
-        @"热重载配置 (sandbox_config.json)",
-        @"导出 SQLite 存档快照至 Exports/",
-        @"从 Imports/ 热导入外部 SQLite 存档",
-        @"关闭悬浮控制台"
+        @"Bơm Full Tài Nguyên (88M Vàng, 888K KC, 999 Full HLV/Scout)",
+        @"Nâng Max Chỉ Số Đội Hình Hiện Tại (Full 100 / Thẻ Đen)",
+        @"Làm Mới TTCN Toàn Siêu Sao 84-87+ & Hồi 100% Thể Lực",
+        @"Chế Độ: [SMART_AUTO] -> Chuyển Sang LOCAL_SANDBOX",
+        @"Sao Lưu Save Gốc Ra Tệp (LocalSandbox/GameSaves/)",
+        @"Khôi Phục Save Gốc Từ GameSaves/Restore/",
+        @"Đóng Bảng Điều Khiển"
     ];
 
-    SEL actions[10] = {
+    SEL actions[7] = {
+        @selector(actionRefillResources),
+        @selector(actionMaxOutSquadStats),
+        @selector(actionHealAndRefreshMarket),
         @selector(actionToggleSandboxMode),
         @selector(actionExtractNativeGameSaves),
         @selector(actionRestoreNativeGameSaves),
-        @selector(actionRefillResources),
-        @selector(actionImportCustomPreset),
-        @selector(actionHealAndRefreshMarket),
-        @selector(actionReloadSandboxConfig),
-        @selector(actionExportSnapshot),
-        @selector(actionImportSnapshot),
         @selector(actionCloseOverlay)
     };
 
@@ -244,15 +243,15 @@
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
         btn.frame = CGRectMake(14.0, curY, 382.0, 34.0);
         btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        if (i == 0) {
+        if (i == 3) {
             self.modeToggleButton = btn;
             btn.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
-        } else if (i == 1 || i == 2) {
+        } else if (i == 4 || i == 5) {
             btn.backgroundColor = [UIColor colorWithRed:0.42 green:0.32 blue:0.78 alpha:0.90];
-        } else if (i == 9) {
-            btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+        } else if (i == 6) {
+            btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
         } else {
-            btn.backgroundColor = [UIColor colorWithRed:0.15 green:0.46 blue:0.90 alpha:0.88];
+            btn.backgroundColor = [UIColor colorWithRed:0.15 green:0.46 blue:0.90 alpha:0.90];
         }
         btn.layer.cornerRadius = 8.0;
         [btn setTitle:btnTitles[i] forState:UIControlStateNormal];
@@ -284,7 +283,7 @@
     std::string newMode, msg;
     sandbox::server::SandboxConfigManager::Instance().ToggleSandboxModeAndPersist(newMode, msg);
     [self refreshMetricsHeader];
-    self.toastLabel.text = [NSString stringWithFormat:@"已切换至 [%s] 并持久化至 sandbox_config.json", newMode.c_str()];
+    self.toastLabel.text = [NSString stringWithFormat:@"Đã chuyển sang chế độ [%s]", newMode.c_str()];
 }
 
 + (BOOL)isNativeSaveFilename:(NSString *)fileName {
@@ -362,7 +361,7 @@
         [mData writeToFile:[outRoot stringByAppendingPathComponent:@"manifest.json"] atomically:YES];
     }
 
-    self.toastLabel.text = [NSString stringWithFormat:@"已提取 %lu 个原生存档 -> GameSaves/%@/",
+    self.toastLabel.text = [NSString stringWithFormat:@"Đã sao lưu %lu tệp save -> GameSaves/%@/",
                             (unsigned long)copiedCount, stamp];
 }
 
@@ -418,43 +417,33 @@
     }
 
     if (restoredCount == 0) {
-        self.toastLabel.text = @"请先将 .dat/.json 放入 文件App -> LocalSandbox/GameSaves/Restore/";
+        self.toastLabel.text = @"Hãy chép tệp .dat/.json vào Tệp -> LocalSandbox/GameSaves/Restore/";
     } else {
-        self.toastLabel.text = [NSString stringWithFormat:@"已写回覆盖 %lu 个原生存档（杀后台重启生效）",
+        self.toastLabel.text = [NSString stringWithFormat:@"Đã khôi phục %lu tệp save (hãy đóng hẳn game mở lại)",
                                 (unsigned long)restoredCount];
     }
 }
 
 - (void)actionRefillResources {
-    auto res = sandbox::db::SandboxDatabase::Instance().QARefillResources();
-    int64_t rev = res.value("revision", 0LL);
+    sandbox::dls27::DLS27PrDEngine::Instance().QARefillAllResources();
+    (void)sandbox::db::SandboxDatabase::Instance().QARefillResources();
     [self refreshMetricsHeader];
-    self.toastLabel.text = [NSString stringWithFormat:@"已通过事务账本补齐满资源 (Rev=%lld)", rev];
+    self.toastLabel.text = @"Đã nạp 88,888,888 Vàng + 888,888 KC + 999 Full HLV/Scout!";
 }
 
-- (void)actionImportCustomPreset {
-    std::string presetPath = sandbox::server::SandboxConfigManager::Instance().GetCustomPresetPath();
-    nlohmann::json result;
-    bool ok = sandbox::db::SandboxDatabase::Instance().ImportCustomCareerPreset(presetPath, result);
+- (void)actionMaxOutSquadStats {
+    size_t cnt = sandbox::dls27::DLS27PrDEngine::Instance().QAMaxOutCurrentSquadStats();
     [self refreshMetricsHeader];
-    if (ok) {
-        std::string club = result.value("club_name", "Custom FC");
-        int div          = result.value("division_tier", 1);
-        int rounds       = result.value("simulated_rounds", 0);
-        size_t rcnt      = result.value("roster_count", 0ULL);
-        self.toastLabel.text = [NSString stringWithFormat:@"已导入预设 [%s] Div:%d 轮次:%d 球员:%zu",
-                                club.c_str(), div, rounds, rcnt];
-    } else {
-        std::string err = result.value("error", "IMPORT_FAILED");
-        self.toastLabel.text = [NSString stringWithFormat:@"预设导入失败: %s", err.c_str()];
-    }
+    self.toastLabel.text = [NSString stringWithFormat:
+        @"Đã nâng Max 100 chỉ số cho %zu cầu thủ (vào Đội Hình/TTCN hoặc mở lại game để cập nhật)", cnt];
 }
 
 - (void)actionHealAndRefreshMarket {
-    auto res = sandbox::db::SandboxDatabase::Instance().QAHealSquadAndRefreshMarket();
-    size_t mcnt = res.value("market_count", 0ULL);
+    size_t mcnt = sandbox::dls27::DLS27PrDEngine::Instance().QARefreshStarTransferMarketAndHeal();
+    (void)sandbox::db::SandboxDatabase::Instance().QAHealSquadAndRefreshMarket();
     [self refreshMetricsHeader];
-    self.toastLabel.text = [NSString stringWithFormat:@"全队体能 100%% 伤停清零，市场已重刷 (%zu 人)", mcnt];
+    self.toastLabel.text = [NSString stringWithFormat:
+        @"Đã hồi 100%% thể lực & làm mới %zu siêu sao trên TTCN!", mcnt];
 }
 
 - (void)actionReloadSandboxConfig {

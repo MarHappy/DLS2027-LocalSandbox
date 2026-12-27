@@ -8,6 +8,7 @@
 //      with real capture-template replay + SQLite stateful fallback.
 
 #include "SandboxDatabase.hpp"
+#include "DLS27PrDEngine.hpp"
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <zlib.h>
@@ -35,7 +36,8 @@ using json = nlohmann::json;
 
 enum class SandboxMode {
     kPassthroughCapture = 0,
-    kLocalSandbox = 1
+    kLocalSandbox = 1,
+    kSmartAuto = 2
 };
 
 struct HttpRequestContext {
@@ -387,9 +389,10 @@ public:
             captures_dir_       = sandbox_dir + "/captures";
         }
 
-        EnsureFileSeeded(config_path_,
-                         bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
-                         DefaultSandboxConfigJson());
+        EnsureConfigVersionAndSeeded(config_path_,
+                                     bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
+                                     DefaultSandboxConfigJson(),
+                                     "2027.4.0");
         EnsureFileSeeded(custom_preset_path_,
                          bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/custom_career_preset.json"),
                          DefaultCareerPresetJson());
@@ -432,9 +435,13 @@ public:
 
     bool ToggleSandboxModeAndPersist(std::string& out_new_mode, std::string& out_msg) {
         std::lock_guard<std::mutex> lk(mtx_);
-        sandbox_mode_ = (sandbox_mode_ == SandboxMode::kPassthroughCapture)
-                            ? SandboxMode::kLocalSandbox
-                            : SandboxMode::kPassthroughCapture;
+        if (sandbox_mode_ == SandboxMode::kSmartAuto) {
+            sandbox_mode_ = SandboxMode::kLocalSandbox;
+        } else if (sandbox_mode_ == SandboxMode::kLocalSandbox) {
+            sandbox_mode_ = SandboxMode::kPassthroughCapture;
+        } else {
+            sandbox_mode_ = SandboxMode::kSmartAuto;
+        }
         out_new_mode = ModeToString(sandbox_mode_);
 
         json cfg;
@@ -518,7 +525,61 @@ public:
         return ShouldInterceptLocalSandboxDomain(raw_host);
     }
 
-    // NSURLProtocol level decision: strictly disabled in passthrough_capture mode
+    // NSURLProtocol entry decision across all 3 modes (smart_auto / local_sandbox / passthrough_capture)
+    bool ShouldInterceptUrlProtocol(const std::string& raw_host, const std::string& raw_path) const {
+        std::string host = StripPortLower(raw_host);
+        if (host.empty()) return false;
+        std::string path = NormalizePath(raw_path);
+        std::string lower_path = codec::ToLowerCopy(path);
+
+        if (IsStaticMediaPath(lower_path)) return false;
+
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!sandbox_enabled_ || IsLocalhostOrBeaconLocked(host)) return false;
+
+        if (sandbox_mode_ == SandboxMode::kPassthroughCapture) {
+            for (const auto& cd : capture_domains_) {
+                if (DomainMatches(host, cd)) return true;
+            }
+            return false;
+        }
+
+        if (sandbox_mode_ == SandboxMode::kSmartAuto) {
+            for (const auto& td : target_domains_) {
+                if (DomainMatches(host, td)) return true;
+            }
+            for (const auto& cd : capture_domains_) {
+                if (DomainMatches(host, cd)) return true;
+            }
+            for (const auto& kv : path_scoped_domains_) {
+                if (DomainMatches(host, kv.first)) {
+                    for (const auto& prefix : kv.second) {
+                        if (PathMatchesRule(path, prefix)) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // kLocalSandbox
+        for (const auto& bp : bypass_domains_) {
+            if (DomainMatches(host, bp)) return false;
+        }
+        for (const auto& kv : path_scoped_domains_) {
+            if (DomainMatches(host, kv.first)) {
+                for (const auto& prefix : kv.second) {
+                    if (PathMatchesRule(path, prefix)) return true;
+                }
+                return false;
+            }
+        }
+        for (const auto& td : target_domains_) {
+            if (DomainMatches(host, td)) return true;
+        }
+        return intercept_all_non_apple_;
+    }
+
+    // Strict local-only interception decision (used when mode == kLocalSandbox)
     bool ShouldInterceptRequest(const std::string& raw_host, const std::string& raw_path) const {
         std::string host = StripPortLower(raw_host);
         if (host.empty()) return false;
@@ -663,7 +724,9 @@ private:
     SandboxConfigManager() = default;
 
     static const char* ModeToString(SandboxMode mode) {
-        return (mode == SandboxMode::kLocalSandbox) ? "local_sandbox" : "passthrough_capture";
+        if (mode == SandboxMode::kSmartAuto) return "smart_auto";
+        if (mode == SandboxMode::kLocalSandbox) return "local_sandbox";
+        return "passthrough_capture";
     }
 
     static std::string StripPortLower(const std::string& raw_host) {
@@ -714,6 +777,51 @@ private:
                 host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0);
     }
 
+    static void EnsureConfigVersionAndSeeded(const std::string& target_path,
+                                             const std::string& bundle_src_path,
+                                             const std::string& fallback_content,
+                                             const std::string& required_version) {
+        std::ifstream existing(target_path, std::ios::in | std::ios::binary);
+        if (existing.good()) {
+            std::ostringstream oss;
+            oss << existing.rdbuf();
+            existing.close();
+            std::string raw = oss.str();
+            if (raw.size() > 8) {
+                json parsed = json::parse(raw, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object() &&
+                    parsed.value("config_version", "") == required_version) {
+                    return;
+                }
+            }
+        } else {
+            existing.close();
+        }
+
+        if (!bundle_src_path.empty()) {
+            std::ifstream bsrc(bundle_src_path, std::ios::in | std::ios::binary);
+            if (bsrc.good()) {
+                std::ostringstream boss;
+                boss << bsrc.rdbuf();
+                std::string braw = boss.str();
+                json bparsed = json::parse(braw, nullptr, false);
+                if (!bparsed.is_discarded() && bparsed.is_object() &&
+                    bparsed.value("config_version", "") == required_version) {
+                    std::ofstream dst(target_path, std::ios::out | std::ios::binary | std::ios::trunc);
+                    if (dst.is_open()) {
+                        dst.write(braw.data(), static_cast<std::streamsize>(braw.size()));
+                        return;
+                    }
+                }
+            }
+        }
+
+        std::ofstream dst(target_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (dst.is_open()) {
+            dst.write(fallback_content.data(), static_cast<std::streamsize>(fallback_content.size()));
+        }
+    }
+
     static void EnsureFileSeeded(const std::string& target_path,
                                  const std::string& bundle_src_path,
                                  const std::string& fallback_content) {
@@ -745,9 +853,14 @@ private:
         if (!cfg.is_object()) return;
         sandbox_enabled_ = cfg.value("sandbox_enabled", true);
 
-        std::string mode_str = codec::ToLowerCopy(cfg.value("sandbox_mode", "passthrough_capture"));
-        sandbox_mode_ = (mode_str == "local_sandbox") ? SandboxMode::kLocalSandbox
-                                                      : SandboxMode::kPassthroughCapture;
+        std::string mode_str = codec::ToLowerCopy(cfg.value("sandbox_mode", "smart_auto"));
+        if (mode_str == "local_sandbox") {
+            sandbox_mode_ = SandboxMode::kLocalSandbox;
+        } else if (mode_str == "passthrough_capture") {
+            sandbox_mode_ = SandboxMode::kPassthroughCapture;
+        } else {
+            sandbox_mode_ = SandboxMode::kSmartAuto;
+        }
 
         json net = cfg.value("network_interception", json::object());
         intercept_all_non_apple_ = net.value("intercept_all_non_apple_hosts", false);
@@ -806,7 +919,7 @@ private:
         logger_enabled_         = tlog.value("enabled", true);
         log_all_requests_       = tlog.value("log_all_requests", true);
         log_unmatched_requests_ = tlog.value("log_unmatched_requests", true);
-        max_payload_bytes_      = static_cast<size_t>(std::clamp(tlog.value("max_payload_capture_bytes", 32768), 256, 262144));
+        max_payload_bytes_      = static_cast<size_t>(std::clamp(tlog.value("max_payload_capture_bytes", 524288), 256, 1048576));
         relative_log_path_      = tlog.value("relative_log_path", "logs/traffic_capture.jsonl");
 
         route_aliases_.clear();
@@ -870,9 +983,9 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.2.0"},
+            {"config_version", "2027.4.0"},
             {"sandbox_enabled", true},
-            {"sandbox_mode", "passthrough_capture"},
+            {"sandbox_mode", "smart_auto"},
             {"network_interception", {
                 {"intercept_all_non_apple_hosts", false},
                 {"beacon_loopback_ip", "127.0.0.77"},
@@ -899,7 +1012,7 @@ private:
                 {"enabled", true},
                 {"log_all_requests", true},
                 {"log_unmatched_requests", true},
-                {"max_payload_capture_bytes", 32768},
+                {"max_payload_capture_bytes", 524288},
                 {"relative_log_path", "logs/traffic_capture.jsonl"}
             }},
             {"route_aliases", {
@@ -979,7 +1092,7 @@ private:
     std::string captures_dir_;
 
     bool sandbox_enabled_{true};
-    SandboxMode sandbox_mode_{SandboxMode::kPassthroughCapture};
+    SandboxMode sandbox_mode_{SandboxMode::kSmartAuto};
     bool intercept_all_non_apple_{false};
     std::string beacon_ip_{"127.0.0.77"};
     std::vector<std::string> target_domains_;
@@ -994,7 +1107,7 @@ private:
     bool logger_enabled_{true};
     bool log_all_requests_{true};
     bool log_unmatched_requests_{true};
-    size_t max_payload_bytes_{32768};
+    size_t max_payload_bytes_{524288};
     std::string relative_log_path_{"logs/traffic_capture.jsonl"};
     json fallback_template_;
 };
@@ -1012,7 +1125,7 @@ public:
                 std::lock_guard<std::mutex> lk(mtx_);
                 log_path_ = log_file_path;
             }
-            Log("BOOT", "DLS2027LocalSandbox v3 BootTraceLogger initialized");
+            Log("BOOT", "DLS2027LocalSandbox v4.0 BootTraceLogger initialized");
         } catch (...) {
         }
     }
@@ -1127,6 +1240,13 @@ public:
                 entry[it.key()] = it.value();
             }
 
+            json zob_plain;
+            std::string zob_tx;
+            if (sandbox::dls27::DLS27PrDEngine::TryDecodeZobRequest(decoded_body, zob_plain, zob_tx)) {
+                entry["decoded_zob_type"] = zob_tx;
+                entry["decoded_zob_json"] = std::move(zob_plain);
+            }
+
             AppendJsonLineLocked(log_path, entry);
         } catch (...) {
         }
@@ -1175,6 +1295,12 @@ public:
             for (auto it = req_pf.begin(); it != req_pf.end(); ++it) {
                 req_block[it.key()] = it.value();
             }
+            json zob_plain;
+            std::string zob_tx;
+            if (sandbox::dls27::DLS27PrDEngine::TryDecodeZobRequest(req_decoded_body, zob_plain, zob_tx)) {
+                req_block["decoded_zob_type"] = zob_tx;
+                req_block["decoded_zob_json"] = std::move(zob_plain);
+            }
 
             json resp_block = {
                 {"status_code", resp_status},
@@ -1189,7 +1315,7 @@ public:
             json entry = {
                 {"timestamp_ms", NowMs()},
                 {"iso_utc", NowIsoUtc()},
-                {"mode", "passthrough_capture"},
+                {"mode", SandboxConfigManager::Instance().GetSandboxModeString()},
                 {"transport", transport_name},
                 {"capture_template_file", saved_capture_file},
                 {"request", req_block},
@@ -1704,6 +1830,12 @@ private:
             std::string cap_dir = SandboxConfigManager::Instance().GetCapturesDir();
             if (!cap_dir.empty() && !decoded_resp.empty() && resp.status_code >= 200 && resp.status_code < 400) {
                 std::string stem = codec::SanitizeUriForCaptureFilename(req.uri);
+                json zob_probe;
+                std::string zob_tx;
+                if (sandbox::dls27::DLS27PrDEngine::TryDecodeZobRequest(decoded_req, zob_probe, zob_tx) &&
+                    !zob_tx.empty()) {
+                    stem += "_" + codec::SanitizeUriForCaptureFilename(zob_tx);
+                }
                 std::string bin_path  = cap_dir + "/" + stem + ".bin";
                 std::string meta_path = cap_dir + "/" + stem + ".meta.json";
 
@@ -1842,28 +1974,24 @@ public:
                         manifest.dump(-1, ' ', false, json::error_handler_t::replace), true};
             }
 
-            // 3. Core DLS27 Frontline RPC Gateway: replay captured FPMJ/JSON template first, else state machine
+            // 3. Core DLS27 v27.040 Frontline RPC Gateway (`zob` -> authoritative `DLS27PrDEngine` -> `b&z` + exact `el`)
             if (canonical == "/internal/dls_frontline") {
-                int cap_status = 200;
-                std::string cap_ct, cap_body;
-                if (SecureTransportCaptureManager::Instance().TryLoadReplayTemplate(
-                        ctx.raw_path, cap_status, cap_ct, cap_body)) {
-                    TrafficLogger::Instance().RecordRequest(
-                        ctx, decoded_body, compression_tag, "capture_replay:" + ctx.raw_path, true);
-                    return {cap_status, cap_ct, cap_body, true};
-                }
-                json req_json = codec::ParseRequestBodyToJson(decoded_body, ctx.headers);
-                json resp = db.HandleDLSFrontlineAction(ctx.raw_path, ctx.query, req_json);
-                TrafficLogger::Instance().RecordRequest(ctx, decoded_body, compression_tag, canonical, true);
-                return {200, "application/json; charset=utf-8",
-                        resp.dump(-1, ' ', false, json::error_handler_t::replace), true};
+                std::string tx_type;
+                std::string resp_body =
+                    sandbox::dls27::DLS27PrDEngine::Instance().HandleFrontlineRawRequest(decoded_body, tx_type);
+                TrafficLogger::Instance().RecordRequest(
+                    ctx, decoded_body, compression_tag, "dls27_prd_engine:" + tx_type, true);
+                BootTraceLogger::Instance().Log(
+                    "PrDEngine", "TX=" + tx_type + " -> HTTP 200 (" + std::to_string(resp_body.size()) + "B)");
+                return {200, "application/json; charset=utf-8", std::move(resp_body), true};
             }
 
             json req_json = codec::ParseRequestBodyToJson(decoded_body, ctx.headers);
             json resp;
 
             if (canonical == "/internal/iap_validation") {
-                resp = db.HandleIAPValidation(ctx.raw_path, req_json);
+                (void)db.HandleIAPValidation(ctx.raw_path, req_json);
+                resp = sandbox::dls27::DLS27PrDEngine::Instance().HandleExternalIapValidation(req_json);
             } else if (canonical == "/api/v1/boot/handshake") {
                 resp = db.HandleBootHandshake(req_json);
             } else if (canonical == "/api/v1/profile/full") {
