@@ -8,13 +8,42 @@ on:
   workflow_dispatch:
 
 jobs:
+  verify-cpp17-suite:
+    name: Fast C++17 Engine & Multiplayer Regression Suite (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify or Fetch Single-Header Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/nlohmann
+          if [ ! -s "third_party/httplib.h" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.18.3/httplib.h" -o third_party/httplib.h
+          fi
+          if [ ! -s "third_party/nlohmann/json.hpp" ]; then
+            curl -fsSL "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp" -o third_party/nlohmann/json.hpp
+          fi
+
+      - name: Compile & Run 8/8 C++17 Regression Tests (Clang -Werror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -Ithird_party \
+            tests/test_prd_engine_v47.cpp \
+            -lz -o /tmp/test_prd_engine_v50
+          /tmp/test_prd_engine_v50
+
   build-ios-arm64:
     name: Cross-Compile arm64 libLocalSandbox.dylib (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-15-intel, macos-latest ]
+        os: [ macos-15-intel, macos-15, macos-14, macos-latest ]
 
     steps:
       - name: Checkout Repository
