@@ -42,6 +42,16 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Compile & Run Native C++17 Engine Regression Suite (v4.7)
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -Ithird_party \
+            tests/test_prd_engine_v47.cpp \
+            -lz -o /tmp/test_prd_engine_v47
+          /tmp/test_prd_engine_v47
+
       - name: Configure & Build arm64 Companion Dylib via CMake
         shell: bash
         run: |

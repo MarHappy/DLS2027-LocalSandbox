@@ -23,11 +23,13 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace sandbox {
@@ -43,6 +45,89 @@ public:
     static constexpr int64_t kFullGemsTarget             = 888888LL;
     static constexpr int32_t kFullStaffCount             = 999;
     static constexpr int32_t kUnlockedCareerMatchesFloor = 100;
+    // Verified across 294 `mov w8, #0x927c` instructions in DLS v27.040 ARM64 (`PrPl.En` uint16 @ +0x34):
+    //   100% full player stamina/energy is 37500 (0x927c), NOT 1000 (2.67%).
+    static constexpr int32_t kFullPlayerEnergy           = 37500;
+
+    // ==================== Non-Throwing Polymorphic JSON Accessors ====================
+    // Prevents `nlohmann::json::type_error.302` whenever client sends polymorphic fields
+    // (e.g. `"PID": [id0, id1]` array on Coach `"Re-train"` @ 0x10067e010 vs `"PID": id` int on Classic Coach).
+
+    static int32_t ElemInt32(const json& v, int32_t def = 0) noexcept {
+        try {
+            if (v.is_number_unsigned()) {
+                uint64_t u = v.get<uint64_t>();
+                return (u > 2147483647ULL) ? 2147483647 : static_cast<int32_t>(u);
+            }
+            if (v.is_number_integer()) {
+                int64_t n = v.get<int64_t>();
+                if (n < -2147483648LL) return -2147483648;
+                if (n > 2147483647LL) return 2147483647;
+                return static_cast<int32_t>(n);
+            }
+            if (v.is_number_float()) {
+                return static_cast<int32_t>(v.get<double>());
+            }
+            if (v.is_boolean()) {
+                return v.get<bool>() ? 1 : 0;
+            }
+            if (v.is_string()) {
+                const std::string& s = v.get_ref<const std::string&>();
+                if (!s.empty()) {
+                    char* endp = nullptr;
+                    long parsed = std::strtol(s.c_str(), &endp, 10);
+                    if (endp != s.c_str()) return static_cast<int32_t>(parsed);
+                }
+            }
+        } catch (...) {
+        }
+        return def;
+    }
+
+    static int64_t ElemInt64(const json& v, int64_t def = 0) noexcept {
+        try {
+            if (v.is_number_integer()) return v.get<int64_t>();
+            if (v.is_number_unsigned()) return static_cast<int64_t>(v.get<uint64_t>());
+            if (v.is_number_float()) return static_cast<int64_t>(v.get<double>());
+            if (v.is_boolean()) return v.get<bool>() ? 1LL : 0LL;
+            if (v.is_string()) {
+                const std::string& s = v.get_ref<const std::string&>();
+                if (!s.empty()) {
+                    char* endp = nullptr;
+                    long long parsed = std::strtoll(s.c_str(), &endp, 10);
+                    if (endp != s.c_str()) return static_cast<int64_t>(parsed);
+                }
+            }
+        } catch (...) {
+        }
+        return def;
+    }
+
+    static int32_t JsonInt32(const json& obj, const char* key, int32_t def = 0) noexcept {
+        if (!obj.is_object() || key == nullptr || !obj.contains(key)) return def;
+        return ElemInt32(obj[key], def);
+    }
+
+    static int64_t JsonInt64(const json& obj, const char* key, int64_t def = 0) noexcept {
+        if (!obj.is_object() || key == nullptr || !obj.contains(key)) return def;
+        return ElemInt64(obj[key], def);
+    }
+
+    static bool JsonBool(const json& obj, const char* key, bool def = false) noexcept {
+        if (!obj.is_object() || key == nullptr || !obj.contains(key)) return def;
+        const auto& v = obj[key];
+        if (v.is_boolean()) return v.get<bool>();
+        if (v.is_number_integer()) return v.get<int64_t>() != 0;
+        if (v.is_number_float()) return v.get<double>() != 0.0;
+        return def;
+    }
+
+    static std::string JsonStr(const json& obj, const char* key, const std::string& def = "") noexcept {
+        if (!obj.is_object() || key == nullptr || !obj.contains(key)) return def;
+        const auto& v = obj[key];
+        if (v.is_string()) return v.get<std::string>();
+        return def;
+    }
 
     enum class BootstrapInterceptAction {
         kForwardOriginalSuccess,
@@ -176,7 +261,7 @@ public:
         json outer = json::parse(raw_http_body, nullptr, false);
         if (outer.is_discarded() || !outer.is_object()) return false;
 
-        std::string outer_type = outer.value("type", "");
+        std::string outer_type = JsonStr(outer, "type", "");
         if (outer_type != "zob") {
             out_plain_req = std::move(outer);
             out_tx_type   = outer_type;
@@ -184,7 +269,7 @@ public:
         }
 
         if (!outer.contains("values") || !outer["values"].is_object()) return false;
-        std::string zob_b64 = outer["values"].value("zob", "");
+        std::string zob_b64 = JsonStr(outer["values"], "zob", "");
         if (zob_b64.empty()) return false;
 
         std::vector<uint8_t> raw;
@@ -209,7 +294,7 @@ public:
         json inner = json::parse(plain_str, nullptr, false);
         if (inner.is_discarded() || !inner.is_object()) return false;
 
-        out_tx_type   = inner.value("type", "");
+        out_tx_type   = JsonStr(inner, "type", "");
         out_plain_req = std::move(inner);
         return true;
     }
@@ -260,8 +345,11 @@ public:
         host_app_support_dir_ = host_app_support_dir;
         prd_state_path_       = sandbox_dir + "/prd_state.json";
         config_cache_path_    = sandbox_dir + "/captures/config_cache.json";
+        has_prd_state_        = false;
+        prd_state_            = json::object();
 
         LoadCachedConfigLocked();
+        first_client_sync_pending_ = true;
         if (!LoadPrdStateFromDiskLocked()) {
             // Attempt zero-friction takeover from host's existing DOCS:RemoteProfile.dat
             if (TryImportHostRemoteProfileDatLocked()) {
@@ -269,6 +357,7 @@ public:
                     EnforceFullResourcesLocked(prd_state_);
                     EnsureSeasonPassActivatedLocked(prd_state_);
                     EnsureAllFeaturesUnlockedLocked(prd_state_);
+                    SanitizeSquadAndMarketStateLocked(false);
                     EnsureStarMarketPopulatedLocked(false);
                 }
                 SavePrdStateToDiskLocked();
@@ -277,6 +366,8 @@ public:
             EnforceFullResourcesLocked(prd_state_);
             EnsureSeasonPassActivatedLocked(prd_state_);
             EnsureAllFeaturesUnlockedLocked(prd_state_);
+            SanitizeSquadAndMarketStateLocked(false);
+            EnsureStarMarketPopulatedLocked(false);
             SavePrdStateToDiskLocked();
         }
     }
@@ -291,8 +382,10 @@ public:
         }
 
         std::lock_guard<std::mutex> lk(mtx_);
-        const json values = plain_req.value("values", json::object());
-        const int64_t client_cdbv = values.value("CDBv", 0LL);
+        const json values = (plain_req.is_object() && plain_req.contains("values") && plain_req["values"].is_object())
+                                ? plain_req["values"]
+                                : json::object();
+        const int64_t client_cdbv = JsonInt64(values, "CDBv", 0LL);
         const bool client_needs_config = (client_cdbv == 0) && !HostDlsConfigExistsLocked();
 
         // If client needs Config and we don't have config_cache.json yet, bootstrap once from server
@@ -307,12 +400,14 @@ public:
         if (out_tx_type == "CAREERINIT" && !IsCareerInitializedLocked()) {
             return true;
         }
-        if (!has_prd_state_ || !IsCareerInitializedLocked()) {
+            if (!has_prd_state_ || !IsCareerInitializedLocked()) {
             // Lazy re-check host RemoteProfile.dat in case host wrote it during session
             if (TryImportHostRemoteProfileDatLocked() && IsCareerInitializedLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
                 EnsureSeasonPassActivatedLocked(prd_state_);
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
+                SanitizeSquadAndMarketStateLocked(false);
+                EnsureStarMarketPopulatedLocked(false);
                 SavePrdStateToDiskLocked();
                 return false;
             }
@@ -337,7 +432,7 @@ public:
             if (outer_resp.is_discarded() || !outer_resp.is_object()) {
                 return BootstrapInterceptAction::kFallbackToLocalAuthority;
             }
-            out_server_tr = outer_resp.value("TR", "MISSING_TR");
+            out_server_tr = JsonStr(outer_resp, "TR", "MISSING_TR");
 
             json plain_req;
             std::string tx_type;
@@ -403,6 +498,8 @@ public:
             EnforceFullResourcesLocked(prd_state_);
             EnsureSeasonPassActivatedLocked(prd_state_);
             EnsureAllFeaturesUnlockedLocked(prd_state_);
+            SanitizeSquadAndMarketStateLocked(true);
+            EnsureStarMarketPopulatedLocked(false);
             if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
                 inner_resp["PrD"] = json::object();
             }
@@ -423,7 +520,13 @@ public:
             // Official `CAREERINIT` response unveils the captain before landing on Main Hub;
             // keep `SPa` deferred on `CAREERINIT` while delivering all feature-unlock blocks live.
             if (tx_type != "CAREERINIT") {
-                resp_prf["SPa"] = prd_state_["Prf"]["SPa"];
+                resp_prf["SPa"]   = prd_state_["Prf"]["SPa"];
+                resp_prf["PrPs"]  = prd_state_["Prf"]["PrPs"];
+                resp_prf["DSPls"] = prd_state_["Prf"]["DSPls"];
+                resp_prf["TrMP"]  = prd_state_["Prf"]["TrMP"];
+                resp_prf["PrEM"]  = prd_state_["Prf"]["PrEM"];
+                resp_prf["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
+                first_client_sync_pending_ = false;
             }
             resp_prf["DrT"]["CKU"] = true;
             resp_prf["DrT"]["CLU"] = true;
@@ -448,9 +551,10 @@ public:
 
     std::string HandleFrontlineRawRequest(const std::string& raw_req_body,
                                           std::string& out_decoded_tx_type) noexcept {
+        std::string tx_type;
+        json values = json::object();
         try {
             json plain_req;
-            std::string tx_type;
             if (!TryDecodeZobRequest(raw_req_body, plain_req, tx_type)) {
                 out_decoded_tx_type = "RAW_FALLBACK";
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -464,7 +568,9 @@ public:
             }
 
             out_decoded_tx_type = tx_type;
-            const json values = plain_req.value("values", json::object());
+            if (plain_req.is_object() && plain_req.contains("values") && plain_req["values"].is_object()) {
+                values = plain_req["values"];
+            }
 
             std::lock_guard<std::mutex> lk(mtx_);
             EnsureStateReadyLocked();
@@ -475,6 +581,11 @@ public:
             //    badges, offline exhibition rewards, healing, and onboarding flags persist 1:1.
             if (values.contains("PMd") && values["PMd"].is_object()) {
                 MergePrDIncremental(prd_state_, values["PMd"]);
+            }
+
+            bool state_repaired = false;
+            if (IsCareerInitializedLocked() && tx_type != "NEWUSER" && tx_type != "CAREERINIT") {
+                state_repaired = SanitizeSquadAndMarketStateLocked(true);
             }
 
             // Apply any pending 1-tap QA Overlay mutations AFTER merging stale client PMd
@@ -494,7 +605,7 @@ public:
             if (pending_qa_max_season_pass_) {
                 EnsureSeasonPassActivatedLocked(prd_state_);
                 prd_state_["Prf"]["SPa"]["CuT"] = 21;
-                prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(prd_state_["Prf"]["SPa"].value("SXP", 0), 8800);
+                prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(JsonInt32(prd_state_["Prf"]["SPa"], "SXP", 0), 8800);
                 prd_state_["Prf"]["SPa"]["PoT"] = 0;
                 prd_state_["Prf"]["SPa"]["PTW"] = true;
                 pending_qa_max_season_pass_ = false;
@@ -524,7 +635,9 @@ public:
                 if (IsCareerInitializedLocked()) {
                     EnforceFullResourcesLocked(prd_state_);
                     EnsureAllFeaturesUnlockedLocked(prd_state_);
+                    SanitizeSquadAndMarketStateLocked(true);
                     EnsureStarMarketPopulatedLocked(false);
+                    first_client_sync_pending_ = false;
                 }
                 attach_full_prd = true;
                 std::time_t t_now = std::time(nullptr);
@@ -544,11 +657,12 @@ public:
                 EnsureSeasonPassActivatedLocked(prd_state_);
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(true);
+                SanitizeSquadAndMarketStateLocked(true);
 
                 // Match authentic official `CAREERINIT` (`TC3 Row #1`) incremental `MdA = 1` schema
                 // whenever client already holds a valid `NEWUSER` profile (`UId > 0`); send full `PrD`
                 // only on pure offline first boot where client had no prior `NEWUSER`.
-                const bool client_has_uid = prd_state_.value("UId", 0LL) > 0 && values.value("UId", 0LL) > 0;
+                const bool client_has_uid = JsonInt64(prd_state_, "UId", 0LL) > 0 && JsonInt64(values, "UId", 0LL) > 0;
                 if (!client_has_uid) {
                     attach_full_prd = true;
                 } else {
@@ -561,7 +675,7 @@ public:
                     prd_delta["Prf"]["TrMP"]  = prd_state_["Prf"]["TrMP"];
                 }
                 extra = {
-                    {"PlayerID", values.value("PID", 18169)},
+                    {"PlayerID", JsonInt32(values, "PID", 18169)},
                     {"TeamID", 58},
                     {"SecretPlayer", false},
                     {"PercentDiscount", 0},
@@ -575,13 +689,17 @@ public:
                 HandleSellPlayerLocked(values, prd_delta, extra);
             } else if (tx_type == "PERMANENTBOOST" || tx_type == "USE_CLASSIC_COACH") {
                 HandlePermanentBoostLocked(tx_type, values, prd_delta, extra);
-            } else if (tx_type == "FORMBOOST") {
+            } else if (tx_type == "FORMBOOST" || tx_type == "VIDEOWATCHED_FORMBOOST") {
                 HandleFormBoostLocked(values, prd_delta, extra);
             } else if (tx_type == "USEAGENTSCOUT" || tx_type == "USE_DREAM_STAR_AGENT" || tx_type == "USE_DYNAMIC_AGENT") {
                 HandleAgentOrScoutLocked(tx_type, values, prd_delta, extra);
             } else if (tx_type == "DISCARDSCOUT") {
-                prd_state_["Prf"]["ScPl"] = json::array();
-                prd_delta["Prf"]["ScPl"]  = json::array();
+                if (!prd_state_["Prf"].contains("PrEM") || !prd_state_["Prf"]["PrEM"].is_object()) {
+                    prd_state_["Prf"]["PrEM"] = json::object();
+                }
+                prd_state_["Prf"]["PrEM"]["ScPl"] = json::array();
+                prd_state_["Prf"].erase("ScPl");
+                prd_delta["Prf"]["PrEM"] = prd_state_["Prf"]["PrEM"];
             } else if (tx_type == "TRANSFERMARKETFREFRESH" || tx_type == "SPECIALPLAYERS_REFRESH" || tx_type == "DEVELOPEDPLAYERSREFRESH") {
                 EnsureStarMarketPopulatedLocked(true);
                 prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
@@ -601,12 +719,14 @@ public:
                        tx_type == "SEASONPASS_COLLECTBANK" || tx_type == "SEASONPASS_STARTSEASON" ||
                        tx_type == "SEASONPASS_ENDSEASON") {
                 HandleSeasonPassActionLocked(tx_type, values, prd_delta, extra);
-            } else if (tx_type == "DAILYOBJECTIVESCOLLECTREWARDS") {
+            } else if (tx_type == "DAILYOBJECTIVESCOLLECTREWARDS" ||
+                       tx_type == "DLLCHALLENGECOLLECTREWARDS" ||
+                       tx_type == "COLLECTIONCOLLECTREWARDS") {
                 HandleDailyObjectivesCollectLocked(values, prd_delta, extra);
             } else if (tx_type == "DREAMPOINTSBOOST_BUY") {
-                extra["PBL"] = values.value("Lev", 2);
+                extra["PBL"] = JsonInt32(values, "Lev", 2);
             } else if (tx_type == "CLAIMANNUITYREWARD" || tx_type == "STARTFREEANNUITY") {
-                extra["AnID"] = values.value("ID", 1);
+                extra["AnID"] = JsonInt32(values, "ID", 1);
             } else if (tx_type == "EXCHANGE_AGENTS") {
                 extra["SpecialPlayerReplacementCommonCoaches"] = 1;
             } else if (tx_type == "IAP_UPDATESTOREDIAP" || tx_type == "IAP_VERIFY" ||
@@ -633,6 +753,9 @@ public:
             inner_resp["MdA"] = 1;
             if (attach_full_prd) {
                 inner_resp["PrD"] = prd_state_;
+                if (career_initialized) {
+                    first_client_sync_pending_ = false;
+                }
             } else {
                 if (!prd_delta.is_object()) prd_delta = json::object();
                 if (!prd_delta.contains("Prf") || !prd_delta["Prf"].is_object()) {
@@ -645,6 +768,14 @@ public:
                     // Keep `SPa` deferred during `CAREERINIT` captain unveil animation; sync on next TX
                     if (tx_type != "CAREERINIT") {
                         prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+                        if (state_repaired || first_client_sync_pending_) {
+                            prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
+                            prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
+                            prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
+                            prd_delta["Prf"]["PrEM"]       = prd_state_["Prf"]["PrEM"];
+                            prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
+                            first_client_sync_pending_     = false;
+                        }
                     }
                     prd_delta["Prf"]["Onb"] = prd_state_["Prf"]["Onb"];
                     prd_delta["Prf"]["PT"]  = prd_state_["Prf"]["PT"];
@@ -663,15 +794,18 @@ public:
 
             // Attach cached `Config` if client requested cold config (`CDBv == 0`)
             const json* cfg_ptr = nullptr;
-            if ((values.value("CDBv", 270100LL) == 0 || tx_type == "NEWUSER") && has_cached_config_) {
+            if ((JsonInt64(values, "CDBv", 270100LL) == 0 || tx_type == "NEWUSER") && has_cached_config_) {
                 cfg_ptr = &cached_config_block_;
             }
 
             json outer_resp = EncodeBzResponse(inner_resp, cfg_ptr);
             return outer_resp.dump(-1, ' ', false, json::error_handler_t::replace);
         } catch (...) {
-            out_decoded_tx_type = "EXCEPTION_RECOVERED";
-            json safe_inner = {{"MdA", 1}, {"Extra", json::object()}};
+            out_decoded_tx_type = tx_type.empty() ? "EXCEPTION_RECOVERED" : (tx_type + "_RECOVERED");
+            json safe_inner = {
+                {"MdA", 1},
+                {"Extra", BuildSafeFallbackExtraForTx(tx_type, values)}
+            };
             return EncodeBzResponse(safe_inner).dump(-1, ' ', false, json::error_handler_t::replace);
         }
     }
@@ -681,13 +815,13 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureStateReadyLocked();
         prd_state_["Prf"]["Cur"]["Cr"] = std::max<int64_t>(
-            prd_state_["Prf"]["Cur"].value("Cr", kFullCoinsTarget) + 500000LL, kFullCoinsTarget);
+            JsonInt64(prd_state_["Prf"]["Cur"], "Cr", kFullCoinsTarget) + 500000LL, kFullCoinsTarget);
         prd_state_["Prf"]["Cur"]["Gm"] = std::max<int64_t>(
-            prd_state_["Prf"]["Cur"].value("Gm", kFullGemsTarget) + 10000LL, kFullGemsTarget);
+            JsonInt64(prd_state_["Prf"]["Cur"], "Gm", kFullGemsTarget) + 10000LL, kFullGemsTarget);
         EnforceFullResourcesLocked(prd_state_);
         SavePrdStateToDiskLocked();
 
-        std::string pid = req_json.value("productID", "dls7_3_credits_iap");
+        std::string pid = JsonStr(req_json, "productID", "dls7_3_credits_iap");
         return {
             {"status", 0},
             {"TR", "SUCCESS"},
@@ -724,19 +858,19 @@ public:
             if (prd_state_.is_object() && prd_state_.contains("Prf") && prd_state_["Prf"].is_object()) {
                 const auto& prf = prd_state_["Prf"];
                 if (prf.contains("DrT") && prf["DrT"].is_object()) {
-                    snap.club_name = prf["DrT"].value("TNL", "DLS27 FC");
+                    snap.club_name = JsonStr(prf["DrT"], "TNL", "DLS27 FC");
                     if (prf["DrT"].contains("Man") && prf["DrT"]["Man"].contains("LU") &&
                         prf["DrT"]["Man"]["LU"].is_array()) {
                         snap.squad_size = prf["DrT"]["Man"]["LU"].size();
                     }
                 }
                 if (prf.contains("Cur") && prf["Cur"].is_object()) {
-                    snap.coins = prf["Cur"].value("Cr", kFullCoinsTarget);
-                    snap.gems  = prf["Cur"].value("Gm", kFullGemsTarget);
+                    snap.coins = JsonInt64(prf["Cur"], "Cr", kFullCoinsTarget);
+                    snap.gems  = JsonInt64(prf["Cur"], "Gm", kFullGemsTarget);
                 }
                 if (prf.contains("SPa") && prf["SPa"].is_object()) {
-                    snap.season_pass_premium = prf["SPa"].value("PrU", true);
-                    snap.season_pass_tier    = std::clamp(prf["SPa"].value("CuT", 1), 1, 21);
+                    snap.season_pass_premium = JsonBool(prf["SPa"], "PrU", true);
+                    snap.season_pass_tier    = std::clamp(JsonInt32(prf["SPa"], "CuT", 1), 1, 21);
                 }
             }
         } catch (...) {
@@ -764,7 +898,7 @@ public:
         EnforceFullResourcesLocked(prd_state_);
         EnsureSeasonPassActivatedLocked(prd_state_);
         prd_state_["Prf"]["SPa"]["CuT"] = 21;
-        prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(prd_state_["Prf"]["SPa"].value("SXP", 0), 8800);
+        prd_state_["Prf"]["SPa"]["SXP"] = std::max<int32_t>(JsonInt32(prd_state_["Prf"]["SPa"], "SXP", 0), 8800);
         prd_state_["Prf"]["SPa"]["PoT"] = 0;
         prd_state_["Prf"]["SPa"]["PTW"] = true;
         pending_qa_max_season_pass_ = true;
@@ -990,11 +1124,11 @@ private:
         const auto& prf = prd_state_["Prf"];
         if (prf.contains("Car") && prf["Car"].is_object() &&
             prf["Car"].contains("Mai") && prf["Car"]["Mai"].is_object() &&
-            prf["Car"]["Mai"].value("Ini", false)) {
+            JsonBool(prf["Car"]["Mai"], "Ini", false)) {
             return true;
         }
         if (prf.contains("Onb") && prf["Onb"].is_object() &&
-            prf["Onb"].value("PkC", false) && prf["Onb"].value("PkM", false)) {
+            JsonBool(prf["Onb"], "PkC", false) && JsonBool(prf["Onb"], "PkM", false)) {
             return true;
         }
         return false;
@@ -1006,15 +1140,15 @@ private:
         auto& prpl = EnsurePrPlArrayLocked();
         for (auto& slot : prpl) {
             if (!slot.is_object() || !slot.contains("PID")) continue;
-            int32_t pid = slot.value("PID", -1);
+            int32_t pid = JsonInt32(slot, "PID", -1);
             if (squad_pids.count(pid) == 0) continue;
-            int32_t pfp = slot.value("PfP", 11);
+            int32_t pfp = JsonInt32(slot, "PfP", 11);
             if (pfp == 0) {
                 slot["PSt"] = json::array({880, 880, 880, 880, 880, 920, 650, 850, 1000, 1000});
             } else {
                 slot["PSt"] = json::array({1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 250, 250});
             }
-            slot["En"]  = 1000;
+            slot["En"]  = kFullPlayerEnergy;
             slot["InI"] = 0;
             slot["InT"] = 0;
             slot["SuT"] = 0;
@@ -1042,8 +1176,8 @@ private:
         if (!prf.contains("Cur") || !prf["Cur"].is_object()) {
             prf["Cur"] = json::object();
         }
-        int64_t cr = prf["Cur"].value("Cr", 0LL);
-        int64_t gm = prf["Cur"].value("Gm", 0LL);
+        int64_t cr = JsonInt64(prf["Cur"], "Cr", 0LL);
+        int64_t gm = JsonInt64(prf["Cur"], "Gm", 0LL);
         if (cr < kFullCoinsFloor) cr = kFullCoinsTarget;
         if (gm < kFullGemsFloor)  gm = kFullGemsTarget;
         prf["Cur"]["Cr"] = cr;
@@ -1177,9 +1311,9 @@ private:
             }
         }
         auto& gms0 = gms[0];
-        int32_t cur_pla = gms0.value("Pla", 0);
-        int32_t cur_win = gms0.value("Win", 0);
-        int32_t cur_los = std::max<int32_t>(0, gms0.value("Los", 0));
+        int32_t cur_pla = JsonInt32(gms0, "Pla", 0);
+        int32_t cur_win = JsonInt32(gms0, "Win", 0);
+        int32_t cur_los = std::max<int32_t>(0, JsonInt32(gms0, "Los", 0));
         if (cur_win < kUnlockedCareerMatchesFloor) {
             cur_win = kUnlockedCareerMatchesFloor;
             gms0["Win"] = cur_win;
@@ -1213,8 +1347,8 @@ private:
         }
         const auto& seasons = sp_root["itavvqlx"];
         const auto& last_s  = seasons.back();
-        if (last_s.is_object() && last_s.value("t4fwd3de", 0) > 0) {
-            cached_sp_latest_sid_ = last_s.value("t4fwd3de", 225);
+        if (last_s.is_object() && JsonInt32(last_s, "t4fwd3de", 0) > 0) {
+            cached_sp_latest_sid_ = JsonInt32(last_s, "t4fwd3de", 225);
         }
         cached_sp_seasons_ = seasons;
     }
@@ -1226,7 +1360,7 @@ private:
         if (tier_zero_idx < 0 || tier_zero_idx >= 21) return 0;
         if (cached_sp_seasons_.is_array()) {
             for (const auto& s : cached_sp_seasons_) {
-                if (!s.is_object() || s.value("t4fwd3de", -1) != sid) continue;
+                if (!s.is_object() || JsonInt32(s, "t4fwd3de", -1) != sid) continue;
                 if (!s.contains("hw2ddkhh") || !s["hw2ddkhh"].is_object()) break;
                 const char* track_key = is_premium ? "4hzh7c3b" : "hy7ckbpk";
                 if (!s["hw2ddkhh"].contains(track_key) || !s["hw2ddkhh"][track_key].is_array()) break;
@@ -1272,7 +1406,7 @@ private:
         }
         auto& spa = prf["SPa"];
 
-        int32_t cur_sid = spa.value("SID", 0);
+        int32_t cur_sid = JsonInt32(spa, "SID", 0);
         if (cur_sid <= 0) {
             cur_sid = ResolveLatestConfigSeasonIdLocked(225);
         }
@@ -1281,13 +1415,13 @@ private:
         spa["PrU"] = true;
         spa["BoU"] = true;
 
-        int32_t cut = std::clamp(spa.value("CuT", 1), 1, 21);
+        int32_t cut = std::clamp(JsonInt32(spa, "CuT", 1), 1, 21);
         spa["CuT"] = cut;
-        spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0), (cut - 1) * 400);
+        spa["SXP"] = std::max<int32_t>(JsonInt32(spa, "SXP", 0), (cut - 1) * 400);
         if (!spa.contains("PTW") || !spa["PTW"].is_boolean()) spa["PTW"] = false;
         if (!spa.contains("PoT") || !spa["PoT"].is_number_integer()) spa["PoT"] = 0;
-        spa["StP"] = std::clamp(spa.value("StP", 0), 0, 21);
-        spa["PrP"] = std::clamp(spa.value("PrP", 0), 0, 21);
+        spa["StP"] = std::clamp(JsonInt32(spa, "StP", 0), 0, 21);
+        spa["PrP"] = std::clamp(JsonInt32(spa, "PrP", 0), 0, 21);
 
         if (!spa.contains("SPC") || !spa["SPC"].is_array() || spa["SPC"].size() != 21) {
             json spc = json::array();
@@ -1333,6 +1467,8 @@ private:
         json pst = json::array();
         for (int k = 0; k < 10; ++k) pst.push_back(star.pst[k]);
 
+        // Always emit explicit `Sig`, `PPt`, `En` (37500 = 0x927c), and `InI/InT/SuT` so client
+        // `std::vector<PrPl>::resize` @ 0x1008b558c never retains stale in-place C++ fields.
         json entry = {
             {"PID", star.pid},
             {"IRa", star.ira},
@@ -1341,16 +1477,47 @@ private:
             {"PfP", star.pfp},
             {"ShN", star.shn},
             {"Bts", star.bts},
-            {"En", 1000},
-            {"RSe", static_cast<int32_t>((star.pid * 2654435761u) & 0x7fffffffu)}
+            {"En", kFullPlayerEnergy},
+            {"InI", 0},
+            {"InT", 0},
+            {"SuT", 0},
+            {"RSe", static_cast<int32_t>((star.pid * 2654435761u) & 0x7fffffffu)},
+            {"Sig", signed_to_club},
+            {"PPt", signed_to_club ? json::array({1}) : json::array({0})}
         };
         if (signed_to_club) {
-            entry["Sig"]  = true;
             entry["AqT"]  = now_sec;
             entry["AqDB"] = 270100;
-            entry["PPt"]  = json::array({4, 1});
         }
         return entry;
+    }
+
+    // Verified from 0x1008a493c (`GetPlayersInPool(PrPs, 1)`):
+    //   Client determines club squad/bench membership strictly by `PrPl[i].PPt.back() == 1`!
+    static bool IsPrPlSlotSigned(const json& slot) noexcept {
+        if (!slot.is_object()) return false;
+        if (slot.contains("PPt") && slot["PPt"].is_array() && !slot["PPt"].empty()) {
+            return ElemInt32(slot["PPt"].back(), -1) == 1;
+        }
+        return JsonBool(slot, "Sig", false);
+    }
+
+    // Verified from 0x1008add84..0x1008ade54 (`TrMPI` 24-byte struct):
+    //   Always emit all 6 reflected fields so `std::vector<TrMPI>::resize` never leaves stale bytes.
+    static json MakeFullTrMpiEntry(int32_t pid,
+                                   int64_t rti,
+                                   bool lkd = false,
+                                   bool scp = false,
+                                   int32_t pdi = 0,
+                                   bool cho = false) {
+        return {
+            {"PID", pid},
+            {"ScP", scp},
+            {"PDi", std::clamp(pdi, 0, 99)},
+            {"Lkd", lkd},
+            {"RTi", rti},
+            {"Cho", cho}
+        };
     }
 
     json& EnsurePrPlArrayLocked() {
@@ -1365,31 +1532,133 @@ private:
 
     std::set<int32_t> GetSquadPidSetLocked() const {
         std::set<int32_t> s;
-        if (prd_state_.contains("Prf") && prd_state_["Prf"].contains("DrT") &&
-            prd_state_["Prf"]["DrT"].contains("Man") && prd_state_["Prf"]["DrT"]["Man"].contains("LU") &&
-            prd_state_["Prf"]["DrT"]["Man"]["LU"].is_array()) {
-            for (const auto& v : prd_state_["Prf"]["DrT"]["Man"]["LU"]) {
-                if (v.is_number_integer()) s.insert(v.get<int32_t>());
+        if (!prd_state_.is_object() || !prd_state_.contains("Prf") || !prd_state_["Prf"].is_object()) {
+            return s;
+        }
+        const auto& prf = prd_state_["Prf"];
+        if (prf.contains("DrT") && prf["DrT"].is_object() &&
+            prf["DrT"].contains("Man") && prf["DrT"]["Man"].is_object() &&
+            prf["DrT"]["Man"].contains("LU") && prf["DrT"]["Man"]["LU"].is_array()) {
+            for (const auto& v : prf["DrT"]["Man"]["LU"]) {
+                int32_t pid = ElemInt32(v, -1);
+                if (pid > 0) s.insert(pid);
+            }
+        }
+        if (prf.contains("PrPs") && prf["PrPs"].is_object() &&
+            prf["PrPs"].contains("PrPl") && prf["PrPs"]["PrPl"].is_array()) {
+            for (const auto& slot : prf["PrPs"]["PrPl"]) {
+                if (!slot.is_object()) continue;
+                int32_t pid = JsonInt32(slot, "PID", -1);
+                if (pid > 0 && IsPrPlSlotSigned(slot)) {
+                    s.insert(pid);
+                }
             }
         }
         return s;
     }
 
-    int FindOrUpsertPrPlSlotLocked(int32_t pid, bool mark_signed) {
-        auto& prpl = EnsurePrPlArrayLocked();
+    static void NormalizePrPlSlotFields(json& slot, int32_t pid, bool signed_to_club, bool force_full_stamina) {
         const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+        const AuthenticPlayerEntry* star = FindCatalogStar(pid);
+        const AuthenticPlayerEntry& fb = (star != nullptr)
+                                             ? *star
+                                             : kAuthenticStarCatalog[static_cast<size_t>(std::abs(pid)) % kAuthenticStarCatalogCount];
 
-        for (size_t i = 0; i < prpl.size(); ++i) {
-            if (prpl[i].is_object() && prpl[i].value("PID", -1) == pid) {
-                if (mark_signed) {
-                    prpl[i]["Sig"]  = true;
-                    prpl[i]["AqT"]  = now_sec;
-                    prpl[i]["AqDB"] = 270100;
-                    prpl[i]["En"]   = 1000;
-                    prpl[i]["PPt"]  = json::array({4, 1});
-                }
-                return static_cast<int>(i);
+        slot["PID"] = pid;
+        if (!slot.contains("IRa") || !slot["IRa"].is_number_integer() || JsonInt32(slot, "IRa", 0) <= 0) {
+            slot["IRa"] = fb.ira;
+        }
+        if (!slot.contains("IRAd") || !slot["IRAd"].is_number_integer()) {
+            slot["IRAd"] = fb.irad;
+        }
+        if (!slot.contains("PSt") || !slot["PSt"].is_array() || slot["PSt"].size() < 10) {
+            json pst = json::array();
+            for (int k = 0; k < 10; ++k) pst.push_back(fb.pst[k]);
+            slot["PSt"] = std::move(pst);
+        } else {
+            for (size_t k = 0; k < 10; ++k) {
+                slot["PSt"][k] = std::clamp(ElemInt32(slot["PSt"][k], fb.pst[k]), 10, 1000);
             }
+        }
+        if (!slot.contains("PfP") || !slot["PfP"].is_number_integer()) slot["PfP"] = fb.pfp;
+        if (!slot.contains("ShN") || !slot["ShN"].is_number_integer()) slot["ShN"] = fb.shn;
+        if (!slot.contains("Bts") || !slot["Bts"].is_number_integer()) slot["Bts"] = fb.bts;
+        if (!slot.contains("RSe") || !slot["RSe"].is_number_integer()) {
+            slot["RSe"] = static_cast<int32_t>((static_cast<uint32_t>(pid) * 2654435761u) & 0x7fffffffu);
+        }
+        if (!slot.contains("InI") || !slot["InI"].is_number_integer()) slot["InI"] = 0;
+        if (!slot.contains("InT") || !slot["InT"].is_number_integer()) slot["InT"] = 0;
+        if (!slot.contains("SuT") || !slot["SuT"].is_number_integer()) slot["SuT"] = 0;
+
+        int32_t cur_en = JsonInt32(slot, "En", -1);
+        if (force_full_stamina || cur_en <= 0 || cur_en == 1000) {
+            slot["En"] = kFullPlayerEnergy;
+        } else {
+            slot["En"] = std::clamp(cur_en, 1, kFullPlayerEnergy);
+        }
+
+        if (signed_to_club) {
+            slot["Sig"] = true;
+            if (!slot.contains("PPt") || !slot["PPt"].is_array() || slot["PPt"].empty() ||
+                ElemInt32(slot["PPt"].back(), -1) != 1) {
+                slot["PPt"] = json::array({1});
+            }
+            if (!slot.contains("AqT") || !slot["AqT"].is_number_integer()) slot["AqT"] = now_sec;
+            if (!slot.contains("AqDB") || !slot["AqDB"].is_number_integer()) slot["AqDB"] = 270100;
+        } else {
+            slot["Sig"] = false;
+            if (!slot.contains("PPt") || !slot["PPt"].is_array() || slot["PPt"].empty() ||
+                ElemInt32(slot["PPt"].back(), -1) == 1) {
+                slot["PPt"] = json::array({0});
+            }
+        }
+    }
+
+    int FindOrUpsertPrPlSlotLocked(int32_t pid, bool mark_signed) {
+        if (pid <= 0) return -1;
+        auto& prpl = EnsurePrPlArrayLocked();
+        int primary_idx = -1;
+
+        // Scan ALL slots so any pre-existing duplicate `PID` slots are merged and erased
+        for (size_t i = 0; i < prpl.size();) {
+            if (!prpl[i].is_object() || prpl[i].empty()) {
+                prpl.erase(prpl.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+            int32_t slot_pid = JsonInt32(prpl[i], "PID", -1);
+            if (slot_pid != pid) {
+                ++i;
+                continue;
+            }
+            if (primary_idx < 0) {
+                bool effective_signed = mark_signed || IsPrPlSlotSigned(prpl[i]);
+                NormalizePrPlSlotFields(prpl[i], pid, effective_signed, mark_signed);
+                primary_idx = static_cast<int>(i);
+                ++i;
+            } else {
+                // Merge higher stats / signed flag from duplicate slot into primary slot, then erase duplicate
+                auto& dst_slot = prpl[static_cast<size_t>(primary_idx)];
+                bool dup_signed = IsPrPlSlotSigned(prpl[i]);
+                if (prpl[i].contains("PSt") && prpl[i]["PSt"].is_array() && prpl[i]["PSt"].size() >= 10) {
+                    for (size_t k = 0; k < 10; ++k) {
+                        int32_t a = ElemInt32(dst_slot["PSt"][k], 500);
+                        int32_t b = ElemInt32(prpl[i]["PSt"][k], 500);
+                        dst_slot["PSt"][k] = std::clamp(std::max(a, b), 10, 1000);
+                    }
+                }
+                int32_t dup_en = JsonInt32(prpl[i], "En", 0);
+                if (dup_en > JsonInt32(dst_slot, "En", 0) && dup_en <= kFullPlayerEnergy) {
+                    dst_slot["En"] = dup_en;
+                }
+                if (mark_signed || dup_signed) {
+                    NormalizePrPlSlotFields(dst_slot, pid, true, mark_signed);
+                }
+                prpl.erase(prpl.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+
+        if (primary_idx >= 0) {
+            return primary_idx;
         }
 
         const AuthenticPlayerEntry* star = FindCatalogStar(pid);
@@ -1401,37 +1670,361 @@ private:
             entry = BuildPrPlEntryFromCatalog(fb, mark_signed);
             entry["PID"] = pid;
         }
-
-        // Preserve indices 0..15 for initial squad slots; reuse empty `{}` slots at index >= 16 if available
-        for (size_t i = 16; i < prpl.size(); ++i) {
-            if (!prpl[i].is_object() || prpl[i].empty()) {
-                prpl[i] = std::move(entry);
-                return static_cast<int>(i);
-            }
-        }
         prpl.push_back(std::move(entry));
         return static_cast<int>(prpl.size() - 1);
     }
 
-    std::vector<const AuthenticPlayerEntry*> PickUnownedCatalogStarsLocked(size_t count, int32_t min_ira) {
+    std::vector<const AuthenticPlayerEntry*> PickUnownedCatalogStarsLocked(
+        size_t count,
+        int32_t min_ira,
+        const std::set<int32_t>* extra_excluded = nullptr) {
         std::set<int32_t> excluded = GetSquadPidSetLocked();
+        if (extra_excluded != nullptr) {
+            excluded.insert(extra_excluded->begin(), extra_excluded->end());
+        }
+
         std::vector<const AuthenticPlayerEntry*> pool;
+        std::set<int32_t> pool_pids;
         pool.reserve(kAuthenticStarCatalogCount);
         for (size_t i = 0; i < kAuthenticStarCatalogCount; ++i) {
             const auto& st = kAuthenticStarCatalog[i];
-            if (st.ira >= min_ira && excluded.count(st.pid) == 0) {
+            if (st.ira >= min_ira && excluded.count(st.pid) == 0 && pool_pids.insert(st.pid).second) {
                 pool.push_back(&st);
             }
         }
         if (pool.size() < count) {
             for (size_t i = 0; i < kAuthenticStarCatalogCount; ++i) {
                 const auto& st = kAuthenticStarCatalog[i];
-                if (excluded.count(st.pid) == 0) pool.push_back(&st);
+                if (excluded.count(st.pid) == 0 && pool_pids.insert(st.pid).second) {
+                    pool.push_back(&st);
+                }
             }
         }
         std::shuffle(pool.begin(), pool.end(), rng_);
         if (pool.size() > count) pool.resize(count);
         return pool;
+    }
+
+    // Comprehensive Squad, Stamina & Transfer Market sanitizer:
+    //   1) Migrates legacy `En <= 1000` (2.67%) bug values to `37500` (`0x927c` = 100% stamina).
+    //   2) Strictly deduplicates `DrT.Man.LU`, `PrPs.PrPl` (merging duplicate `PID` slots), and `DSPls.DSPl`,
+    //      eliminating bench duplicates while preserving Starting 11 lineup order and trained stats.
+    //   3) Ensures explicit `Sig` + `PPt` (`[1]` for squad, `[0]` for market/scout) on every `PrPl` slot.
+    //   4) Migrates legacy `Prf.ScPl` -> `Prf.PrEM.ScPl` and scrubs all owned squad `PID`s out of
+    //      `TrMP.TrMPI` (normalized to 9 complete 6-field structs), `PrEM.ScPl`, `RcPls.RcPl`, `DvPl.DPl`, and `TrMP.OPl`.
+    bool SanitizeSquadAndMarketStateLocked(bool mark_stamina_migrated) {
+        if (!prd_state_.is_object() || !prd_state_.contains("Prf") || !prd_state_["Prf"].is_object()) {
+            return false;
+        }
+        if (!prd_state_.contains("Sys") || !prd_state_["Sys"].is_object()) {
+            prd_state_["Sys"] = json::object();
+        }
+        auto& prf = prd_state_["Prf"];
+        const bool stamina_migrated = JsonBool(prd_state_["Sys"], "StaminaMigratedV47", false);
+        bool repaired = false;
+
+        // 1. Deduplicate `DrT.Man.LU` preserving exact first-occurrence order
+        if (!prf.contains("DrT") || !prf["DrT"].is_object()) prf["DrT"] = json::object();
+        if (!prf["DrT"].contains("Man") || !prf["DrT"]["Man"].is_object()) {
+            prf["DrT"]["Man"] = {{"LU", json::array()}, {"Ro", json::array()}};
+        }
+        auto& lu = prf["DrT"]["Man"]["LU"];
+        if (!lu.is_array()) {
+            lu = json::array();
+            repaired = true;
+        }
+        std::vector<int32_t> dedup_lu;
+        std::set<int32_t> seen_lu;
+        dedup_lu.reserve(lu.size());
+        for (const auto& v : lu) {
+            int32_t pid = ElemInt32(v, -1);
+            if (pid > 0 && seen_lu.count(pid) == 0 && dedup_lu.size() < 64) {
+                seen_lu.insert(pid);
+                dedup_lu.push_back(pid);
+            } else {
+                repaired = true;
+            }
+        }
+
+        // 2. Deduplicate `PrPs.PrPl` by `PID` & heal legacy `En <= 1000`
+        auto& prpl = EnsurePrPlArrayLocked();
+        json clean_prpl = json::array();
+        std::map<int32_t, size_t> pid_to_idx;
+
+        for (size_t i = 0; i < prpl.size(); ++i) {
+            if (!prpl[i].is_object() || prpl[i].empty()) {
+                repaired = true;
+                continue;
+            }
+            int32_t pid = JsonInt32(prpl[i], "PID", -1);
+            if (pid <= 0) {
+                repaired = true;
+                continue;
+            }
+
+            json slot = prpl[i];
+            const bool in_lu = (seen_lu.count(pid) > 0);
+            const bool was_signed = in_lu || IsPrPlSlotSigned(slot);
+            const int32_t old_en = JsonInt32(slot, "En", -1);
+            const bool needs_stamina_heal =
+                (!stamina_migrated && old_en <= 1500) || (old_en <= 0) || (old_en == 1000);
+            if (needs_stamina_heal && old_en != kFullPlayerEnergy) {
+                repaired = true;
+            }
+
+            const bool had_valid_ppt =
+                slot.contains("PPt") && slot["PPt"].is_array() && !slot["PPt"].empty() &&
+                ((was_signed && ElemInt32(slot["PPt"].back(), -1) == 1) ||
+                 (!was_signed && ElemInt32(slot["PPt"].back(), -1) != 1));
+            if (!had_valid_ppt || JsonBool(slot, "Sig", !was_signed) != was_signed) {
+                repaired = true;
+            }
+
+            NormalizePrPlSlotFields(slot, pid, was_signed, needs_stamina_heal);
+
+            if (was_signed && !in_lu && dedup_lu.size() < 64) {
+                seen_lu.insert(pid);
+                dedup_lu.push_back(pid);
+                repaired = true;
+            }
+
+            auto it = pid_to_idx.find(pid);
+            if (it == pid_to_idx.end()) {
+                pid_to_idx[pid] = clean_prpl.size();
+                clean_prpl.push_back(std::move(slot));
+            } else {
+                // Duplicate `PrPl` slot found -> merge stats & signed state into primary slot
+                repaired = true;
+                auto& primary = clean_prpl[it->second];
+                const bool merged_signed = IsPrPlSlotSigned(primary) || was_signed;
+                for (size_t k = 0; k < 10; ++k) {
+                    int32_t a = ElemInt32(primary["PSt"][k], 500);
+                    int32_t b = ElemInt32(slot["PSt"][k], 500);
+                    primary["PSt"][k] = std::clamp(std::max(a, b), 10, 1000);
+                }
+                primary["En"] = std::max(JsonInt32(primary, "En", kFullPlayerEnergy),
+                                         JsonInt32(slot, "En", kFullPlayerEnergy));
+                NormalizePrPlSlotFields(primary, pid, merged_signed, false);
+            }
+        }
+
+        // Ensure every `LU` player has a signed `PrPl` slot
+        for (int32_t lpid : dedup_lu) {
+            if (pid_to_idx.find(lpid) == pid_to_idx.end()) {
+                const AuthenticPlayerEntry* star = FindCatalogStar(lpid);
+                json entry;
+                if (star != nullptr) {
+                    entry = BuildPrPlEntryFromCatalog(*star, true);
+                } else {
+                    const AuthenticPlayerEntry& fb =
+                        kAuthenticStarCatalog[static_cast<size_t>(std::abs(lpid)) % kAuthenticStarCatalogCount];
+                    entry = BuildPrPlEntryFromCatalog(fb, true);
+                    entry["PID"] = lpid;
+                }
+                pid_to_idx[lpid] = clean_prpl.size();
+                clean_prpl.push_back(std::move(entry));
+                repaired = true;
+            }
+        }
+
+        // Guarantee squad never drops below minimum 16 distinct players after deduplicating
+        if (dedup_lu.size() < 16) {
+            for (size_t i = kAuthenticStarCatalogCount; i > 0 && dedup_lu.size() < 16; --i) {
+                const auto& st = kAuthenticStarCatalog[i - 1];
+                if (seen_lu.count(st.pid) > 0) continue;
+                seen_lu.insert(st.pid);
+                dedup_lu.push_back(st.pid);
+                auto it = pid_to_idx.find(st.pid);
+                if (it != pid_to_idx.end()) {
+                    NormalizePrPlSlotFields(clean_prpl[it->second], st.pid, true, true);
+                } else {
+                    pid_to_idx[st.pid] = clean_prpl.size();
+                    clean_prpl.push_back(BuildPrPlEntryFromCatalog(st, true));
+                }
+                repaired = true;
+            }
+        }
+
+        prpl = std::move(clean_prpl);
+
+        json next_lu = json::array();
+        for (int32_t lpid : dedup_lu) next_lu.push_back(lpid);
+        lu = std::move(next_lu);
+
+        if (!dedup_lu.empty()) {
+            auto& ro = prf["DrT"]["Man"]["Ro"];
+            if (!ro.is_array() || ro.size() < 5) {
+                ro = json::array({dedup_lu[0], dedup_lu[0], dedup_lu[0], dedup_lu[0], dedup_lu[0]});
+            } else {
+                for (size_t k = 0; k < 5; ++k) {
+                    int32_t rpid = ElemInt32(ro[k], -1);
+                    if (seen_lu.count(rpid) == 0) {
+                        ro[k] = dedup_lu[0];
+                        repaired = true;
+                    }
+                }
+            }
+        }
+
+        // 3. Deduplicate `DSPls.DSPl` and ensure all squad `PID`s are tracked once
+        if (!prf.contains("DSPls") || !prf["DSPls"].is_object() ||
+            !prf["DSPls"].contains("DSPl") || !prf["DSPls"]["DSPl"].is_array()) {
+            prf["DSPls"] = {{"DSPl", json::array()}};
+        }
+        {
+            auto& dspl = prf["DSPls"]["DSPl"];
+            json clean_dspl = json::array();
+            std::set<int32_t> seen_dspl;
+            for (const auto& x : dspl) {
+                if (!x.is_object()) continue;
+                int32_t dpid = JsonInt32(x, "PID", -1);
+                if (dpid > 0 && seen_dspl.insert(dpid).second) {
+                    clean_dspl.push_back(x);
+                } else {
+                    repaired = true;
+                }
+            }
+            for (int32_t lpid : dedup_lu) {
+                if (seen_dspl.insert(lpid).second) {
+                    clean_dspl.push_back({{"PID", lpid}});
+                }
+            }
+            dspl = std::move(clean_dspl);
+        }
+
+        // 4. Migrate legacy `Prf.ScPl` -> `Prf.PrEM.ScPl` & scrub owned players from Scout list
+        if (!prf.contains("PrEM") || !prf["PrEM"].is_object()) {
+            prf["PrEM"] = json::object();
+        }
+        if (!prf["PrEM"].contains("ScPl") || !prf["PrEM"]["ScPl"].is_array()) {
+            prf["PrEM"]["ScPl"] = json::array();
+        }
+        if (prf.contains("ScPl")) {
+            if (prf["ScPl"].is_array()) {
+                for (const auto& item : prf["ScPl"]) {
+                    prf["PrEM"]["ScPl"].push_back(item);
+                }
+            }
+            prf.erase("ScPl");
+            repaired = true;
+        }
+        std::set<int32_t> active_scout_pids;
+        {
+            auto& scpl = prf["PrEM"]["ScPl"];
+            json clean_sc = json::array();
+            for (const auto& s : scpl) {
+                if (!s.is_object()) {
+                    repaired = true;
+                    continue;
+                }
+                int32_t spid = JsonInt32(s, "PID", -1);
+                if (spid <= 0 || seen_lu.count(spid) > 0 || !active_scout_pids.insert(spid).second) {
+                    repaired = true;
+                    continue;
+                }
+                clean_sc.push_back({
+                    {"PID", spid},
+                    {"TID", std::max(1, JsonInt32(s, "TID", 1))},
+                    {"NGa", std::max(1, JsonInt32(s, "NGa", 5))},
+                    {"PDi", std::clamp(JsonInt32(s, "PDi", 10), 0, 99)}
+                });
+                FindOrUpsertPrPlSlotLocked(spid, false);
+            }
+            scpl = std::move(clean_sc);
+        }
+
+        // 5. Scrub owned players from `RcPls.RcPl`, `DvPl.DPl`, and `TrMP.OPl`
+        if (prf.contains("RcPls") && prf["RcPls"].is_object() &&
+            prf["RcPls"].contains("RcPl") && prf["RcPls"]["RcPl"].is_array()) {
+            auto& rcpl = prf["RcPls"]["RcPl"];
+            json clean_rc = json::array();
+            for (const auto& r : rcpl) {
+                if (r.is_object() && seen_lu.count(JsonInt32(r, "PID", -1)) == 0) {
+                    clean_rc.push_back(r);
+                } else {
+                    repaired = true;
+                }
+            }
+            rcpl = std::move(clean_rc);
+        }
+        if (prf.contains("DvPl") && prf["DvPl"].is_object() &&
+            prf["DvPl"].contains("DPl") && prf["DvPl"]["DPl"].is_array()) {
+            for (auto& d : prf["DvPl"]["DPl"]) {
+                if (d.is_object() && seen_lu.count(JsonInt32(d, "PID", -1)) > 0) {
+                    d["PID"] = 0;
+                    repaired = true;
+                }
+            }
+        }
+
+        // 6. Scrub owned & duplicate players from `TrMP.TrMPI` and normalize to 9 complete 6-field items
+        if (!prf.contains("TrMP") || !prf["TrMP"].is_object()) {
+            prf["TrMP"] = {{"TrMPI", json::array()}};
+        }
+        if (prf["TrMP"].contains("OPl") && prf["TrMP"]["OPl"].is_object()) {
+            int32_t opid = JsonInt32(prf["TrMP"]["OPl"], "PID", 0);
+            if (opid > 0 && seen_lu.count(opid) > 0) {
+                prf["TrMP"]["OPl"]["PID"] = 0;
+                prf["TrMP"]["OPl"]["ID"]  = 0;
+                repaired = true;
+            }
+        }
+        if (!prf["TrMP"].contains("TrMPI") || !prf["TrMP"]["TrMPI"].is_array()) {
+            prf["TrMP"]["TrMPI"] = json::array();
+            repaired = true;
+        }
+        {
+            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+            auto& trmpi = prf["TrMP"]["TrMPI"];
+            json clean_mkt = json::array();
+            std::set<int32_t> mkt_excluded = seen_lu;
+            mkt_excluded.insert(active_scout_pids.begin(), active_scout_pids.end());
+
+            for (const auto& item : trmpi) {
+                if (!item.is_object()) {
+                    repaired = true;
+                    continue;
+                }
+                int32_t mpid = JsonInt32(item, "PID", -1);
+                bool cho = JsonBool(item, "Cho", false);
+                if (mpid <= 0 || cho || mkt_excluded.count(mpid) > 0 || clean_mkt.size() >= 9) {
+                    repaired = true;
+                    continue;
+                }
+                if (!item.contains("Cho") || !item.contains("Lkd") || !item.contains("ScP") || !item.contains("PDi")) {
+                    repaired = true;
+                }
+                mkt_excluded.insert(mpid);
+                FindOrUpsertPrPlSlotLocked(mpid, false);
+                clean_mkt.push_back(MakeFullTrMpiEntry(
+                    mpid,
+                    JsonInt64(item, "RTi", now_sec),
+                    JsonBool(item, "Lkd", false),
+                    JsonBool(item, "ScP", false),
+                    JsonInt32(item, "PDi", 0),
+                    false));
+            }
+            if (clean_mkt.size() < 9) {
+                repaired = true;
+                auto backfill = PickUnownedCatalogStarsLocked(12, 8150, &mkt_excluded);
+                for (const auto* st : backfill) {
+                    if (clean_mkt.size() >= 9) break;
+                    if (!mkt_excluded.insert(st->pid).second) continue;
+                    FindOrUpsertPrPlSlotLocked(st->pid, false);
+                    clean_mkt.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
+                }
+            }
+            trmpi = std::move(clean_mkt);
+            if (!prf["TrMP"].contains("RTi") || !prf["TrMP"]["RTi"].is_number_integer()) {
+                prf["TrMP"]["RTi"] = now_sec;
+            }
+        }
+
+        if (mark_stamina_migrated && !stamina_migrated) {
+            prd_state_["Sys"]["StaminaMigratedV47"] = true;
+            repaired = true;
+        }
+        return repaired;
     }
 
     void EnsureStarMarketPopulatedLocked(bool force_refresh) {
@@ -1443,55 +2036,86 @@ private:
             prf["TrMP"]["TrMPI"] = json::array();
         }
         auto& trmpi = prf["TrMP"]["TrMPI"];
-        if (!force_refresh && trmpi.size() >= 6) return;
-
-        const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-        json next_market = json::array();
         std::set<int32_t> used_pids = GetSquadPidSetLocked();
-
-        // Keep locked market players (`"Lkd": true`)
-        for (const auto& item : trmpi) {
-            if (item.is_object() && item.value("Lkd", false) && item.contains("PID")) {
-                int32_t lpid = item.value("PID", -1);
-                if (lpid > 0 && used_pids.count(lpid) == 0) {
-                    next_market.push_back(item);
-                    used_pids.insert(lpid);
-                }
+        if (prf.contains("PrEM") && prf["PrEM"].is_object() &&
+            prf["PrEM"].contains("ScPl") && prf["PrEM"]["ScPl"].is_array()) {
+            for (const auto& s : prf["PrEM"]["ScPl"]) {
+                int32_t spid = JsonInt32(s, "PID", -1);
+                if (spid > 0) used_pids.insert(spid);
             }
         }
 
-        auto picks = PickUnownedCatalogStarsLocked(12, 8150);
+        if (!force_refresh && trmpi.size() == 9) {
+            bool all_clean = true;
+            std::set<int32_t> seen_mkt;
+            for (const auto& item : trmpi) {
+                int32_t mpid = JsonInt32(item, "PID", -1);
+                if (!item.is_object() || mpid <= 0 || used_pids.count(mpid) > 0 ||
+                    JsonBool(item, "Cho", false) || !item.contains("Cho") || !seen_mkt.insert(mpid).second) {
+                    all_clean = false;
+                    break;
+                }
+            }
+            if (all_clean) return;
+        }
+
+        const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+        json next_market = json::array();
+
+        // Keep locked market players (`"Lkd": true`) or valid existing unowned players when `!force_refresh`
+        for (const auto& item : trmpi) {
+            if (!item.is_object()) continue;
+            const bool keep_item = JsonBool(item, "Lkd", false) || !force_refresh;
+            if (!keep_item || JsonBool(item, "Cho", false)) continue;
+            int32_t lpid = JsonInt32(item, "PID", -1);
+            if (lpid > 0 && used_pids.count(lpid) == 0 && next_market.size() < 9) {
+                used_pids.insert(lpid);
+                FindOrUpsertPrPlSlotLocked(lpid, false);
+                next_market.push_back(MakeFullTrMpiEntry(
+                    lpid,
+                    JsonInt64(item, "RTi", now_sec),
+                    JsonBool(item, "Lkd", false),
+                    JsonBool(item, "ScP", false),
+                    JsonInt32(item, "PDi", 0),
+                    false));
+            }
+        }
+
+        auto picks = PickUnownedCatalogStarsLocked(16, 8150, &used_pids);
         for (const auto* st : picks) {
             if (next_market.size() >= 9) break;
             if (used_pids.count(st->pid) > 0) continue;
             used_pids.insert(st->pid);
             FindOrUpsertPrPlSlotLocked(st->pid, false);
-            next_market.push_back({
-                {"PID", st->pid},
-                {"RTi", now_sec}
-            });
+            next_market.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
         }
         trmpi = std::move(next_market);
         prf["TrMP"]["RTi"] = now_sec;
     }
 
     void RegisterPlayerInSquadTrackingLocked(int32_t pid) {
+        if (pid <= 0) return;
         auto& prf = prd_state_["Prf"];
         if (!prf["DrT"].contains("Man") || !prf["DrT"]["Man"].is_object()) {
             prf["DrT"]["Man"] = {{"LU", json::array()}, {"Ro", json::array({pid, pid, pid, pid, pid})}};
         }
         auto& lu = prf["DrT"]["Man"]["LU"];
         if (!lu.is_array()) lu = json::array();
-        bool in_lu = false;
+
+        // Deduplicate `LU` while checking presence
+        json clean_lu = json::array();
+        std::set<int32_t> seen_lu;
         for (const auto& v : lu) {
-            if (v.is_number_integer() && v.get<int32_t>() == pid) {
-                in_lu = true;
-                break;
+            int32_t vpid = ElemInt32(v, -1);
+            if (vpid > 0 && seen_lu.insert(vpid).second && clean_lu.size() < 64) {
+                clean_lu.push_back(vpid);
             }
         }
-        if (!in_lu && lu.size() < 64) {
-            lu.push_back(pid);
+        if (seen_lu.count(pid) == 0 && clean_lu.size() < 64) {
+            seen_lu.insert(pid);
+            clean_lu.push_back(pid);
         }
+        lu = std::move(clean_lu);
 
         // Register in DSPls.DSPl and Career all-time/tournament PSt arrays if not present
         if (!prf.contains("DSPls") || !prf["DSPls"].is_object() || !prf["DSPls"].contains("DSPl") ||
@@ -1501,7 +2125,7 @@ private:
         auto& dspl = prf["DSPls"]["DSPl"];
         bool in_dspl = false;
         for (const auto& x : dspl) {
-            if (x.is_object() && x.value("PID", -1) == pid) { in_dspl = true; break; }
+            if (x.is_object() && JsonInt32(x, "PID", -1) == pid) { in_dspl = true; break; }
         }
         if (!in_dspl) dspl.push_back({{"PID", pid}});
 
@@ -1513,7 +2137,7 @@ private:
                 auto& ovs = car["ATS"]["OvS"]["PSt"];
                 bool found = false;
                 for (const auto& x : ovs) {
-                    if (x.is_object() && x.value("PID", -1) == pid) { found = true; break; }
+                    if (x.is_object() && JsonInt32(x, "PID", -1) == pid) { found = true; break; }
                 }
                 if (!found) ovs.push_back({{"PID", pid}});
             }
@@ -1524,7 +2148,7 @@ private:
                         auto& tpst = tou["Sta"]["PSt"];
                         bool found = false;
                         for (const auto& x : tpst) {
-                            if (x.is_object() && x.value("PID", -1) == pid) { found = true; break; }
+                            if (x.is_object() && JsonInt32(x, "PID", -1) == pid) { found = true; break; }
                         }
                         if (!found) tpst.push_back({{"PID", pid}});
                     }
@@ -1548,7 +2172,7 @@ private:
             car["TIn"].contains("Tou") && car["TIn"]["Tou"].is_array() &&
             !car["TIn"]["Tou"].empty() && car["TIn"]["Tou"][0].is_object() &&
             car["TIn"]["Tou"][0].contains("Tab") &&
-            car["TIn"]["Tou"][0]["Tab"].value("NT", 0) >= 2;
+            JsonInt32(car["TIn"]["Tou"][0]["Tab"], "NT", 0) >= 2;
 
         // Build current 16-player squad `PSt` tracking array for `Tou[*].Sta.PSt` and `ATS.OvS.PSt`
         json squad_pst = json::array();
@@ -1556,15 +2180,16 @@ private:
             prf["DrT"].contains("Man") && prf["DrT"]["Man"].is_object() &&
             prf["DrT"]["Man"].contains("LU") && prf["DrT"]["Man"]["LU"].is_array()) {
             for (const auto& v : prf["DrT"]["Man"]["LU"]) {
-                if (v.is_number_integer() && v.get<int32_t>() > 0) {
-                    squad_pst.push_back({{"PID", v.get<int32_t>()}});
+                int32_t lpid = ElemInt32(v, -1);
+                if (lpid > 0) {
+                    squad_pst.push_back({{"PID", lpid}});
                 }
             }
         }
 
         if (has_valid_tournaments) {
             car["Mai"]["Ini"] = true;
-            if (car["Mai"].value("Msk", 0) == 0 && car["Mai"].value("Sea", 0) == 0) {
+            if (JsonInt32(car["Mai"], "Msk", 0) == 0 && JsonInt32(car["Mai"], "Sea", 0) == 0) {
                 car["Mai"]["Msk"] = 21;
                 car["Mai"]["MsC"] = 21;
             }
@@ -1737,10 +2362,10 @@ private:
     }
 
     void HandleCareerInitLocked(const json& values) {
-        const int32_t cap_pid = values.value("PID", 18169);
-        const int32_t mgs     = values.value("MgS", 1);
-        const int32_t hsu     = values.value("HSU", -1);
-        const int32_t mfh     = values.value("MFH", -1);
+        const int32_t cap_pid = JsonInt32(values, "PID", 18169);
+        const int32_t mgs     = JsonInt32(values, "MgS", 1);
+        const int32_t hsu     = JsonInt32(values, "HSU", -1);
+        const int32_t mfh     = JsonInt32(values, "MFH", -1);
 
         auto& prf = prd_state_["Prf"];
         if (!prf.contains("DrT") || !prf["DrT"].is_object()) {
@@ -1767,33 +2392,36 @@ private:
         auto& prpl = EnsurePrPlArrayLocked();
         int32_t cap_pfp = 11;
         if (cap_slot >= 0 && static_cast<size_t>(cap_slot) < prpl.size() && prpl[static_cast<size_t>(cap_slot)].is_object()) {
-            cap_pfp = prpl[static_cast<size_t>(cap_slot)].value("PfP", 11);
+            cap_pfp = JsonInt32(prpl[static_cast<size_t>(cap_slot)], "PfP", 11);
         }
 
-        // 2. Place captain into `DrT.Man.LU` while keeping initial squad at 16 players (matching official `TC3 R0->R1`)
+        // 2. Place captain into `DrT.Man.LU` while keeping initial squad at 16 distinct players (matching official `TC3 R0->R1`)
         if (!drt.contains("Man") || !drt["Man"].is_object()) {
             drt["Man"] = {{"LU", json::array()}, {"Ro", json::array()}};
         }
         auto& lu = drt["Man"]["LU"];
         if (!lu.is_array()) lu = json::array();
 
-        bool cap_in_lu = false;
+        std::set<int32_t> active_lu_set;
+        json dedup_init_lu = json::array();
         for (const auto& v : lu) {
-            if (v.is_number_integer() && v.get<int32_t>() == cap_pid) {
-                cap_in_lu = true;
-                break;
+            int32_t lpid = ElemInt32(v, -1);
+            if (lpid > 0 && active_lu_set.insert(lpid).second) {
+                dedup_init_lu.push_back(lpid);
             }
         }
-        if (!cap_in_lu) {
+        lu = std::move(dedup_init_lu);
+
+        if (active_lu_set.count(cap_pid) == 0) {
             if (lu.size() >= 16) {
                 // Replace second GK slot if captain is GK (`PfP == 0`), otherwise replace outfield slot `9`
                 size_t replace_idx = 9;
                 if (cap_pfp == 0) {
                     for (size_t i = lu.size(); i > 0; --i) {
-                        int32_t cand_pid = lu[i - 1].is_number_integer() ? lu[i - 1].get<int32_t>() : -1;
+                        int32_t cand_pid = ElemInt32(lu[i - 1], -1);
                         bool is_gk = false;
                         for (const auto& sl : prpl) {
-                            if (sl.is_object() && sl.value("PID", -1) == cand_pid && sl.value("PfP", 11) == 0) {
+                            if (sl.is_object() && JsonInt32(sl, "PID", -1) == cand_pid && JsonInt32(sl, "PfP", 11) == 0) {
                                 is_gk = true;
                                 break;
                             }
@@ -1806,24 +2434,29 @@ private:
                 } else if (replace_idx >= lu.size()) {
                     replace_idx = lu.size() - 1;
                 }
+                active_lu_set.erase(ElemInt32(lu[replace_idx], -1));
                 lu[replace_idx] = cap_pid;
+                active_lu_set.insert(cap_pid);
             } else {
                 lu.push_back(cap_pid);
+                active_lu_set.insert(cap_pid);
             }
         }
         drt["Man"]["Ro"] = json::array({cap_pid, cap_pid, cap_pid, cap_pid, cap_pid});
 
-        // 3. Clear `"Sig": true` on unselected `NEWUSER` captain candidates and sync `DSPls.DSPl` to active 16-man `LU`
-        std::set<int32_t> active_squad = GetSquadPidSetLocked();
+        // 3. Clear `"Sig": true` AND `"PPt": [1]` on unselected `NEWUSER` captain candidates
         for (auto& sl : prpl) {
             if (!sl.is_object() || !sl.contains("PID")) continue;
-            int32_t pid = sl.value("PID", -1);
-            sl["Sig"] = (active_squad.count(pid) > 0);
+            int32_t pid = JsonInt32(sl, "PID", -1);
+            if (pid <= 0) continue;
+            const bool in_active_16 = (active_lu_set.count(pid) > 0);
+            NormalizePrPlSlotFields(sl, pid, in_active_16, true);
         }
         json dspl = json::array();
         for (const auto& v : lu) {
-            if (v.is_number_integer() && v.get<int32_t>() > 0) {
-                dspl.push_back({{"PID", v.get<int32_t>()}});
+            int32_t lpid = ElemInt32(v, -1);
+            if (lpid > 0) {
+                dspl.push_back({{"PID", lpid}});
             }
         }
         prf["DSPls"] = {{"DSPl", std::move(dspl)}};
@@ -1836,20 +2469,28 @@ private:
                                const json& values,
                                json& prd_delta,
                                json& extra) {
-        int32_t pid     = values.value("PID", 0);
-        int32_t cost_cr = values.value("Cr", values.value("Cos", 0));
-        int32_t cost_gm = values.value("Gm", 0);
-        int32_t pl_lo   = values.value("PlLo", 0);
-        bool sp_p       = values.value("SpP", false);
+        int32_t pid     = JsonInt32(values, "PID", 0);
+        int32_t cost_cr = JsonInt32(values, "Cr", JsonInt32(values, "Cos", 0));
+        int32_t cost_gm = JsonInt32(values, "Gm", 0);
+        int32_t pl_lo   = JsonInt32(values, "PlLo", 0);
+        bool sp_p       = JsonBool(values, "SpP", false);
+        int32_t dps_idx = JsonInt32(values, "DPS", -1);
 
+        auto& prf = prd_state_["Prf"];
         if (tx_type == "BUYDEVELOPEDPLAYER" && pid <= 0) {
-            int32_t dps = values.value("DPS", 0);
-            if (prd_state_["Prf"].contains("DvPl") && prd_state_["Prf"]["DvPl"].contains("DPl") &&
-                prd_state_["Prf"]["DvPl"]["DPl"].is_array()) {
-                const auto& dpl = prd_state_["Prf"]["DvPl"]["DPl"];
-                if (dps >= 0 && static_cast<size_t>(dps) < dpl.size() && dpl[static_cast<size_t>(dps)].is_object()) {
-                    pid = dpl[static_cast<size_t>(dps)].value("PID", 0);
+            if (prf.contains("DvPl") && prf["DvPl"].is_object() &&
+                prf["DvPl"].contains("DPl") && prf["DvPl"]["DPl"].is_array()) {
+                const auto& dpl = prf["DvPl"]["DPl"];
+                int32_t idx = (dps_idx >= 0) ? dps_idx : 0;
+                if (idx >= 0 && static_cast<size_t>(idx) < dpl.size() && dpl[static_cast<size_t>(idx)].is_object()) {
+                    pid = JsonInt32(dpl[static_cast<size_t>(idx)], "PID", 0);
                 }
+            }
+        }
+        if (tx_type == "CHOOSEOFFEREDPLAYER" && pid <= 0) {
+            if (prf.contains("TrMP") && prf["TrMP"].is_object() &&
+                prf["TrMP"].contains("OPl") && prf["TrMP"]["OPl"].is_object()) {
+                pid = JsonInt32(prf["TrMP"]["OPl"], "PID", 0);
             }
         }
         if (pid <= 0) {
@@ -1857,71 +2498,149 @@ private:
             pid = picks.empty() ? 14756 : picks[0]->pid;
         }
 
+        // Sign into single deduplicated `PrPl` slot (`En = 37500`, `Sig = true`, `PPt = [1]`)
+        // and register once in `DrT.Man.LU` & `DSPls.DSPl`.
         FindOrUpsertPrPlSlotLocked(pid, true);
         RegisterPlayerInSquadTrackingLocked(pid);
 
-        // Remove bought player from TrMPI / ScPl and backfill market with a fresh star
-        if (prd_state_["Prf"].contains("TrMP") && prd_state_["Prf"]["TrMP"].contains("TrMPI") &&
-            prd_state_["Prf"]["TrMP"]["TrMPI"].is_array()) {
-            auto& trmpi = prd_state_["Prf"]["TrMP"]["TrMPI"];
+        // 1. Remove bought player from `Prf.PrEM.ScPl` (authentic Scout path @ CRemoteProfile+0xbc70)
+        bool was_in_scout = (pl_lo == 6 || pl_lo == 2);
+        if (!prf.contains("PrEM") || !prf["PrEM"].is_object()) {
+            prf["PrEM"] = {{"ScPl", json::array()}};
+        }
+        if (prf["PrEM"].contains("ScPl") && prf["PrEM"]["ScPl"].is_array()) {
+            auto& scpl = prf["PrEM"]["ScPl"];
+            json next_sc = json::array();
+            for (const auto& s : scpl) {
+                if (!s.is_object()) continue;
+                if (JsonInt32(s, "PID", -1) == pid) {
+                    was_in_scout = true;
+                    continue;
+                }
+                next_sc.push_back(s);
+            }
+            scpl = std::move(next_sc);
+        }
+        prf.erase("ScPl");
+
+        // 2. Remove bought player from `Prf.RcPls.RcPl`, `Prf.DvPl.DPl`, and `Prf.TrMP.OPl`
+        if (prf.contains("RcPls") && prf["RcPls"].is_object() &&
+            prf["RcPls"].contains("RcPl") && prf["RcPls"]["RcPl"].is_array()) {
+            auto& rcpl = prf["RcPls"]["RcPl"];
+            json next_rc = json::array();
+            for (const auto& r : rcpl) {
+                if (r.is_object() && JsonInt32(r, "PID", -1) != pid) next_rc.push_back(r);
+            }
+            rcpl = std::move(next_rc);
+            prd_delta["Prf"]["RcPls"] = prf["RcPls"];
+        }
+        if (prf.contains("DvPl") && prf["DvPl"].is_object() &&
+            prf["DvPl"].contains("DPl") && prf["DvPl"]["DPl"].is_array()) {
+            auto& dpl = prf["DvPl"]["DPl"];
+            bool touched_dpl = false;
+            for (size_t i = 0; i < dpl.size(); ++i) {
+                if (!dpl[i].is_object()) continue;
+                if (JsonInt32(dpl[i], "PID", -1) == pid ||
+                    (tx_type == "BUYDEVELOPEDPLAYER" && static_cast<int32_t>(i) == dps_idx)) {
+                    auto rep = PickUnownedCatalogStarsLocked(1, 8300);
+                    dpl[i]["PID"] = rep.empty() ? 0 : rep[0]->pid;
+                    if (!rep.empty()) FindOrUpsertPrPlSlotLocked(rep[0]->pid, false);
+                    touched_dpl = true;
+                }
+            }
+            if (touched_dpl) {
+                prd_delta["Prf"]["DvPl"] = prf["DvPl"];
+            }
+        }
+
+        // 3. Remove bought player (and any owned squad player) from `TrMP.TrMPI` and backfill to 9 complete 6-field cards
+        if (!prf.contains("TrMP") || !prf["TrMP"].is_object()) {
+            prf["TrMP"] = {{"TrMPI", json::array()}};
+        }
+        if (tx_type == "CHOOSEOFFEREDPLAYER" ||
+            (prf["TrMP"].contains("OPl") && prf["TrMP"]["OPl"].is_object() &&
+             JsonInt32(prf["TrMP"]["OPl"], "PID", -1) == pid)) {
+            prf["TrMP"]["OPl"] = {{"ID", 0}, {"PID", 0}, {"WMa", 0}, {"CDM", 0}, {"SWM", false}, {"BTM", 0}};
+        }
+        {
+            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+            std::set<int32_t> excluded = GetSquadPidSetLocked();
+            excluded.insert(pid);
+            if (prf["PrEM"].contains("ScPl") && prf["PrEM"]["ScPl"].is_array()) {
+                for (const auto& s : prf["PrEM"]["ScPl"]) {
+                    int32_t spid = JsonInt32(s, "PID", -1);
+                    if (spid > 0) excluded.insert(spid);
+                }
+            }
+
+            if (!prf["TrMP"].contains("TrMPI") || !prf["TrMP"]["TrMPI"].is_array()) {
+                prf["TrMP"]["TrMPI"] = json::array();
+            }
+            auto& trmpi = prf["TrMP"]["TrMPI"];
             json filtered = json::array();
             for (const auto& item : trmpi) {
-                if (item.is_object() && item.value("PID", -1) != pid) {
-                    filtered.push_back(item);
+                if (!item.is_object()) continue;
+                int32_t mpid = JsonInt32(item, "PID", -1);
+                if (mpid <= 0 || excluded.count(mpid) > 0 || JsonBool(item, "Cho", false)) continue;
+                if (filtered.size() >= 9) break;
+                excluded.insert(mpid);
+                FindOrUpsertPrPlSlotLocked(mpid, false);
+                filtered.push_back(MakeFullTrMpiEntry(
+                    mpid,
+                    JsonInt64(item, "RTi", now_sec),
+                    JsonBool(item, "Lkd", false),
+                    JsonBool(item, "ScP", false),
+                    JsonInt32(item, "PDi", 0),
+                    false));
+            }
+            if (filtered.size() < 9) {
+                auto replacement = PickUnownedCatalogStarsLocked(12, 8250, &excluded);
+                for (const auto* st : replacement) {
+                    if (filtered.size() >= 9) break;
+                    if (!excluded.insert(st->pid).second) continue;
+                    FindOrUpsertPrPlSlotLocked(st->pid, false);
+                    filtered.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
                 }
             }
             trmpi = std::move(filtered);
-            if (trmpi.size() < 9) {
-                auto replacement = PickUnownedCatalogStarsLocked(4, 8250);
-                const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-                for (const auto* st : replacement) {
-                    if (trmpi.size() >= 9) break;
-                    bool already_in_mkt = false;
-                    for (const auto& m : trmpi) {
-                        if (m.value("PID", -1) == st->pid) { already_in_mkt = true; break; }
-                    }
-                    if (!already_in_mkt) {
-                        FindOrUpsertPrPlSlotLocked(st->pid, false);
-                        trmpi.push_back({{"PID", st->pid}, {"RTi", now_sec}});
-                    }
-                }
-            }
+            prf["TrMP"]["RTi"] = now_sec;
         }
 
-        if (prd_state_["Prf"].contains("ScPl") && prd_state_["Prf"]["ScPl"].is_array()) {
-            auto& scpl = prd_state_["Prf"]["ScPl"];
-            json next_sc = json::array();
-            for (const auto& s : scpl) {
-                if (s.is_object() && s.value("PID", -1) != pid) next_sc.push_back(s);
-            }
-            scpl = std::move(next_sc);
-            prd_delta["Prf"]["ScPl"] = prd_state_["Prf"]["ScPl"];
-        }
+        // Run final squad/PrPl/LU dedup pass so no duplicate slot can ever reach client
+        SanitizeSquadAndMarketStateLocked(true);
 
-        prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
-        prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
-        prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
-        prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
+        prd_delta["Prf"]["DrT"]["Man"] = prf["DrT"]["Man"];
+        prd_delta["Prf"]["PrPs"]       = prf["PrPs"];
+        prd_delta["Prf"]["DSPls"]      = prf["DSPls"];
+        prd_delta["Prf"]["TrMP"]       = prf["TrMP"];
+        prd_delta["Prf"]["PrEM"]       = prf["PrEM"];
 
+        // Satisfies BOTH `0x100719e60` (`TX == 13 BUYPLAYER` / `TX == 177 CHOOSEOFFEREDPLAYER` single keys)
+        // AND `0x10071b878` (`TX == 45 BUYDEVELOPEDPLAYER` unchecked `NumPlayers`/`PlayerIDs`/`TeamIDs`)!
         extra = {
             {"CNw", 1},
             {"PlayerID", pid},
             {"TeamID", 1},
+            {"NumPlayers", 1},
+            {"PlayerIDs", json::array({pid})},
+            {"TeamIDs", json::array({1})},
             {"SecretPlayer", false},
             {"PercentDiscount", 0},
             {"PlayerCostCoins", cost_cr},
             {"PlayerCostGems", cost_gm},
-            {"ScoutedPlayer", (pl_lo == 2)},
+            {"ScoutedPlayer", was_in_scout},
             {"SpP", sp_p ? 1 : 0},
             {"BiggestSigning", cost_cr}
         };
     }
 
     void HandleSellPlayerLocked(const json& values, json& prd_delta, json& extra) {
-        int32_t pid  = values.value("PID", -1);
-        int32_t co_t = values.value("CoT", 1);
-        int32_t co_l = values.value("CoL", 2);
+        int32_t pid  = JsonInt32(values, "PID", -1);
+        int32_t co_t = JsonInt32(values, "CoT", 1);
+        int32_t co_l = JsonInt32(values, "CoL", 2);
+        int32_t cnt  = std::max(1, JsonInt32(values, "Cnt", 1));
 
+        bool removed_from_squad = false;
         if (pid > 0 && prd_state_["Prf"]["DrT"].contains("Man") &&
             prd_state_["Prf"]["DrT"]["Man"].contains("LU") &&
             prd_state_["Prf"]["DrT"]["Man"]["LU"].is_array()) {
@@ -1929,42 +2648,80 @@ private:
             if (lu.size() > 16) {
                 json next_lu = json::array();
                 for (const auto& v : lu) {
-                    if (v.is_number_integer() && v.get<int32_t>() == pid) continue;
+                    if (ElemInt32(v, -1) == pid) {
+                        removed_from_squad = true;
+                        continue;
+                    }
                     next_lu.push_back(v);
                 }
                 lu = std::move(next_lu);
             }
         }
-        auto& prpl = EnsurePrPlArrayLocked();
-        for (auto& slot : prpl) {
-            if (slot.is_object() && slot.value("PID", -1) == pid) {
-                slot["Sig"] = false;
-                break;
+        if (removed_from_squad) {
+            auto& prpl = EnsurePrPlArrayLocked();
+            for (auto& slot : prpl) {
+                if (slot.is_object() && JsonInt32(slot, "PID", -1) == pid) {
+                    slot["Sig"] = false;
+                    slot["PPt"] = json::array({0});
+                }
             }
+            if (prd_state_["Prf"].contains("DSPls") && prd_state_["Prf"]["DSPls"].is_object() &&
+                prd_state_["Prf"]["DSPls"].contains("DSPl") && prd_state_["Prf"]["DSPls"]["DSPl"].is_array()) {
+                auto& dspl = prd_state_["Prf"]["DSPls"]["DSPl"];
+                json next_dspl = json::array();
+                for (const auto& x : dspl) {
+                    if (x.is_object() && JsonInt32(x, "PID", -1) != pid) {
+                        next_dspl.push_back(x);
+                    }
+                }
+                dspl = std::move(next_dspl);
+            }
+            SanitizeSquadAndMarketStateLocked(true);
         }
 
         prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
         prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
+        prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
 
         extra = {
             {"ReleasePlayerID", pid},
-            {"Reward", 1},
+            {"Reward", cnt},
             {"RewardType", co_t},
             {"RewardLevel", co_l}
         };
     }
 
-    // Verified from 0x1004766e0 & 0x100719bb0:
-    //   CoT: 0 = Goalkeeping (PSt[8..9]), 1 = Technical (PSt[4..7]), 2 = Fitness (PSt[0..3]), 3 = Classic
+    // Verified from 0x1004766e0 (initial Coach), 0x10067dc00..0x10067e07c (`"Re-train"` popup button),
+    // 0x1005b4d40..0x1005b4fa4 (Classic Coach `"Cla": true` + `"Stats": [idx, inc, ...]`), and 0x100719bb0:
+    //   - Initial `PERMANENTBOOST` omits `"PID"`.
+    //   - `"Re-train"` sends `"ReI": 0, 1, ...` AND `"PID": [prev_pid0, ...]` as a JSON ARRAY!
+    //   - Classic Coach sends `"PID": <int32>`, `"Cla": true`, and `"Stats": [stat_idx0, delta0, ...]`.
+    //   - `Extra.{NumPlayers, PlayerIDs, Breakthrough}` are dereferenced WITHOUT null checks at `0x100719bf0`!
     void HandlePermanentBoostLocked(const std::string& tx_type,
                                     const json& values,
                                     json& prd_delta,
                                     json& extra) {
-        const int32_t np         = std::clamp(values.value("NP", 1), 1, 4);
-        const int32_t target_pid = values.value("PID", -1);
-        const int32_t co_t       = values.value("CoT", (tx_type == "USE_CLASSIC_COACH") ? 3 : 1);
-        const int32_t lev        = std::clamp(values.value("Lev", values.value("CoL", 2)), 0, 2);
+        const int32_t np         = std::clamp(JsonInt32(values, "NP", 1), 1, 4);
+        const bool is_classic    = (tx_type == "USE_CLASSIC_COACH") || JsonBool(values, "Cla", false);
+        const int32_t co_t       = JsonInt32(values, "CoT", is_classic ? 3 : 1);
+        const int32_t lev        = std::clamp(JsonInt32(values, "Lev", JsonInt32(values, "CoL", 2)), 0, 2);
         const int32_t base_inc   = (lev == 0) ? 15 : ((lev == 1) ? 25 : 40);
+
+        // Polymorphic `"PID"` extraction: handles absent, single integer, or JSON array (`"Re-train"`)
+        int32_t single_target_pid = -1;
+        std::vector<int32_t> retrain_hint_pids;
+        if (values.is_object() && values.contains("PID")) {
+            const auto& pid_val = values["PID"];
+            if (pid_val.is_array()) {
+                for (const auto& elem : pid_val) {
+                    int32_t p = ElemInt32(elem, -1);
+                    if (p > 0) retrain_hint_pids.push_back(p);
+                }
+            } else {
+                int32_t p = ElemInt32(pid_val, -1);
+                if (p > 0) single_target_pid = p;
+            }
+        }
 
         std::vector<int> stat_indices;
         if (co_t == 0) {
@@ -1986,22 +2743,24 @@ private:
                 !prpl[i]["PSt"].is_array() || prpl[i]["PSt"].size() < 10) {
                 continue;
             }
-            int32_t pid = prpl[i].value("PID", -1);
-            if (target_pid > 0) {
-                if (pid == target_pid) {
+            int32_t pid = JsonInt32(prpl[i], "PID", -1);
+            if (pid <= 0) continue;
+
+            if (single_target_pid > 0) {
+                if (pid == single_target_pid) {
                     candidate_slots.push_back(i);
                     break;
                 }
                 continue;
             }
             if (squad_set.count(pid) == 0) continue;
-            int32_t pfp = prpl[i].value("PfP", 11);
+            int32_t pfp = JsonInt32(prpl[i], "PfP", 11);
             if (co_t == 0 && pfp != 0) continue;
             if ((co_t == 1 || co_t == 2) && pfp == 0) continue;
 
             bool has_room = false;
             for (int idx : stat_indices) {
-                if (prpl[i]["PSt"][static_cast<size_t>(idx)].get<int32_t>() < 1000) {
+                if (ElemInt32(prpl[i]["PSt"][static_cast<size_t>(idx)], 1000) < 1000) {
                     has_room = true;
                     break;
                 }
@@ -2009,42 +2768,97 @@ private:
             if (has_room) candidate_slots.push_back(i);
         }
 
+        // Fallback 1: If all eligible players are already 1000, prefer `"Re-train"` hint PIDs or role-matching squad slots
+        if (candidate_slots.empty() && !retrain_hint_pids.empty()) {
+            std::set<int32_t> hint_set(retrain_hint_pids.begin(), retrain_hint_pids.end());
+            for (size_t i = 0; i < prpl.size(); ++i) {
+                if (!prpl[i].is_object()) continue;
+                int32_t pid = JsonInt32(prpl[i], "PID", -1);
+                if (pid > 0 && hint_set.count(pid) > 0 && prpl[i].contains("PSt") &&
+                    prpl[i]["PSt"].is_array() && prpl[i]["PSt"].size() >= 10) {
+                    candidate_slots.push_back(i);
+                }
+            }
+        }
+        // Fallback 2: Any squad player matching GK/Outfield role
         if (candidate_slots.empty()) {
             for (size_t i = 0; i < prpl.size(); ++i) {
-                if (prpl[i].is_object() && squad_set.count(prpl[i].value("PID", -1)) > 0 &&
+                if (!prpl[i].is_object()) continue;
+                int32_t pid = JsonInt32(prpl[i], "PID", -1);
+                if (squad_set.count(pid) == 0) continue;
+                int32_t pfp = JsonInt32(prpl[i], "PfP", 11);
+                if (co_t == 0 && pfp != 0) continue;
+                if ((co_t == 1 || co_t == 2) && pfp == 0) continue;
+                if (prpl[i].contains("PSt") && prpl[i]["PSt"].is_array() && prpl[i]["PSt"].size() >= 10) {
+                    candidate_slots.push_back(i);
+                }
+            }
+        }
+        // Fallback 3: Any squad player at all (guarantees `boosted_pids` is NEVER empty!)
+        if (candidate_slots.empty()) {
+            for (size_t i = 0; i < prpl.size(); ++i) {
+                if (prpl[i].is_object() && squad_set.count(JsonInt32(prpl[i], "PID", -1)) > 0 &&
                     prpl[i].contains("PSt") && prpl[i]["PSt"].is_array() && prpl[i]["PSt"].size() >= 10) {
                     candidate_slots.push_back(i);
                 }
             }
         }
 
-        std::shuffle(candidate_slots.begin(), candidate_slots.end(), rng_);
-        if (candidate_slots.size() > static_cast<size_t>(np)) {
-            candidate_slots.resize(static_cast<size_t>(np));
+        if (single_target_pid <= 0) {
+            std::shuffle(candidate_slots.begin(), candidate_slots.end(), rng_);
+            if (candidate_slots.size() > static_cast<size_t>(np)) {
+                candidate_slots.resize(static_cast<size_t>(np));
+            }
+        }
+
+        // Parse Classic Coach explicit `"Stats": [stat_idx0, delta0, stat_idx1, delta1, ...]` pairs if provided
+        std::vector<std::pair<int, int32_t>> explicit_stat_pairs;
+        if (values.is_object() && values.contains("Stats") && values["Stats"].is_array()) {
+            const auto& st_arr = values["Stats"];
+            for (size_t k = 0; k + 1 < st_arr.size(); k += 2) {
+                int sidx = ElemInt32(st_arr[k], -1);
+                int32_t sdelta = ElemInt32(st_arr[k + 1], 0);
+                if (sidx >= 0 && sidx < 10 && sdelta > 0) {
+                    explicit_stat_pairs.emplace_back(sidx, std::min<int32_t>(sdelta, 200));
+                }
+            }
         }
 
         json boosted_pids = json::array();
         for (size_t slot_idx : candidate_slots) {
             auto& pst = prpl[slot_idx]["PSt"];
-            int stats_to_hit = (lev == 2) ? 3 : 2;
-            std::vector<int> pool = stat_indices;
-            std::shuffle(pool.begin(), pool.end(), rng_);
-            int hit = 0;
-            for (int sidx : pool) {
-                int32_t cur = pst[static_cast<size_t>(sidx)].get<int32_t>();
-                if (cur < 1000) {
-                    pst[static_cast<size_t>(sidx)] = std::min<int32_t>(1000, cur + base_inc);
-                    if (++hit >= stats_to_hit) break;
+            if (!explicit_stat_pairs.empty()) {
+                for (const auto& kv : explicit_stat_pairs) {
+                    int32_t cur = ElemInt32(pst[static_cast<size_t>(kv.first)], 500);
+                    int32_t inc = (kv.second <= 10) ? (kv.second * 10) : kv.second;
+                    pst[static_cast<size_t>(kv.first)] = std::min<int32_t>(1000, cur + inc);
+                }
+            } else {
+                int stats_to_hit = (lev == 2) ? 3 : 2;
+                std::vector<int> pool = stat_indices;
+                std::shuffle(pool.begin(), pool.end(), rng_);
+                int hit = 0;
+                for (int sidx : pool) {
+                    int32_t cur = ElemInt32(pst[static_cast<size_t>(sidx)], 500);
+                    if (cur < 1000) {
+                        pst[static_cast<size_t>(sidx)] = std::min<int32_t>(1000, cur + base_inc);
+                        if (++hit >= stats_to_hit) break;
+                    }
                 }
             }
-            boosted_pids.push_back(prpl[slot_idx].value("PID", 0));
+            boosted_pids.push_back(JsonInt32(prpl[slot_idx], "PID", 18169));
+        }
+
+        if (boosted_pids.empty()) {
+            int32_t fallback_pid = squad_set.empty() ? 18169 : *squad_set.begin();
+            boosted_pids.push_back(fallback_pid);
         }
 
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
         extra = {
             {"NumPlayers", static_cast<int32_t>(boosted_pids.size())},
             {"PlayerIDs", boosted_pids},
-            {"Breakthrough", (lev >= 1)},
+            {"Breakthrough", (!is_classic && lev >= 1)},
             {"CoachLevel", lev}
         };
     }
@@ -2054,9 +2868,9 @@ private:
     //   `Extra.NumPlayers` (int32), `Extra.PlayerIDs` (int32[]), and `Extra.Breakthrough` (bool)
     //   WITHOUT null checks! All three MUST be present alongside `PlayerID`, `BoostCost`, `BoostLevel`, `BoostMatches`.
     void HandleFormBoostLocked(const json& values, json& prd_delta, json& extra) {
-        int32_t pid = values.value("PID", -1);
-        int32_t lev = std::clamp(values.value("Lev", 2), 0, 2);
-        int32_t nga = std::max(1, values.value("NGa", 3));
+        int32_t pid = JsonInt32(values, "PID", -1);
+        int32_t lev = std::clamp(JsonInt32(values, "Lev", 2), 0, 2);
+        int32_t nga = std::max(1, JsonInt32(values, "NGa", 3));
 
         if (pid <= 0) {
             auto squad = GetSquadPidSetLocked();
@@ -2070,7 +2884,7 @@ private:
             auto& slot   = prpl[static_cast<size_t>(slot_idx)];
             slot["FoBL"] = lev + 1;
             slot["FBG"]  = nga;
-            slot["En"]   = 1000;
+            slot["En"]   = kFullPlayerEnergy;
         }
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
         extra = {
@@ -2094,27 +2908,27 @@ private:
         auto& spa = prd_state_["Prf"]["SPa"];
 
         if (tx_type == "SEASONPASS_PAYTHROUGHTIER") {
-            int32_t cur_tier  = std::clamp(spa.value("CuT", 1), 1, 21);
+            int32_t cur_tier  = std::clamp(JsonInt32(spa, "CuT", 1), 1, 21);
             int32_t next_tier = std::min<int32_t>(21, cur_tier + 1);
             spa["CuT"] = next_tier;
             spa["PoT"] = 0;
             spa["PTW"] = (next_tier >= 21);
-            spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0), next_tier * 400);
+            spa["SXP"] = std::max<int32_t>(JsonInt32(spa, "SXP", 0), next_tier * 400);
         } else if (tx_type == "SEASONPASS_COLLECTPRIZE") {
-            const bool is_prem = values.value("Pr", false);
-            const bool sprp    = values.value("SPrP", false);
-            const int32_t sid  = spa.value("SID", 225);
+            const bool is_prem = JsonBool(values, "Pr", false);
+            const bool sprp    = JsonBool(values, "SPrP", false);
+            const int32_t sid  = JsonInt32(spa, "SID", 225);
             int32_t reward_pid = 0;
 
             if (is_prem) {
-                int32_t idx = std::clamp(spa.value("PrP", 0), 0, 20);
+                int32_t idx = std::clamp(JsonInt32(spa, "PrP", 0), 0, 20);
                 if (spa["SPC"].is_array() && static_cast<size_t>(idx) < spa["SPC"].size()) {
                     spa["SPC"][static_cast<size_t>(idx)] = sprp;
                 }
                 reward_pid = ResolveSeasonPassTierPlayerRewardLocked(sid, true, idx, sprp);
                 spa["PrP"] = std::min<int32_t>(21, idx + 1);
             } else {
-                int32_t idx = std::clamp(spa.value("StP", 0), 0, 20);
+                int32_t idx = std::clamp(JsonInt32(spa, "StP", 0), 0, 20);
                 reward_pid = ResolveSeasonPassTierPlayerRewardLocked(sid, false, idx, false);
                 spa["StP"] = std::min<int32_t>(21, idx + 1);
             }
@@ -2122,20 +2936,22 @@ private:
             if (reward_pid > 0) {
                 FindOrUpsertPrPlSlotLocked(reward_pid, true);
                 RegisterPlayerInSquadTrackingLocked(reward_pid);
+                SanitizeSquadAndMarketStateLocked(true);
                 prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
                 prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
                 prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
+                prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
                 extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", 1}}});
                 extra["CNw"]                   = 1;
             }
         } else if (tx_type == "SEASONPASS_COLLECTBANK") {
             spa["PBC"] = true;
             prd_state_["Prf"]["Cur"]["Cr"] = std::max<int64_t>(
-                prd_state_["Prf"]["Cur"].value("Cr", kFullCoinsTarget) + 100000LL, kFullCoinsTarget);
+                JsonInt64(prd_state_["Prf"]["Cur"], "Cr", kFullCoinsTarget) + 100000LL, kFullCoinsTarget);
             prd_state_["Prf"]["Cur"]["Gm"] = std::max<int64_t>(
-                prd_state_["Prf"]["Cur"].value("Gm", kFullGemsTarget) + 500LL, kFullGemsTarget);
+                JsonInt64(prd_state_["Prf"]["Cur"], "Gm", kFullGemsTarget) + 500LL, kFullGemsTarget);
         } else if (tx_type == "SEASONPASS_STARTSEASON") {
-            spa["SID"] = ResolveLatestConfigSeasonIdLocked(spa.value("SID", 225));
+            spa["SID"] = ResolveLatestConfigSeasonIdLocked(JsonInt32(spa, "SID", 225));
             spa["Unl"] = true;
             spa["PrU"] = true;
             spa["BoU"] = true;
@@ -2152,8 +2968,8 @@ private:
                 false, false, false, false, false, false, false
             });
         } else if (tx_type == "SEASONPASS_ENDSEASON") {
-            int32_t sid = spa.value("SID", 225);
-            int32_t sxp = spa.value("SXP", 8400);
+            int32_t sid = JsonInt32(spa, "SID", 225);
+            int32_t sxp = JsonInt32(spa, "SXP", 8400);
             extra = {
                 {"CollectBank", true},
                 {"XP", sxp},
@@ -2161,7 +2977,7 @@ private:
                 {"Coins", 50000},
                 {"SeasonID", sid}
             };
-            if (values.value("St", false)) {
+            if (JsonBool(values, "St", false)) {
                 spa["SID"] = ResolveLatestConfigSeasonIdLocked(sid);
                 spa["CuT"] = 1;
                 spa["SXP"] = 0;
@@ -2176,14 +2992,14 @@ private:
         prd_delta["Prf"]["SPa"] = spa;
     }
 
-    // Verified from CASE 63 `DAILYOBJECTIVESCOLLECTREWARDS` @ 0x10071e904..0x10071eae8:
+    // Verified from CASE 63 `DAILYOBJECTIVESCOLLECTREWARDS` & CASE 64 `DLLCHALLENGECOLLECTREWARDS` @ 0x10071e904..0x10071eae8:
     //   Client dereferences `Extra.{Reward, RewardType, RewardLevel, Reward2, RewardType2, RewardLevel2}`
     //   without null checks!
     void HandleDailyObjectivesCollectLocked(const json& values, json& prd_delta, json& extra) {
         EnsureSeasonPassActivatedLocked(prd_state_);
         auto& spa = prd_state_["Prf"]["SPa"];
-        int32_t cur_tier = std::clamp(spa.value("CuT", 1), 1, 21);
-        int32_t next_sxp = spa.value("SXP", 0) + 200;
+        int32_t cur_tier = std::clamp(JsonInt32(spa, "CuT", 1), 1, 21);
+        int32_t next_sxp = JsonInt32(spa, "SXP", 0) + 200;
         spa["SXP"] = next_sxp;
         if (cur_tier < 21 && next_sxp >= cur_tier * 400) {
             spa["CuT"] = std::min<int32_t>(21, cur_tier + 1);
@@ -2192,24 +3008,26 @@ private:
         prd_delta["Prf"]["SPa"] = spa;
 
         extra = {
-            {"Reward", values.value("Rew", 50)},
-            {"RewardType", values.value("RTy", 0)},
-            {"RewardLevel", values.value("RLe", 0)},
-            {"Reward2", values.value("Re2", 0)},
-            {"RewardType2", values.value("RT2", 0)},
-            {"RewardLevel2", values.value("RL2", 0)}
+            {"Reward", JsonInt32(values, "Rew", 50)},
+            {"RewardType", JsonInt32(values, "RTy", 0)},
+            {"RewardLevel", JsonInt32(values, "RLe", 0)},
+            {"Reward2", JsonInt32(values, "Re2", 0)},
+            {"RewardType2", JsonInt32(values, "RT2", 0)},
+            {"RewardLevel2", JsonInt32(values, "RL2", 0)}
         };
     }
 
+    // Verified from 0x10071a5b4..0x10071a698 (`TX == 0x83 USE_DREAM_STAR_AGENT` & `TX == 0xa3 USE_DYNAMIC_AGENT`
+    // unchecked `Extra.PlayerID`), 0x10071a890 (`TX == 15 USEAGENTSCOUT`), and 0x1008ae08c (`Prf.PrEM.ScPl` @ +0xbc70).
     void HandleAgentOrScoutLocked(const std::string& tx_type,
                                   const json& values,
                                   json& prd_delta,
                                   json& extra) {
-        bool is_agent = values.value("Age", false) ||
-                        values.value("SAg", false) ||
+        bool is_agent = JsonBool(values, "Age", false) ||
+                        JsonBool(values, "SAg", false) ||
                         (tx_type == "USE_DREAM_STAR_AGENT") ||
                         (tx_type == "USE_DYNAMIC_AGENT");
-        int32_t lev = std::clamp(values.value("Lev", 2), 0, 2);
+        int32_t lev = std::clamp(JsonInt32(values, "Lev", 2), 0, 2);
         int32_t min_ira = (lev >= 2) ? 8350 : ((lev == 1) ? 7900 : 7500);
 
         if (is_agent) {
@@ -2217,13 +3035,18 @@ private:
             int32_t picked_pid = picks.empty() ? 14756 : picks[0]->pid;
             FindOrUpsertPrPlSlotLocked(picked_pid, true);
             RegisterPlayerInSquadTrackingLocked(picked_pid);
+            SanitizeSquadAndMarketStateLocked(true);
 
             prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
             prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
             prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
+            prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
+            prd_delta["Prf"]["PrEM"]       = prd_state_["Prf"]["PrEM"];
 
             extra = {
                 {"Agent", true},
+                {"PlayerID", picked_pid},
+                {"TeamID", 1},
                 {"NumPlayers", 1},
                 {"PlayerIDs", json::array({picked_pid})},
                 {"TeamIDs", json::array({1})},
@@ -2231,9 +3054,18 @@ private:
                 {"PityApplied", false}
             };
         } else {
-            int32_t num_scout = std::clamp(values.value("NP", 2), 1, 3);
-            int32_t num_games = std::max(3, values.value("NGa", 5));
-            auto picks = PickUnownedCatalogStarsLocked(static_cast<size_t>(num_scout), min_ira);
+            int32_t num_scout = std::clamp(JsonInt32(values, "NP", 2), 1, 3);
+            int32_t num_games = std::max(3, JsonInt32(values, "NGa", 5));
+
+            std::set<int32_t> mkt_pids;
+            if (prd_state_["Prf"].contains("TrMP") && prd_state_["Prf"]["TrMP"].is_object() &&
+                prd_state_["Prf"]["TrMP"].contains("TrMPI") && prd_state_["Prf"]["TrMP"]["TrMPI"].is_array()) {
+                for (const auto& m : prd_state_["Prf"]["TrMP"]["TrMPI"]) {
+                    int32_t mpid = JsonInt32(m, "PID", -1);
+                    if (mpid > 0) mkt_pids.insert(mpid);
+                }
+            }
+            auto picks = PickUnownedCatalogStarsLocked(static_cast<size_t>(num_scout), min_ira, &mkt_pids);
 
             json sc_arr   = json::array();
             json pids_arr = json::array();
@@ -2250,9 +3082,13 @@ private:
                 pids_arr.push_back(st->pid);
                 tids_arr.push_back(tid_seq++);
             }
-            prd_state_["Prf"]["ScPl"] = sc_arr;
-            prd_delta["Prf"]["ScPl"]  = sc_arr;
-            prd_delta["Prf"]["PrPs"]  = prd_state_["Prf"]["PrPs"];
+            if (!prd_state_["Prf"].contains("PrEM") || !prd_state_["Prf"]["PrEM"].is_object()) {
+                prd_state_["Prf"]["PrEM"] = json::object();
+            }
+            prd_state_["Prf"]["PrEM"]["ScPl"] = sc_arr;
+            prd_state_["Prf"].erase("ScPl");
+            prd_delta["Prf"]["PrEM"] = prd_state_["Prf"]["PrEM"];
+            prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
 
             extra = {
                 {"Agent", false},
@@ -2266,15 +3102,20 @@ private:
     }
 
     void HandleLockMarketPlayerLocked(const json& values, json& prd_delta) {
-        int32_t pid = values.value("PID", -1);
-        int32_t ind = values.value("Ind", -1);
+        int32_t pid = JsonInt32(values, "PID", -1);
+        int32_t ind = JsonInt32(values, "Ind", -1);
         if (prd_state_["Prf"].contains("TrMP") && prd_state_["Prf"]["TrMP"].contains("TrMPI") &&
             prd_state_["Prf"]["TrMP"]["TrMPI"].is_array()) {
+            const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
             auto& trmpi = prd_state_["Prf"]["TrMP"]["TrMPI"];
             for (size_t i = 0; i < trmpi.size(); ++i) {
                 if (trmpi[i].is_object() &&
-                    (trmpi[i].value("PID", -2) == pid || static_cast<int32_t>(i) == ind)) {
-                    trmpi[i]["Lkd"] = !trmpi[i].value("Lkd", false);
+                    (JsonInt32(trmpi[i], "PID", -2) == pid || static_cast<int32_t>(i) == ind)) {
+                    bool next_lkd = !JsonBool(trmpi[i], "Lkd", false);
+                    trmpi[i]["Lkd"] = next_lkd;
+                    if (next_lkd) {
+                        trmpi[i]["RTi"] = now_sec + 86400;
+                    }
                     break;
                 }
             }
@@ -2286,7 +3127,7 @@ private:
         auto& prpl = EnsurePrPlArrayLocked();
         for (auto& slot : prpl) {
             if (!slot.is_object() || !slot.contains("PID")) continue;
-            slot["En"]  = 1000;
+            slot["En"]  = kFullPlayerEnergy;
             slot["InI"] = 0;
             slot["InT"] = 0;
             slot["SuT"] = 0;
@@ -2370,23 +3211,19 @@ private:
             sta["Fac"] = std::move(fac);
         }
 
-        if (values.contains("FCIndex") && values["FCIndex"].is_number_integer()) {
-            const int32_t fc_idx = values.value("FCIndex", -1);
+        if (values.contains("FCIndex")) {
+            const int32_t fc_idx = JsonInt32(values, "FCIndex", -1);
             if (fc_idx >= 0 && fc_idx < 6) {
                 const int32_t max_fac_lvl = (fc_idx == 2) ? 10 : 5;
-                const int32_t cur_lvl = sta["Fac"][static_cast<size_t>(fc_idx)].is_number_integer()
-                                            ? sta["Fac"][static_cast<size_t>(fc_idx)].get<int32_t>()
-                                            : 0;
-                const int32_t req_lvl = values.value("FCLevel", cur_lvl);
+                const int32_t cur_lvl = ElemInt32(sta["Fac"][static_cast<size_t>(fc_idx)], 0);
+                const int32_t req_lvl = JsonInt32(values, "FCLevel", cur_lvl);
                 const int32_t next_lvl = std::clamp(std::max(cur_lvl, req_lvl) + 1, 1, max_fac_lvl);
                 sta["Fac"][static_cast<size_t>(fc_idx)] = next_lvl;
 
                 if (fc_idx == 0) {
-                    uint32_t cur_frm = sta.contains("Frm") && sta["Frm"].is_number_integer()
-                                           ? static_cast<uint32_t>(sta["Frm"].get<int64_t>() & 0xFFFFFFFFLL)
-                                           : 134217729u;
-                    if (values.contains("FCFormationGroup") && values["FCFormationGroup"].is_number_integer()) {
-                        int32_t fg = values.value("FCFormationGroup", -1);
+                    uint32_t cur_frm = static_cast<uint32_t>(JsonInt64(sta, "Frm", 134217729LL) & 0xFFFFFFFFLL);
+                    if (values.contains("FCFormationGroup")) {
+                        int32_t fg = JsonInt32(values, "FCFormationGroup", -1);
                         if (fg >= 0 && fg < 5) {
                             cur_frm |= FormationGroupBitmask(fg);
                         }
@@ -2397,18 +3234,16 @@ private:
                     sta["Frm"] = cur_frm;
                 }
             }
-        } else if (values.contains("FCFormationGroup") && values["FCFormationGroup"].is_number_integer()) {
-            int32_t fg = values.value("FCFormationGroup", -1);
+        } else if (values.contains("FCFormationGroup")) {
+            int32_t fg = JsonInt32(values, "FCFormationGroup", -1);
             if (fg >= 0 && fg < 5) {
-                uint32_t cur_frm = sta.contains("Frm") && sta["Frm"].is_number_integer()
-                                       ? static_cast<uint32_t>(sta["Frm"].get<int64_t>() & 0xFFFFFFFFLL)
-                                       : 134217729u;
+                uint32_t cur_frm = static_cast<uint32_t>(JsonInt64(sta, "Frm", 134217729LL) & 0xFFFFFFFFLL);
                 sta["Frm"] = cur_frm | FormationGroupBitmask(fg);
             }
         }
 
-        if (values.contains("PTIndex") && values["PTIndex"].is_number_integer()) {
-            const int32_t pt_idx = values.value("PTIndex", 0);
+        if (values.contains("PTIndex")) {
+            const int32_t pt_idx = JsonInt32(values, "PTIndex", -1);
             if (pt_idx >= 0) {
                 sta["PtP"] = pt_idx;
             }
@@ -2416,7 +3251,7 @@ private:
 
         for (int i = 0; i < 10; ++i) {
             std::string sc_key = "SC" + std::to_string(i);
-            if (values.contains(sc_key) && values[sc_key].is_number_integer()) {
+            if (values.contains(sc_key)) {
                 if (!sta.contains("ScM") || !sta["ScM"].is_array() || sta["ScM"].size() < 10) {
                     json scm = json::array({78, 8, 106, 10, 104, 8, 106, 10, -1, -1});
                     if (sta.contains("ScM") && sta["ScM"].is_array()) {
@@ -2426,7 +3261,7 @@ private:
                     }
                     sta["ScM"] = std::move(scm);
                 }
-                const int32_t sc_val = values[sc_key].get<int32_t>();
+                const int32_t sc_val = JsonInt32(values, sc_key.c_str(), -1);
                 sta["ScM"][static_cast<size_t>(i)] = sc_val;
                 if (i < 8 && sc_val >= 0) {
                     SetDynamicBitmaskArrayBit(sta["UScB"], sc_val);
@@ -2434,10 +3269,10 @@ private:
             }
         }
 
-        if (values.contains("USui") && values["USui"].is_number_integer()) {
-            const int32_t usui = values["USui"].get<int32_t>();
-            extra["USu"] = usui;
+        if (values.contains("USui")) {
+            const int32_t usui = JsonInt32(values, "USui", -1);
             if (usui >= 0) {
+                extra["USu"] = usui;
                 sta["USt"] = usui;
                 SetDynamicBitmaskArrayBit(sta["USuB"], usui);
             }
@@ -2449,20 +3284,20 @@ private:
     // Updates `Tou[0].Tab.Sta` 16-team standings, simulates AI fixtures for the round,
     // advances `Car.Mai.NFx` to the next round's fixture from `Fix`, and refreshes Transfer Market.
     void HandleCareerEndMatchLocked(const json& values, json& prd_delta, json& extra) {
-        int32_t hid = values.value("HID", 35);
-        int32_t aid = values.value("AID", 258);
-        int32_t hsc = std::max(0, values.value("HSc", 2));
-        int32_t asc = std::max(0, values.value("ASc", 0));
+        int32_t hid = JsonInt32(values, "HID", 35);
+        int32_t aid = JsonInt32(values, "AID", 258);
+        int32_t hsc = std::max(0, JsonInt32(values, "HSc", 2));
+        int32_t asc = std::max(0, JsonInt32(values, "ASc", 0));
 
         auto& car = prd_state_["Prf"]["Car"];
         int32_t active_tid = 7;
         if (car.contains("Mai") && car["Mai"].contains("NFx") && car["Mai"]["NFx"].is_object()) {
-            active_tid = car["Mai"]["NFx"].value("TID", 7);
-            hid = car["Mai"]["NFx"].value("HID", hid);
-            aid = car["Mai"]["NFx"].value("AID", aid);
+            active_tid = JsonInt32(car["Mai"]["NFx"], "TID", 7);
+            hid = JsonInt32(car["Mai"]["NFx"], "HID", hid);
+            aid = JsonInt32(car["Mai"]["NFx"], "AID", aid);
         }
 
-        int32_t mat_done = car["Mai"].value("Mat", 0) + 1;
+        int32_t mat_done = JsonInt32(car["Mai"], "Mat", 0) + 1;
         car["Mai"]["Mat"] = mat_done;
 
         bool season_finished = false;
@@ -2481,16 +3316,16 @@ private:
             // Locate active league tournament (`Lea == true` or index 0)
             size_t league_idx = 0;
             for (size_t i = 0; i < car["TIn"]["Tou"].size(); ++i) {
-                if (car["TIn"]["Tou"][i].is_object() && car["TIn"]["Tou"][i].value("Lea", false)) {
+                if (car["TIn"]["Tou"][i].is_object() && JsonBool(car["TIn"]["Tou"][i], "Lea", false)) {
                     league_idx = i;
                     break;
                 }
             }
             auto& league = car["TIn"]["Tou"][league_idx];
-            const int32_t league_tid = league.value("TID", active_tid);
-            const int32_t nro        = std::max(1, league.value("NRo", 15));
+            const int32_t league_tid = JsonInt32(league, "TID", active_tid);
+            const int32_t nro        = std::max(1, JsonInt32(league, "NRo", 15));
             auto& sta_arr            = league["Tab"]["Sta"];
-            const int32_t nt         = std::clamp(league["Tab"].value("NT", 16), 2, 16);
+            const int32_t nt         = std::clamp(JsonInt32(league["Tab"], "NT", 16), 2, 16);
             settled_league_tid       = league_tid;
             settled_nt               = nt;
 
@@ -2500,12 +3335,12 @@ private:
                 if (league.contains("SIn") && league["SIn"].is_object() &&
                     league["SIn"].contains("Tea") && league["SIn"]["Tea"].is_array() &&
                     static_cast<size_t>(seed_idx) < league["SIn"]["Tea"].size()) {
-                    int32_t t = league["SIn"]["Tea"][static_cast<size_t>(seed_idx)].get<int32_t>();
+                    int32_t t = ElemInt32(league["SIn"]["Tea"][static_cast<size_t>(seed_idx)], -1);
                     if (t > 0) return t;
                 }
                 if (static_cast<size_t>(seed_idx) < sta_arr.size() &&
                     sta_arr[static_cast<size_t>(seed_idx)].is_object()) {
-                    return sta_arr[static_cast<size_t>(seed_idx)].value("TID", -1);
+                    return JsonInt32(sta_arr[static_cast<size_t>(seed_idx)], "TID", -1);
                 }
                 return -1;
             };
@@ -2513,12 +3348,12 @@ private:
             auto update_team_row = [&](int32_t team_id, int32_t gf, int32_t ga) {
                 for (int32_t i = 0; i < nt && static_cast<size_t>(i) < sta_arr.size(); ++i) {
                     auto& row = sta_arr[static_cast<size_t>(i)];
-                    if (row.is_object() && row.value("TID", -999) == team_id) {
-                        row["Pla"] = row.value("Pla", 0) + 1;
-                        if (gf > ga) row["Win"] = row.value("Win", 0) + 1;
-                        else if (gf < ga) row["Los"] = row.value("Los", 0) + 1;
-                        row["GoF"] = row.value("GoF", 0) + gf;
-                        row["GoA"] = row.value("GoA", 0) + ga;
+                    if (row.is_object() && JsonInt32(row, "TID", -999) == team_id) {
+                        row["Pla"] = JsonInt32(row, "Pla", 0) + 1;
+                        if (gf > ga) row["Win"] = JsonInt32(row, "Win", 0) + 1;
+                        else if (gf < ga) row["Los"] = JsonInt32(row, "Los", 0) + 1;
+                        row["GoF"] = JsonInt32(row, "GoF", 0) + gf;
+                        row["GoA"] = JsonInt32(row, "GoA", 0) + ga;
                         break;
                     }
                 }
@@ -2526,12 +3361,12 @@ private:
 
             // Determine current round from `league["Rou"]` or user's team (`258`) played count
             const int32_t user_team_id = 258;
-            int32_t cur_round = league.value("Rou", -1);
+            int32_t cur_round = JsonInt32(league, "Rou", -1);
             if (cur_round < 0) {
                 cur_round = 0;
                 for (int32_t i = 0; i < nt && static_cast<size_t>(i) < sta_arr.size(); ++i) {
-                    if (sta_arr[static_cast<size_t>(i)].value("TID", -1) == user_team_id) {
-                        cur_round = sta_arr[static_cast<size_t>(i)].value("Pla", 0);
+                    if (JsonInt32(sta_arr[static_cast<size_t>(i)], "TID", -1) == user_team_id) {
+                        cur_round = JsonInt32(sta_arr[static_cast<size_t>(i)], "Pla", 0);
                         break;
                     }
                 }
@@ -2548,8 +3383,8 @@ private:
                 json pro_sco = json::array();
 
                 for (size_t m = 0; m + 1 < static_cast<size_t>(nt) && (round_base + m + 1) < fix.size(); m += 2) {
-                    int32_t idx_h = fix[round_base + m].get<int32_t>();
-                    int32_t idx_a = fix[round_base + m + 1].get<int32_t>();
+                    int32_t idx_h = ElemInt32(fix[round_base + m], -1);
+                    int32_t idx_a = ElemInt32(fix[round_base + m + 1], -1);
                     int32_t th = resolve_seed_tid(idx_h);
                     int32_t ta = resolve_seed_tid(idx_a);
                     if (th <= 0 || ta <= 0) continue;
@@ -2569,8 +3404,8 @@ private:
                     if (league.contains("CRo") && league["CRo"].is_object() &&
                         league["CRo"].contains("Sco") && league["CRo"]["Sco"].is_array() &&
                         (m + 1) < league["CRo"]["Sco"].size()) {
-                        ai_h = league["CRo"]["Sco"][m].get<int32_t>();
-                        ai_a = league["CRo"]["Sco"][m + 1].get<int32_t>();
+                        ai_h = ElemInt32(league["CRo"]["Sco"][m], ai_h);
+                        ai_a = ElemInt32(league["CRo"]["Sco"][m + 1], ai_a);
                     }
                     update_team_row(th, ai_h, ai_a);
                     update_team_row(ta, ai_a, ai_h);
@@ -2588,26 +3423,26 @@ private:
                 }
                 std::stable_sort(active_rows.begin(), active_rows.end(), [](const json& a, const json& b) {
                     auto pts_of = [](const json& r) -> int32_t {
-                        int32_t pla = r.value("Pla", 0);
-                        int32_t win = r.value("Win", 0);
-                        int32_t los = r.value("Los", 0);
+                        int32_t pla = JsonInt32(r, "Pla", 0);
+                        int32_t win = JsonInt32(r, "Win", 0);
+                        int32_t los = JsonInt32(r, "Los", 0);
                         int32_t drw = std::max(0, pla - win - los);
                         return win * 3 + drw;
                     };
                     int32_t pa = pts_of(a), pb = pts_of(b);
                     if (pa != pb) return pa > pb;
-                    int32_t gda = a.value("GoF", 0) - a.value("GoA", 0);
-                    int32_t gdb = b.value("GoF", 0) - b.value("GoA", 0);
+                    int32_t gda = JsonInt32(a, "GoF", 0) - JsonInt32(a, "GoA", 0);
+                    int32_t gdb = JsonInt32(b, "GoF", 0) - JsonInt32(b, "GoA", 0);
                     if (gda != gdb) return gda > gdb;
-                    return a.value("GoF", 0) > b.value("GoF", 0);
+                    return JsonInt32(a, "GoF", 0) > JsonInt32(b, "GoF", 0);
                 });
                 for (size_t i = 0; i < active_rows.size(); ++i) {
-                    tbl_tids.push_back(active_rows[i].value("TID", 0));
-                    tbl_pla.push_back(active_rows[i].value("Pla", 0));
-                    tbl_win.push_back(active_rows[i].value("Win", 0));
-                    tbl_los.push_back(active_rows[i].value("Los", 0));
-                    tbl_gof.push_back(active_rows[i].value("GoF", 0));
-                    tbl_goa.push_back(active_rows[i].value("GoA", 0));
+                    tbl_tids.push_back(JsonInt32(active_rows[i], "TID", 0));
+                    tbl_pla.push_back(JsonInt32(active_rows[i], "Pla", 0));
+                    tbl_win.push_back(JsonInt32(active_rows[i], "Win", 0));
+                    tbl_los.push_back(JsonInt32(active_rows[i], "Los", 0));
+                    tbl_gof.push_back(JsonInt32(active_rows[i], "GoF", 0));
+                    tbl_goa.push_back(JsonInt32(active_rows[i], "GoA", 0));
                     sta_arr[i] = std::move(active_rows[i]);
                 }
 
@@ -2630,8 +3465,8 @@ private:
                     bool found_next = false;
                     json cro_sco = json::array();
                     for (size_t m = 0; m + 1 < static_cast<size_t>(nt) && (next_base + m + 1) < fix.size(); m += 2) {
-                        int32_t idx_h = fix[next_base + m].get<int32_t>();
-                        int32_t idx_a = fix[next_base + m + 1].get<int32_t>();
+                        int32_t idx_h = ElemInt32(fix[next_base + m], -1);
+                        int32_t idx_a = ElemInt32(fix[next_base + m + 1], -1);
                         int32_t th = resolve_seed_tid(idx_h);
                         int32_t ta = resolve_seed_tid(idx_a);
                         cur_round_tids.push_back(th > 0 ? th : 146);
@@ -2683,10 +3518,10 @@ private:
         EnsureSeasonPassActivatedLocked(prd_state_);
         {
             auto& spa = prd_state_["Prf"]["SPa"];
-            int32_t old_cut = std::clamp(spa.value("CuT", 1), 1, 21);
+            int32_t old_cut = std::clamp(JsonInt32(spa, "CuT", 1), 1, 21);
             int32_t new_cut = std::min<int32_t>(21, old_cut + 1);
             spa["CuT"] = new_cut;
-            spa["SXP"] = std::max<int32_t>(spa.value("SXP", 0) + 400, new_cut * 400);
+            spa["SXP"] = std::max<int32_t>(JsonInt32(spa, "SXP", 0) + 400, new_cut * 400);
             spa["PoT"] = 0;
         }
 
@@ -2699,7 +3534,7 @@ private:
         prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
 
         const int32_t user_league_in_tree =
-            (car.contains("Mai") && car["Mai"].is_object()) ? car["Mai"].value("Msk", 21) : 21;
+            (car.contains("Mai") && car["Mai"].is_object()) ? JsonInt32(car["Mai"], "Msk", 21) : 21;
 
         // Verified from 0x10071bf20..0x10071c260:
         //   `Finish` MUST be int32 (0 or 1), `League` MUST be int32 (1),
@@ -2745,8 +3580,8 @@ private:
 
     void HandleCareerNextSeasonLocked(json& prd_delta, json& extra) {
         auto& car = prd_state_["Prf"]["Car"];
-        int32_t sea = car["Mai"].value("Sea", 0) + 1;
-        int32_t msk = car["Mai"].value("Msk", 21);
+        int32_t sea = JsonInt32(car["Mai"], "Sea", 0) + 1;
+        int32_t msk = JsonInt32(car["Mai"], "Msk", 21);
         if (msk > 0) --msk; // Promote up the division pyramid!
         car["Mai"]["Sea"] = sea;
         car["Mai"]["Msk"] = msk;
@@ -2757,14 +3592,14 @@ private:
             !car["TIn"]["Tou"].empty()) {
             size_t league_idx = 0;
             for (size_t i = 0; i < car["TIn"]["Tou"].size(); ++i) {
-                if (car["TIn"]["Tou"][i].is_object() && car["TIn"]["Tou"][i].value("Lea", false)) {
+                if (car["TIn"]["Tou"][i].is_object() && JsonBool(car["TIn"]["Tou"][i], "Lea", false)) {
                     league_idx = i;
                     break;
                 }
             }
             auto& league = car["TIn"]["Tou"][league_idx];
-            int32_t ltid = league.value("TID", 7);
-            int32_t nt   = std::clamp(league["Tab"].value("NT", 16), 2, 16);
+            int32_t ltid = JsonInt32(league, "TID", 7);
+            int32_t nt   = std::clamp(JsonInt32(league["Tab"], "NT", 16), 2, 16);
             league["Rou"] = 0;
             league["PRo"] = {{"NT", nt}, {"NG", 1}};
 
@@ -2772,7 +3607,7 @@ private:
             int32_t fallback_opp = 35;
             for (auto& row : sta_arr) {
                 if (row.is_object() && row.contains("TID")) {
-                    int32_t t = row.value("TID", -1);
+                    int32_t t = JsonInt32(row, "TID", -1);
                     if (t != 258 && t > 0) fallback_opp = t;
                     row = {{"TID", t}};
                 }
@@ -2783,19 +3618,19 @@ private:
             if (league.contains("Fix") && league["Fix"].is_array()) {
                 const auto& fix = league["Fix"];
                 for (size_t m = 0; m + 1 < static_cast<size_t>(nt) && (m + 1) < fix.size(); m += 2) {
-                    int32_t ih = fix[m].get<int32_t>();
-                    int32_t ia = fix[m + 1].get<int32_t>();
+                    int32_t ih = ElemInt32(fix[m], -1);
+                    int32_t ia = ElemInt32(fix[m + 1], -1);
                     int32_t th = -1, ta = -1;
                     if (league.contains("SIn") && league["SIn"].contains("Tea") && league["SIn"]["Tea"].is_array()) {
                         if (ih >= 0 && static_cast<size_t>(ih) < league["SIn"]["Tea"].size())
-                            th = league["SIn"]["Tea"][static_cast<size_t>(ih)].get<int32_t>();
+                            th = ElemInt32(league["SIn"]["Tea"][static_cast<size_t>(ih)], -1);
                         if (ia >= 0 && static_cast<size_t>(ia) < league["SIn"]["Tea"].size())
-                            ta = league["SIn"]["Tea"][static_cast<size_t>(ia)].get<int32_t>();
+                            ta = ElemInt32(league["SIn"]["Tea"][static_cast<size_t>(ia)], -1);
                     } else {
                         if (ih >= 0 && static_cast<size_t>(ih) < sta_arr.size() && sta_arr[static_cast<size_t>(ih)].is_object())
-                            th = sta_arr[static_cast<size_t>(ih)].value("TID", -1);
+                            th = JsonInt32(sta_arr[static_cast<size_t>(ih)], "TID", -1);
                         if (ia >= 0 && static_cast<size_t>(ia) < sta_arr.size() && sta_arr[static_cast<size_t>(ia)].is_object())
-                            ta = sta_arr[static_cast<size_t>(ia)].value("TID", -1);
+                            ta = JsonInt32(sta_arr[static_cast<size_t>(ia)], "TID", -1);
                     }
                     if (th == 258 || ta == 258) {
                         car["Mai"]["NFx"] = {{"HID", th}, {"AID", ta}, {"TID", ltid}};
@@ -2819,12 +3654,88 @@ private:
     void HandleStoreIapLocked(const std::string& tx_type, const json& values, json& extra) {
         if (tx_type == "IAP_VERIFY" || tx_type == "BUY_PROMO_GEMS" || tx_type == "CURRENCY_CONVERT") {
             prd_state_["Prf"]["Cur"]["Cr"] = std::max<int64_t>(
-                prd_state_["Prf"]["Cur"].value("Cr", kFullCoinsTarget) + 250000LL, kFullCoinsTarget);
+                JsonInt64(prd_state_["Prf"]["Cur"], "Cr", kFullCoinsTarget) + 250000LL, kFullCoinsTarget);
             prd_state_["Prf"]["Cur"]["Gm"] = std::max<int64_t>(
-                prd_state_["Prf"]["Cur"].value("Gm", kFullGemsTarget) + 5000LL, kFullGemsTarget);
+                JsonInt64(prd_state_["Prf"]["Cur"], "Gm", kFullGemsTarget) + 5000LL, kFullGemsTarget);
             extra["RtR"] = true;
         }
         (void)values;
+    }
+
+    // Emergency non-null `Extra` builder so even if an exception ever escaped into `catch (...)`,
+    // every TX with unchecked ARM64 `Extra.*` pointer dereferences receives valid typed values.
+    static json BuildSafeFallbackExtraForTx(const std::string& tx_type, const json& values) noexcept {
+        try {
+            if (tx_type == "PERMANENTBOOST" || tx_type == "USE_CLASSIC_COACH" ||
+                tx_type == "FORMBOOST" || tx_type == "VIDEOWATCHED_FORMBOOST") {
+                int32_t pid = 18169;
+                if (values.is_object() && values.contains("PID")) {
+                    if (values["PID"].is_array() && !values["PID"].empty()) {
+                        pid = ElemInt32(values["PID"][0], 18169);
+                    } else {
+                        pid = ElemInt32(values["PID"], 18169);
+                    }
+                }
+                if (pid <= 0) pid = 18169;
+                return {
+                    {"NumPlayers", 1},
+                    {"PlayerIDs", json::array({pid})},
+                    {"Breakthrough", false},
+                    {"CoachLevel", 2},
+                    {"PlayerID", pid},
+                    {"BoostCost", 0},
+                    {"BoostLevel", 2},
+                    {"BoostMatches", 3}
+                };
+            }
+            if (tx_type == "BUYPLAYER" || tx_type == "BUYDEVELOPEDPLAYER" ||
+                tx_type == "CHOOSEOFFEREDPLAYER" || tx_type == "CAREERINIT") {
+                int32_t pid = std::max(1, JsonInt32(values, "PID", 14756));
+                return {
+                    {"CNw", 1},
+                    {"PlayerID", pid},
+                    {"TeamID", 1},
+                    {"NumPlayers", 1},
+                    {"PlayerIDs", json::array({pid})},
+                    {"TeamIDs", json::array({1})},
+                    {"SecretPlayer", false},
+                    {"PercentDiscount", 0},
+                    {"PlayerCostCoins", 0},
+                    {"PlayerCostGems", 0},
+                    {"ScoutedPlayer", false}
+                };
+            }
+            if (tx_type == "USEAGENTSCOUT" || tx_type == "USE_DREAM_STAR_AGENT" || tx_type == "USE_DYNAMIC_AGENT") {
+                return {
+                    {"Agent", true},
+                    {"PlayerID", 14756},
+                    {"TeamID", 1},
+                    {"NumPlayers", 1},
+                    {"PlayerIDs", json::array({14756})},
+                    {"TeamIDs", json::array({1})},
+                    {"CNw", 1},
+                    {"PityApplied", false}
+                };
+            }
+            if (tx_type == "SELLPLAYER") {
+                return {
+                    {"ReleasePlayerID", JsonInt32(values, "PID", 0)},
+                    {"Reward", std::max(1, JsonInt32(values, "Cnt", 1))},
+                    {"RewardType", JsonInt32(values, "CoT", 1)},
+                    {"RewardLevel", JsonInt32(values, "CoL", 2)}
+                };
+            }
+            if (tx_type == "DAILYOBJECTIVESCOLLECTREWARDS" ||
+                tx_type == "DLLCHALLENGECOLLECTREWARDS" ||
+                tx_type == "COLLECTIONCOLLECTREWARDS") {
+                return {
+                    {"Reward", 50}, {"RewardType", 0}, {"RewardLevel", 0},
+                    {"Reward2", 0}, {"RewardType2", 0}, {"RewardLevel2", 0}
+                };
+            }
+        } catch (...) {
+        }
+        return json::object();
     }
 
     // ==================== Disk Persistence & Fallback Seed ====================
@@ -2833,12 +3744,19 @@ private:
         if (has_prd_state_ && prd_state_.is_object() && prd_state_.contains("Prf")) {
             return;
         }
-        if (LoadPrdStateFromDiskLocked()) return;
+        if (LoadPrdStateFromDiskLocked()) {
+            if (IsCareerInitializedLocked()) {
+                SanitizeSquadAndMarketStateLocked(false);
+                EnsureStarMarketPopulatedLocked(false);
+            }
+            return;
+        }
         if (TryImportHostRemoteProfileDatLocked()) {
             if (IsCareerInitializedLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
                 EnsureSeasonPassActivatedLocked(prd_state_);
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
+                SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
             }
             SavePrdStateToDiskLocked();
@@ -2849,6 +3767,7 @@ private:
         EnforceFullResourcesLocked(prd_state_);
         EnsureAllFeaturesUnlockedLocked(prd_state_);
         EnsureStarMarketPopulatedLocked(true);
+        SanitizeSquadAndMarketStateLocked(true);
     }
 
     bool LoadPrdStateFromDiskLocked() {
@@ -3052,6 +3971,7 @@ private:
     bool pending_qa_star_market_{false};
     bool pending_qa_max_season_pass_{false};
     bool pending_qa_max_facilities_{false};
+    bool first_client_sync_pending_{true};
 
     uint64_t tx_counter_{0};
     std::string last_tx_type_{"NONE"};
