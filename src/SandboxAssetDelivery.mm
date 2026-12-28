@@ -1,5 +1,5 @@
 // SandboxAssetDelivery.mm
-// Compiled with `-fobjc-arc`. Implements Native-Safe DLS 2027 v27.040 ODR Streaming Delivery (v4.5):
+// Compiled with `-fobjc-arc`. Implements Native-Safe DLS 2027 v27.040 ODR Streaming Delivery (v4.6):
 //   - Removes legacy `SUPPORT:AssetPack_Config.dat` pre-main so all 370 packs stay on iOS-native
 //     `CFTTAssetPack_iPhone` (zero RAM buffering, main-thread VFS mount safety on `NEWUSER` Captain Selection).
 //   - Bounded-concurrency (max 2 active streams) `NSURLSessionDownloadTask` bridge for

@@ -44,6 +44,12 @@ public:
     static constexpr int32_t kFullStaffCount             = 999;
     static constexpr int32_t kUnlockedCareerMatchesFloor = 100;
 
+    enum class BootstrapInterceptAction {
+        kForwardOriginalSuccess,
+        kDeliverMutatedSuccess,
+        kFallbackToLocalAuthority
+    };
+
     static DLS27PrDEngine& Instance() {
         static DLS27PrDEngine s_engine;
         return s_engine;
@@ -315,19 +321,23 @@ public:
         return false;
     }
 
-    // Intercepts official server response during `smart_auto` bootstrap, caches `Config`,
-    // merges `PMd` + `PrD`, injects Full Resources immediately, persists `prd_state.json`,
-    // and re-packs `b&z` + exact `el` for the client!
-    bool OnBootstrapServerResponse(const std::string& raw_req_body,
-                                   const std::string& raw_resp_body,
-                                   std::string& out_mutated_resp_body) noexcept {
+    // Intercepts official server response during `smart_auto` bootstrap:
+    //   - `kForwardOriginalSuccess`: untouched official `NEWUSER` / pre-captain `SIGNIN` (`TR == "SUCCESS"`)
+    //   - `kDeliverMutatedSuccess`: official `TR == "SUCCESS"` post-captain response enriched with full resources & unlocks
+    //   - `kFallbackToLocalAuthority`: server returned `TR != "SUCCESS"` (e.g. `SYNC_FAIL` on `HSU=24` / checksum drift,
+    //     throttle, maintenance) or malformed payload -> caller immediately dispatches via local authoritative engine!
+    BootstrapInterceptAction OnBootstrapServerResponse(const std::string& raw_req_body,
+                                                       const std::string& raw_resp_body,
+                                                       std::string& out_mutated_resp_body,
+                                                       std::string& out_server_tr) noexcept {
+        out_mutated_resp_body.clear();
+        out_server_tr = "PARSE_ERROR";
         try {
             json outer_resp = json::parse(raw_resp_body, nullptr, false);
-            if (outer_resp.is_discarded() || !outer_resp.is_object()) return false;
-            if (outer_resp.value("TR", "") != "SUCCESS") return false;
-
-            json inner_resp;
-            if (!TryDecodeBzPayload(outer_resp, inner_resp)) return false;
+            if (outer_resp.is_discarded() || !outer_resp.is_object()) {
+                return BootstrapInterceptAction::kFallbackToLocalAuthority;
+            }
+            out_server_tr = outer_resp.value("TR", "MISSING_TR");
 
             json plain_req;
             std::string tx_type;
@@ -335,8 +345,8 @@ public:
 
             std::lock_guard<std::mutex> lk(mtx_);
 
-            // 1. Cache authentic untouched server `Config` (`b&z` + `el`) for future offline cold boots.
-            //    CRITICAL (v4.5): Never overwrite `Config[iOS].AssetDelivery` — preserving official
+            // 1. Cache authentic untouched server `Config` (`b&z` + `el`) whenever present.
+            //    CRITICAL (v4.6): Never overwrite `Config[iOS].AssetDelivery` — preserving official
             //    `PreCaptainPopup`, `PostCaptainPopup`, `JITWaitGame`, and `JITWaitUnveil` keys prevents
             //    onboarding state mismatches during `NEWUSER` Captain Selection.
             if (outer_resp.contains("Config") && outer_resp["Config"].is_object() &&
@@ -344,6 +354,23 @@ public:
                 cached_config_block_ = outer_resp["Config"];
                 has_cached_config_   = true;
                 SaveCachedConfigLocked();
+            }
+
+            json inner_resp;
+            const bool has_valid_bz = TryDecodeBzPayload(outer_resp, inner_resp);
+
+            // If official server rejected the request (e.g. `TR == "SYNC_FAIL"` on `CAREERINIT` with `HSU=24`
+            // or session `PCs` drift), NEVER forward `SYNC_FAIL` to the client (`0x100715ab4` triggers the
+            // `"Oops! Your device is having trouble communicating with the server right now."` dialog).
+            // Seed base profile if missing, then seamlessly hand over to local authoritative `HandleFrontlineRawRequest`!
+            if (out_server_tr != "SUCCESS" || !has_valid_bz) {
+                if (has_valid_bz && (!has_prd_state_ || !prd_state_.is_object() || !prd_state_.contains("Prf")) &&
+                    inner_resp.contains("PrD") && inner_resp["PrD"].is_object()) {
+                    prd_state_     = inner_resp["PrD"];
+                    has_prd_state_ = true;
+                    SavePrdStateToDiskLocked();
+                }
+                return BootstrapInterceptAction::kFallbackToLocalAuthority;
             }
 
             // 2. On brand-new `NEWUSER`, reset any stale half-bootstrapped state cleanly;
@@ -361,8 +388,8 @@ public:
             has_prd_state_ = true;
             last_tx_type_  = tx_type.empty() ? "BOOTSTRAP" : tx_type;
 
-            // 3. Do NOT mutate raw NEWUSER response before captain & club creation (`CAREERINIT`)!
-            //    Only inject full resources once Career is actually initialized (`CAREERINIT` or existing club).
+            // 3. Do NOT mutate raw NEWUSER / pre-captain response before club creation (`CAREERINIT`)!
+            //    Only inject full resources & unlocks once Career is initialized (`CAREERINIT` or existing club).
             if (tx_type == "CAREERINIT") {
                 prd_state_["Prf"]["Car"]["Mai"]["Ini"] = true;
             }
@@ -370,9 +397,7 @@ public:
                                       (IsCareerInitializedLocked() || (tx_type == "CAREERINIT"));
             if (!career_ready) {
                 SavePrdStateToDiskLocked();
-                // Return false so caller forwards the exact untouched official NEWUSER response & headers
-                out_mutated_resp_body.clear();
-                return false;
+                return BootstrapInterceptAction::kForwardOriginalSuccess;
             }
 
             EnforceFullResourcesLocked(prd_state_);
@@ -412,9 +437,10 @@ public:
                                       : nullptr;
             json rebuilt = EncodeBzResponse(inner_resp, cfg_ptr);
             out_mutated_resp_body = rebuilt.dump(-1, ' ', false, json::error_handler_t::replace);
-            return true;
+            return BootstrapInterceptAction::kDeliverMutatedSuccess;
         } catch (...) {
-            return false;
+            out_mutated_resp_body.clear();
+            return BootstrapInterceptAction::kFallbackToLocalAuthority;
         }
     }
 
@@ -515,13 +541,28 @@ public:
             } else if (tx_type == "CAREERINIT") {
                 HandleCareerInitLocked(values);
                 EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(true);
-                attach_full_prd = true;
+
+                // Match authentic official `CAREERINIT` (`TC3 Row #1`) incremental `MdA = 1` schema
+                // whenever client already holds a valid `NEWUSER` profile (`UId > 0`); send full `PrD`
+                // only on pure offline first boot where client had no prior `NEWUSER`.
+                const bool client_has_uid = prd_state_.value("UId", 0LL) > 0 && values.value("UId", 0LL) > 0;
+                if (!client_has_uid) {
+                    attach_full_prd = true;
+                } else {
+                    prd_delta["Prf"]["Onb"]   = prd_state_["Prf"]["Onb"];
+                    prd_delta["Prf"]["DrT"]   = prd_state_["Prf"]["DrT"];
+                    prd_delta["Prf"]["Car"]   = prd_state_["Prf"]["Car"];
+                    prd_delta["Prf"]["DrS"]   = prd_state_["Prf"]["DrS"];
+                    prd_delta["Prf"]["PrPs"]  = prd_state_["Prf"]["PrPs"];
+                    prd_delta["Prf"]["DSPls"] = prd_state_["Prf"]["DSPls"];
+                    prd_delta["Prf"]["TrMP"]  = prd_state_["Prf"]["TrMP"];
+                }
                 extra = {
-                    {"CNw", 1},
                     {"PlayerID", values.value("PID", 18169)},
-                    {"TeamID", 6},
+                    {"TeamID", 58},
                     {"SecretPlayer", false},
                     {"PercentDiscount", 0},
                     {"PlayerCostCoins", 0},
@@ -601,7 +642,10 @@ public:
                 if (career_initialized) {
                     prd_delta["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
                     prd_delta["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
-                    prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+                    // Keep `SPa` deferred during `CAREERINIT` captain unveil animation; sync on next TX
+                    if (tx_type != "CAREERINIT") {
+                        prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+                    }
                     prd_delta["Prf"]["Onb"] = prd_state_["Prf"]["Onb"];
                     prd_delta["Prf"]["PT"]  = prd_state_["Prf"]["PT"];
                     prd_delta["Prf"]["PSt"] = prd_state_["Prf"]["PSt"];
@@ -1489,18 +1533,303 @@ private:
         }
     }
 
-    void HandleCareerInitLocked(const json& values) {
-        int32_t cap_pid = values.value("PID", 18169);
-        int32_t mgs     = values.value("MgS", 1);
-        prd_state_["Prf"]["DrT"]["ICp"] = cap_pid;
-        prd_state_["Prf"]["DrT"]["DrM"]["MgS"] = mgs;
-        prd_state_["Prf"]["Onb"]["PkC"] = true;
-        prd_state_["Prf"]["Onb"]["PkM"] = true;
+    // Builds 100% authentic DLS27 v27.040 Career structure (`Mai`, `TIn.Tou[0..3]`, `OIn`, `Sum`, `ATS`)
+    // matching official `CAREERINIT` (`TC3 Row #1`) byte-for-byte whenever local authority handles `CAREERINIT`
+    // (including seamless takeover when official server returns `TR: "SYNC_FAIL"` on `HSU=24`).
+    void EnsureCareerInitializedStructureLocked() {
+        auto& prf = prd_state_["Prf"];
+        if (!prf.contains("Car") || !prf["Car"].is_object()) {
+            prf["Car"] = json::object();
+        }
+        auto& car = prf["Car"];
 
-        FindOrUpsertPrPlSlotLocked(cap_pid, true);
-        RegisterPlayerInSquadTrackingLocked(cap_pid);
-        prd_state_["Prf"]["DrT"]["Man"]["Ro"] = json::array({cap_pid, cap_pid, cap_pid, cap_pid, cap_pid});
-        prd_state_["Prf"]["Car"]["Mai"]["Ini"] = true;
+        const bool has_valid_tournaments =
+            car.contains("TIn") && car["TIn"].is_object() &&
+            car["TIn"].contains("Tou") && car["TIn"]["Tou"].is_array() &&
+            !car["TIn"]["Tou"].empty() && car["TIn"]["Tou"][0].is_object() &&
+            car["TIn"]["Tou"][0].contains("Tab") &&
+            car["TIn"]["Tou"][0]["Tab"].value("NT", 0) >= 2;
+
+        // Build current 16-player squad `PSt` tracking array for `Tou[*].Sta.PSt` and `ATS.OvS.PSt`
+        json squad_pst = json::array();
+        if (prf.contains("DrT") && prf["DrT"].is_object() &&
+            prf["DrT"].contains("Man") && prf["DrT"]["Man"].is_object() &&
+            prf["DrT"]["Man"].contains("LU") && prf["DrT"]["Man"]["LU"].is_array()) {
+            for (const auto& v : prf["DrT"]["Man"]["LU"]) {
+                if (v.is_number_integer() && v.get<int32_t>() > 0) {
+                    squad_pst.push_back({{"PID", v.get<int32_t>()}});
+                }
+            }
+        }
+
+        if (has_valid_tournaments) {
+            car["Mai"]["Ini"] = true;
+            if (car["Mai"].value("Msk", 0) == 0 && car["Mai"].value("Sea", 0) == 0) {
+                car["Mai"]["Msk"] = 21;
+                car["Mai"]["MsC"] = 21;
+            }
+            return;
+        }
+
+        // Authentic 128-team DLS27 league pyramid `LTr` (indices 112..127 = Academy Division `Msk=21`)
+        static constexpr int32_t kOfficialLTr128[128] = {
+            104, 11, 113, 58, 105, 0, 10, 72, 6, 80, 77, 12, 73, 76, 16, 103,
+            15, 120, 333, 615, 1, 190, 189, 486, 329, 493, 74, 7, 342, 327, 31, 32,
+            196, 52, 430, 25, 270, 197, 260, 59, 53, 50, 49, 334, 111, 8, 54, 66,
+            83, 57, 121, 70, 28, 116, 307, 119, 432, 108, 106, 141, 17, 64, 343, 107,
+            9, 539, 612, 112, 71, 442, 19, 67, 519, 198, 62, 263, 272, 79, 149, 24,
+            265, 326, 5, 481, 308, 315, 616, 30, 44, 522, 619, 449, 41, 2, 110, 51,
+            316, 22, 14, 598, 261, 311, 39, 43, 36, 42, 526, 433, 310, 599, 26, 48,
+            694, 602, 688, 4, 426, 3, 352, 695, 610, 13, 601, 454, 258, 613, 35, 531
+        };
+        json ltr_arr = json::array();
+        for (int i = 0; i < 128; ++i) ltr_arr.push_back(kOfficialLTr128[i]);
+
+        // 1. Tou[0]: Academy Division (`TID = 7`, `Lea = true`, `NRo = 15`, 16 teams, user team `258` at seed 15)
+        static constexpr int32_t kAcadTeams16[16] = {
+            694, 602, 688, 4, 426, 3, 352, 695, 610, 13, 601, 454, 613, 35, 531, 258
+        };
+        json lea_sta = json::array();
+        json lea_tea = json::array();
+        for (int i = 0; i < 16; ++i) {
+            lea_sta.push_back({{"TID", kAcadTeams16[i]}});
+            lea_tea.push_back(kAcadTeams16[i]);
+        }
+        while (lea_sta.size() < 128) lea_sta.push_back(json::object());
+        while (lea_tea.size() < 128) lea_tea.push_back(0);
+
+        json lea_fix = json::array();
+        for (int r = 0; r < 15; ++r) {
+            int p0 = r % 15;
+            int p1 = 15; // seed 15 == user team 258
+            if (r % 2 == 0) {
+                lea_fix.push_back(p1);
+                lea_fix.push_back(p0);
+            } else {
+                lea_fix.push_back(p0);
+                lea_fix.push_back(p1);
+            }
+            for (int m = 1; m < 8; ++m) {
+                int h = (r + m) % 15;
+                int a = (r + 15 - m) % 15;
+                lea_fix.push_back(h);
+                lea_fix.push_back(a);
+            }
+        }
+        while (lea_fix.size() < 512) lea_fix.push_back(0);
+
+        // Round 0 pairing has `lea_fix[0] = 15 (258)` vs `lea_fix[1] = 0 (694)`
+        json tou0 = {
+            {"TID", 7},
+            {"Lea", true},
+            {"NRo", 15},
+            {"Rou", 0},
+            {"Tab", {{"NT", 16}, {"NG", 1}, {"Sta", lea_sta}}},
+            {"Fix", lea_fix},
+            {"CRo", {{"NT", 16}, {"NG", 1}, {"Tea", lea_tea}}},
+            {"PRo", {{"NT", 16}, {"NG", 1}}},
+            {"Sta", {{"PSt", squad_pst}}},
+            {"SIn", {{"NT", 16}, {"Tea", lea_tea}}}
+        };
+
+        // 2. Tou[1]: Global Challenge Cup (`TID = 9`, `Lea = true`, `NRo = 3`, 128 teams in 32 groups of 4)
+        //    Note: slot 5 in `kOfficialLTr128` is `0`, replace with `316`/`540` non-duplicate so all 128 IDs > 0
+        json cup_sta = json::array();
+        json cup_tea = json::array();
+        for (int g = 0; g < 32; ++g) {
+            for (int s = 0; s < 4; ++s) {
+                int idx = s * 32 + g;
+                int32_t tid = kOfficialLTr128[idx];
+                if (tid <= 0) tid = 540;
+                cup_sta.push_back({{"TID", tid}});
+                cup_tea.push_back(tid);
+            }
+        }
+        json cup_fix = json::array();
+        // Round 0 (0..127): [b+3, b+0, b+1, b+2]
+        for (int g = 0; g < 32; ++g) {
+            int b = g * 4;
+            cup_fix.push_back(b + 3); cup_fix.push_back(b + 0);
+            cup_fix.push_back(b + 1); cup_fix.push_back(b + 2);
+        }
+        // Round 1 (128..255): [b+1, b+3, b+0, b+2]
+        for (int g = 0; g < 32; ++g) {
+            int b = g * 4;
+            cup_fix.push_back(b + 1); cup_fix.push_back(b + 3);
+            cup_fix.push_back(b + 0); cup_fix.push_back(b + 2);
+        }
+        // Round 2 (256..383): [b+2, b+3, b+0, b+1]
+        for (int g = 0; g < 32; ++g) {
+            int b = g * 4;
+            cup_fix.push_back(b + 2); cup_fix.push_back(b + 3);
+            cup_fix.push_back(b + 0); cup_fix.push_back(b + 1);
+        }
+        while (cup_fix.size() < 512) cup_fix.push_back(0);
+
+        json tou1 = {
+            {"TID", 9},
+            {"Lea", true},
+            {"NRo", 3},
+            {"Rou", 0},
+            {"Tab", {{"NT", 128}, {"NG", 32}, {"Sta", cup_sta}}},
+            {"Fix", cup_fix},
+            {"CRo", {{"NT", 128}, {"NG", 32}, {"Tea", cup_tea}}},
+            {"PRo", {{"NT", 128}, {"NG", 32}}},
+            {"Sta", {{"PSt", squad_pst}}},
+            {"SIn", {{"NT", 128}, {"Tea", cup_tea}}}
+        };
+
+        // 3. Tou[2] & Tou[3]: Knockout & Supercup slots matching official `TC3 Row #1`
+        json empty_sta_128 = json::array();
+        json zero_tea_128  = json::array();
+        while (empty_sta_128.size() < 128) empty_sta_128.push_back(json::object());
+        while (zero_tea_128.size() < 128)  zero_tea_128.push_back(0);
+
+        json tou2 = {
+            {"TID", 14},
+            {"NRo", 5},
+            {"Tab", {{"NT", 32}, {"NG", 1}, {"Sta", empty_sta_128}}},
+            {"CRo", {{"NT", 32}, {"NG", 1}, {"Tea", zero_tea_128}}},
+            {"PRo", {{"NT", 32}, {"NG", 1}}},
+            {"Sta", {{"PSt", squad_pst}}},
+            {"SIn", {{"NT", 32}, {"Tea", zero_tea_128}}}
+        };
+        json tou3 = {
+            {"TID", -1},
+            {"NRo", 1},
+            {"Tab", {{"NT", 2}, {"NG", 1}, {"Sta", empty_sta_128}}},
+            {"CRo", {{"NT", 2}, {"NG", 1}}},
+            {"PRo", {{"NT", 2}, {"NG", 1}}},
+            {"Sta", {{"PSt", squad_pst}}},
+            {"SIn", {{"NT", 2}, {"Tea", zero_tea_128}}}
+        };
+
+        car["Mai"]["Ini"] = true;
+        car["Mai"]["Sea"] = 0;
+        car["Mai"]["Mat"] = 0;
+        car["Mai"]["Tur"] = 0;
+        car["Mai"]["Msk"] = 21;
+        car["Mai"]["MsC"] = 21;
+        car["Mai"]["Rou"] = 0;
+        car["Mai"]["LTr"] = std::move(ltr_arr);
+        car["Mai"]["NFx"] = {{"HID", 258}, {"AID", 694}, {"TID", 7}};
+        car["TIn"] = {{"Tou", json::array({std::move(tou0), std::move(tou1), std::move(tou2), std::move(tou3)})}};
+        car["OIn"] = {
+            {"Obj", json::array({{{"Ind", 1}, {"Dat", 7}}, {{"Ind", 6}}, {{"Ind", 9}, {"Dat", 4}}, {{"Ind", 13}, {"Dat", 15}}})},
+            {"HOb", json::array({{{"Ind", 18}, {"Dat", 3}}, {{"Ind", 21}}, {{"Ind", 24}}, {{"Ind", 26}, {"Dat", 3}}})}
+        };
+        car["Sum"] = {
+            {"MLP", 255}, {"AMF", 255}, {"PoF", 255}, {"GCF", 255}, {"DCF", 255},
+            {"ICF", 255}, {"ACF", 255}, {"FCF", 255}, {"UCF", 255}
+        };
+        car["ATS"] = {
+            {"OvS", {{"PSt", squad_pst}}},
+            {"FGo", {{"Sta", 120}}},
+            {"FHT", {{"Sta", 120}}}
+        };
+
+        if (!prf.contains("DrS") || !prf["DrS"].is_array() || prf["DrS"].empty()) {
+            prf["DrS"] = json::array({
+                {{"ID", 4}, {"DP", 5000}, {"DPC", -500}, {"DPu", false}, {"IAP", ""}},
+                {{"ID", 3}, {"DP", 5000}, {"DPC", 7500}, {"DPu", false}, {"IAP", ""}}
+            });
+        }
+    }
+
+    void HandleCareerInitLocked(const json& values) {
+        const int32_t cap_pid = values.value("PID", 18169);
+        const int32_t mgs     = values.value("MgS", 1);
+        const int32_t hsu     = values.value("HSU", -1);
+        const int32_t mfh     = values.value("MFH", -1);
+
+        auto& prf = prd_state_["Prf"];
+        if (!prf.contains("DrT") || !prf["DrT"].is_object()) {
+            prf["DrT"] = json::object();
+        }
+        auto& drt = prf["DrT"];
+        drt["ICp"] = cap_pid;
+        if (!drt.contains("DrM") || !drt["DrM"].is_object()) {
+            drt["DrM"] = json::object();
+        }
+        drt["DrM"]["MgS"] = mgs;
+        if (hsu >= 0 && hsu < 31) {
+            drt["HSUB"] = json::array({static_cast<int32_t>(1u << static_cast<uint32_t>(hsu))});
+        }
+        if (mfh >= 0 && mfh < 31) {
+            drt["FHUB"] = json::array({static_cast<int32_t>(1u << static_cast<uint32_t>(mfh))});
+        }
+
+        prf["Onb"]["PkC"] = true;
+        prf["Onb"]["PkM"] = true;
+
+        // 1. Sign selected captain into `PrPs.PrPl` (preserving authentic `NEWUSER` candidate stats if present)
+        const int cap_slot = FindOrUpsertPrPlSlotLocked(cap_pid, true);
+        auto& prpl = EnsurePrPlArrayLocked();
+        int32_t cap_pfp = 11;
+        if (cap_slot >= 0 && static_cast<size_t>(cap_slot) < prpl.size() && prpl[static_cast<size_t>(cap_slot)].is_object()) {
+            cap_pfp = prpl[static_cast<size_t>(cap_slot)].value("PfP", 11);
+        }
+
+        // 2. Place captain into `DrT.Man.LU` while keeping initial squad at 16 players (matching official `TC3 R0->R1`)
+        if (!drt.contains("Man") || !drt["Man"].is_object()) {
+            drt["Man"] = {{"LU", json::array()}, {"Ro", json::array()}};
+        }
+        auto& lu = drt["Man"]["LU"];
+        if (!lu.is_array()) lu = json::array();
+
+        bool cap_in_lu = false;
+        for (const auto& v : lu) {
+            if (v.is_number_integer() && v.get<int32_t>() == cap_pid) {
+                cap_in_lu = true;
+                break;
+            }
+        }
+        if (!cap_in_lu) {
+            if (lu.size() >= 16) {
+                // Replace second GK slot if captain is GK (`PfP == 0`), otherwise replace outfield slot `9`
+                size_t replace_idx = 9;
+                if (cap_pfp == 0) {
+                    for (size_t i = lu.size(); i > 0; --i) {
+                        int32_t cand_pid = lu[i - 1].is_number_integer() ? lu[i - 1].get<int32_t>() : -1;
+                        bool is_gk = false;
+                        for (const auto& sl : prpl) {
+                            if (sl.is_object() && sl.value("PID", -1) == cand_pid && sl.value("PfP", 11) == 0) {
+                                is_gk = true;
+                                break;
+                            }
+                        }
+                        if (is_gk) {
+                            replace_idx = i - 1;
+                            break;
+                        }
+                    }
+                } else if (replace_idx >= lu.size()) {
+                    replace_idx = lu.size() - 1;
+                }
+                lu[replace_idx] = cap_pid;
+            } else {
+                lu.push_back(cap_pid);
+            }
+        }
+        drt["Man"]["Ro"] = json::array({cap_pid, cap_pid, cap_pid, cap_pid, cap_pid});
+
+        // 3. Clear `"Sig": true` on unselected `NEWUSER` captain candidates and sync `DSPls.DSPl` to active 16-man `LU`
+        std::set<int32_t> active_squad = GetSquadPidSetLocked();
+        for (auto& sl : prpl) {
+            if (!sl.is_object() || !sl.contains("PID")) continue;
+            int32_t pid = sl.value("PID", -1);
+            sl["Sig"] = (active_squad.count(pid) > 0);
+        }
+        json dspl = json::array();
+        for (const auto& v : lu) {
+            if (v.is_number_integer() && v.get<int32_t>() > 0) {
+                dspl.push_back({{"PID", v.get<int32_t>()}});
+            }
+        }
+        prf["DSPls"] = {{"DSPl", std::move(dspl)}};
+
+        // 4. Populate full authentic Career division/cup structure (`Tou[0..3]`, `LTr`, `NFx`, `OIn`, `Sum`, `ATS`)
+        EnsureCareerInitializedStructureLocked();
     }
 
     void HandleBuyPlayerLocked(const std::string& tx_type,

@@ -411,7 +411,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.5-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v4.6-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -560,37 +560,67 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                 reqHeaders, reqBodyStr,
                 statusCode, respHeaders, respBodyStr);
 
-            if (isSmartBootstrap && statusCode == 200 && !respBodyStr.empty()) {
-                std::string mutatedBody;
-                if (sandbox::dls27::DLS27PrDEngine::Instance().OnBootstrapServerResponse(
-                        reqBodyStr, respBodyStr, mutatedBody) &&
-                    !mutatedBody.empty()) {
-                    NSData *mutatedData = [NSData dataWithBytes:mutatedBody.data() length:mutatedBody.size()];
-                    std::string srvDate = sandbox::server::codec::FindHeaderCaseInsensitive(respHeaders, "date");
-                    if (srvDate.empty()) {
-                        srvDate = sandbox::server::codec::BuildHttpRfc1123DateUtc();
+            if (isSmartBootstrap) {
+                if (statusCode == 200 && !respBodyStr.empty()) {
+                    std::string mutatedBody;
+                    std::string serverTr;
+                    const auto action = sandbox::dls27::DLS27PrDEngine::Instance().OnBootstrapServerResponse(
+                        reqBodyStr, respBodyStr, mutatedBody, serverTr);
+
+                    if (action == sandbox::dls27::DLS27PrDEngine::BootstrapInterceptAction::kDeliverMutatedSuccess &&
+                        !mutatedBody.empty()) {
+                        NSData *mutatedData = [NSData dataWithBytes:mutatedBody.data() length:mutatedBody.size()];
+                        std::string srvDate = sandbox::server::codec::FindHeaderCaseInsensitive(respHeaders, "date");
+                        if (srvDate.empty()) {
+                            srvDate = sandbox::server::codec::BuildHttpRfc1123DateUtc();
+                        }
+                        NSString *dateHdr = [NSString stringWithUTF8String:srvDate.c_str()] ?: @"Sun, 27 Dec 2026 22:00:00 GMT";
+                        NSString *lenHdr  = [NSString stringWithFormat:@"%lu", static_cast<unsigned long>(mutatedData.length)];
+                        NSDictionary<NSString *, NSString *> *cleanHdrs = @{
+                            @"Content-Type": @"application/json",
+                            @"Content-Length": lenHdr,
+                            @"Date": dateHdr,
+                            @"X-Sandbox-Backend": @"DLS2027-v4.6-SmartBootstrap"
+                        };
+                        NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
+                            initWithURL:strongSelf.request.URL
+                             statusCode:200
+                            HTTPVersion:@"HTTP/1.1"
+                           headerFields:cleanHdrs];
+                        sandbox::server::BootTraceLogger::Instance().Log(
+                            "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff + Full Feature Unlocks (" +
+                            std::to_string(mutatedBody.size()) + "B)");
+                        [strongSelf.client URLProtocol:strongSelf
+                                    didReceiveResponse:cleanResp
+                                    cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                        [strongSelf.client URLProtocol:strongSelf didLoadData:mutatedData];
+                        [strongSelf.client URLProtocolDidFinishLoading:strongSelf];
+                        return;
                     }
-                    NSString *dateHdr = [NSString stringWithUTF8String:srvDate.c_str()] ?: @"Sun, 27 Dec 2026 22:00:00 GMT";
-                    NSString *lenHdr  = [NSString stringWithFormat:@"%lu", static_cast<unsigned long>(mutatedData.length)];
-                    NSDictionary<NSString *, NSString *> *cleanHdrs = @{
-                        @"Content-Type": @"application/json",
-                        @"Content-Length": lenHdr,
-                        @"Date": dateHdr,
-                        @"X-Sandbox-Backend": @"DLS2027-v4.5-SmartBootstrap"
-                    };
-                    NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
-                        initWithURL:strongSelf.request.URL
-                         statusCode:200
-                        HTTPVersion:@"HTTP/1.1"
-                       headerFields:cleanHdrs];
+
+                    if (action == sandbox::dls27::DLS27PrDEngine::BootstrapInterceptAction::kFallbackToLocalAuthority) {
+                        sandbox::server::BootTraceLogger::Instance().Log(
+                            "SMART_TAKEOVER", "Server returned TR=" + serverTr +
+                            " -> seamless local authority takeover (TR=SUCCESS)");
+                        [strongSelf completeWithLocalDispatchForMethod:method
+                                                                  host:host
+                                                                  path:path
+                                                                 query:query
+                                                               headers:reqHeaders
+                                                                  body:reqBodyStr];
+                        return;
+                    }
+                    // `kForwardOriginalSuccess`: fall through to deliver untouched official `NEWUSER` response
+                } else {
                     sandbox::server::BootTraceLogger::Instance().Log(
-                        "SMART_BOOT", "Injected 88M Coins + 888K Gems + 999 Staff + SeasonPass Premium into CAREERINIT (" +
-                        std::to_string(mutatedBody.size()) + "B)");
-                    [strongSelf.client URLProtocol:strongSelf
-                                didReceiveResponse:cleanResp
-                                cacheStoragePolicy:NSURLCacheStorageNotAllowed];
-                    [strongSelf.client URLProtocol:strongSelf didLoadData:mutatedData];
-                    [strongSelf.client URLProtocolDidFinishLoading:strongSelf];
+                        "SMART_TAKEOVER", "Server returned HTTP " + std::to_string(statusCode) +
+                        " -> seamless local authority takeover (TR=SUCCESS)");
+                    [strongSelf completeWithLocalDispatchForMethod:method
+                                                              host:host
+                                                              path:path
+                                                             query:query
+                                                           headers:reqHeaders
+                                                              body:reqBodyStr];
                     return;
                 }
             }

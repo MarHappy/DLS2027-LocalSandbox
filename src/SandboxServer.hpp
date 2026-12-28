@@ -417,7 +417,7 @@ public:
         EnsureConfigVersionAndSeeded(config_path_,
                                      bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
                                      DefaultSandboxConfigJson(),
-                                     "2027.4.5");
+                                     "2027.4.6");
         EnsureFileSeeded(custom_preset_path_,
                          bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/custom_career_preset.json"),
                          DefaultCareerPresetJson());
@@ -1024,7 +1024,7 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.4.5"},
+            {"config_version", "2027.4.6"},
             {"sandbox_enabled", true},
             {"sandbox_mode", "smart_auto"},
             {"network_interception", {
@@ -1165,7 +1165,7 @@ public:
                 std::lock_guard<std::mutex> lk(mtx_);
                 log_path_ = log_file_path;
             }
-            Log("BOOT", "DLS2027LocalSandbox v4.2 BootTraceLogger initialized");
+            Log("BOOT", "DLS2027LocalSandbox v4.6 BootTraceLogger initialized");
         } catch (...) {
         }
     }
