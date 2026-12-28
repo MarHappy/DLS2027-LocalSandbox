@@ -77,6 +77,12 @@ json SendRpcAndDecodeInner(DLS27PrDEngine& eng,
                            const std::string& tx_type,
                            const json& values,
                            json& client_prd_mirror) {
+    // Replicate authentic client lifecycle: client applies its own local mutation before generating `PMd`
+    if (values.is_object() && values.contains("PMd") && values["PMd"].is_object() &&
+        client_prd_mirror.is_object() && !client_prd_mirror.empty()) {
+        DLS27PrDEngine::MergePrDIncremental(client_prd_mirror, values["PMd"]);
+    }
+
     std::string decoded_tx;
     std::string raw_resp = eng.HandleFrontlineRawRequest(EncodeClientZobRequest(tx_type, values), decoded_tx);
     assert(decoded_tx == tx_type);
@@ -88,12 +94,20 @@ json SendRpcAndDecodeInner(DLS27PrDEngine& eng,
     bool ok = DLS27PrDEngine::TryDecodeBzPayload(outer, inner);
     assert(ok && inner.is_object());
 
-    // Simulate client CRemoteProfile applying server PrD response
+    // Simulate client CRemoteProfile applying server PrD response (`CVectorReflector::Resize` on PrPl/DSPl)
     if (inner.contains("PrD") && inner["PrD"].is_object()) {
         if (client_prd_mirror.empty() || !client_prd_mirror.is_object()) {
             client_prd_mirror = inner["PrD"];
         } else {
             DLS27PrDEngine::MergePrDIncremental(client_prd_mirror, inner["PrD"]);
+            if (inner["PrD"].contains("Prf") && inner["PrD"]["Prf"].is_object()) {
+                if (inner["PrD"]["Prf"].contains("PrPs") && inner["PrD"]["Prf"]["PrPs"].contains("PrPl")) {
+                    client_prd_mirror["Prf"]["PrPs"]["PrPl"] = inner["PrD"]["Prf"]["PrPs"]["PrPl"];
+                }
+                if (inner["PrD"]["Prf"].contains("DSPls") && inner["PrD"]["Prf"]["DSPls"].contains("DSPl")) {
+                    client_prd_mirror["Prf"]["DSPls"]["DSPl"] = inner["PrD"]["Prf"]["DSPls"]["DSPl"];
+                }
+            }
         }
     }
     return inner;
@@ -234,27 +248,61 @@ int main() {
     std::printf("[PASS 1/5] Legacy v4.6 save migration (En=1000 -> 37500 & bench/market dedup) verified.\n");
 
     // -------------------------------------------------------------------------
-    // TEST 2: Match Fatigue Preservation + Pre-Match 100% Physio Heal (37500)
+    // TEST 2: Match Fatigue Preservation + Pre-Match 100% Heal (TEAMRECOVERY / HEALPLAYER / USEPHYSIO -> 37500)
     // -------------------------------------------------------------------------
-    json fatigue_pmd = {{"Prf", {{"PrPs", {{"PrPl", json::array({{{"PID", dup_pid}, {"En", 21500}}})}}}}}};
+    int32_t second_pid = client_prd["Prf"]["DrT"]["Man"]["LU"][2].get<int32_t>();
+    json fatigue_pmd = {
+        {"Prf", {{"PrPs", {{"PrPl", json::array({
+            {{"PID", dup_pid}, {"En", 21500}},
+            {{"PID", second_pid}, {"En", 18400}, {"InI", 2}, {"InT", 2}}
+        })}}}}}
+    };
     SendRpcAndDecodeInner(eng, "DAILYOBJECTIVESSET", {{"PMd", fatigue_pmd}}, client_prd);
     {
-        bool saw_fatigued = false;
-        for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
+        std::ifstream ifs(tmp_v46 / "prd_state.json", std::ios::binary);
+        json disk_prd = json::parse(ifs);
+        bool saw_fatigued_disk = false;
+        for (const auto& sl : disk_prd["Prf"]["PrPs"]["PrPl"]) {
             if (sl["PID"].get<int32_t>() == dup_pid) {
-                assert(sl["En"].get<int32_t>() == 21500 && "Normal mid-season match fatigue (21500) must be preserved!");
-                saw_fatigued = true;
+                assert(sl["En"].get<int32_t>() == 21500 && "Normal mid-season match fatigue (21500) must persist on server!");
+                saw_fatigued_disk = true;
             }
         }
-        assert(saw_fatigued);
+        assert(saw_fatigued_disk);
     }
-    // Now buy pre-match 100% Physio heal (`USEPHYSIO`)
+
+    // 2a. Single-player pre-match coin heal via `SMd` `"SyncedMod": "HEALPLAYER"`
+    SendRpcAndDecodeInner(
+        eng,
+        "DAILYOBJECTIVESSET",
+        {{"SMd", json::array({{{"SyncedMod", "HEALPLAYER"}, {"PID", second_pid}, {"Cr", 60}, {"Gm", 0}}})}},
+        client_prd);
+    for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
+        if (sl["PID"].get<int32_t>() == second_pid) {
+            assert(sl["En"].get<int32_t>() == 37500 && sl["InT"].get<int32_t>() == 0);
+        } else if (sl["PID"].get<int32_t>() == dup_pid) {
+            assert(sl["En"].get<int32_t>() == 21500);
+        }
+    }
+
+    // 2b. Full-team pre-match coin recovery via `SMd` `"SyncedMod": "TEAMRECOVERY"`
+    SendRpcAndDecodeInner(
+        eng,
+        "DAILYOBJECTIVESSET",
+        {{"SMd", json::array({{{"SyncedMod", "TEAMRECOVERY"}, {"OFFI", 0}, {"Cr", 180}, {"Gm", 0}}})}},
+        client_prd);
+    for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
+        assert(sl["En"].get<int32_t>() == 37500 && "TEAMRECOVERY must restore 100% full 37500 stamina!");
+    }
+
+    // 2c. Fatigue again -> buy pre-match 100% Physio heal (`USEPHYSIO`)
+    SendRpcAndDecodeInner(eng, "DAILYOBJECTIVESSET", {{"PMd", fatigue_pmd}}, client_prd);
     json physio_resp = SendRpcAndDecodeInner(eng, "USEPHYSIO", {{"Lev", 2}}, client_prd);
     assert(physio_resp["PrD"]["Prf"].contains("PrPs"));
     for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
         assert(sl["En"].get<int32_t>() == 37500 && "USEPHYSIO must restore 100% full 37500 stamina!");
     }
-    std::printf("[PASS 2/5] Stamina fatigue preservation (21500) + USEPHYSIO 100%% heal (37500) verified.\n");
+    std::printf("[PASS 2/5] Stamina fatigue preservation + HEALPLAYER / TEAMRECOVERY / USEPHYSIO (37500) verified.\n");
 
     // -------------------------------------------------------------------------
     // TEST 3: Transfer Market Buy -> Immediate Disappearance & Zero Bench Duplicates

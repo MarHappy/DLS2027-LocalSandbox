@@ -583,9 +583,37 @@ public:
                 MergePrDIncremental(prd_state_, values["PMd"]);
             }
 
+            // 1b. Process client `SMd` (`SyncedMod`) offline recovery actions verified @ 0x100891d28 & 0x10089de5c:
+            //     Pre-match / Half-time coin "Team Recovery" queues `"SyncedMod": "TEAMRECOVERY"`, and single-player
+            //     coin heal queues `"SyncedMod": "HEALPLAYER"` (`_DRAFT` / `_EVENT`) with `"PID"`.
+            bool smd_healed = false;
+            if (values.contains("SMd") && values["SMd"].is_array()) {
+                for (const auto& sm : values["SMd"]) {
+                    if (!sm.is_object()) continue;
+                    std::string mod_name = JsonStr(sm, "SyncedMod", "");
+                    if (mod_name == "TEAMRECOVERY") {
+                        HealFullSquadLocked();
+                        smd_healed = true;
+                    } else if (mod_name == "HEALPLAYER" || mod_name == "HEALPLAYER_DRAFT" || mod_name == "HEALPLAYER_EVENT") {
+                        int32_t hpid = JsonInt32(sm, "PID", -1);
+                        if (hpid > 0) {
+                            auto& prpl = EnsurePrPlArrayLocked();
+                            for (auto& slot : prpl) {
+                                if (slot.is_object() && JsonInt32(slot, "PID", -1) == hpid) {
+                                    slot["En"]  = kFullPlayerEnergy;
+                                    slot["InI"] = 0;
+                                    slot["InT"] = 0;
+                                }
+                            }
+                            smd_healed = true;
+                        }
+                    }
+                }
+            }
+
             bool state_repaired = false;
             if (IsCareerInitializedLocked() && tx_type != "NEWUSER" && tx_type != "CAREERINIT") {
-                state_repaired = SanitizeSquadAndMarketStateLocked(true);
+                state_repaired = SanitizeSquadAndMarketStateLocked(true) || smd_healed;
             }
 
             // Apply any pending 1-tap QA Overlay mutations AFTER merging stale client PMd
@@ -706,8 +734,23 @@ public:
                 prd_delta["Prf"]["TrMP"] = prd_state_["Prf"]["TrMP"];
             } else if (tx_type == "LOCKTRANSFERMARKETPLAYER") {
                 HandleLockMarketPlayerLocked(values, prd_delta);
-            } else if (tx_type == "USEPHYSIO" || tx_type == "VIDEOWATCHED_ENERGY") {
+            } else if (tx_type == "USEPHYSIO" || tx_type == "VIDEOWATCHED_ENERGY" || tx_type == "TEAMRECOVERY") {
                 HealFullSquadLocked();
+                prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
+            } else if (tx_type == "HEALPLAYER" || tx_type == "HEALPLAYER_DRAFT" || tx_type == "HEALPLAYER_EVENT") {
+                int32_t hpid = JsonInt32(values, "PID", -1);
+                if (hpid > 0) {
+                    auto& prpl = EnsurePrPlArrayLocked();
+                    for (auto& slot : prpl) {
+                        if (slot.is_object() && JsonInt32(slot, "PID", -1) == hpid) {
+                            slot["En"]  = kFullPlayerEnergy;
+                            slot["InI"] = 0;
+                            slot["InT"] = 0;
+                        }
+                    }
+                } else {
+                    HealFullSquadLocked();
+                }
                 prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
             } else if (tx_type == "STADIUMEDIT") {
                 HandleStadiumEditLocked(values, prd_delta, extra);
@@ -979,7 +1022,8 @@ public:
                 } else {
                     // Slot-based struct array (`PrPl`, `DSPl`, `Sta`, `Obj`): `{}` preserves existing slot!
                     auto& dst_arr = dst[k];
-                    if (dst_arr.size() < v.size()) {
+                    const bool pid_keyed_array = (k == "PrPl" || k == "DSPl");
+                    if (!pid_keyed_array && dst_arr.size() < v.size()) {
                         while (dst_arr.size() < v.size()) {
                             dst_arr.push_back(json::object());
                         }
@@ -987,6 +1031,28 @@ public:
                     for (size_t i = 0; i < v.size(); ++i) {
                         if (!v[i].is_object() || v[i].empty()) {
                             continue;
+                        }
+                        if (pid_keyed_array && v[i].contains("PID")) {
+                            const int32_t vpid = JsonInt32(v[i], "PID", -1);
+                            if (vpid > 0) {
+                                bool matched_by_pid = false;
+                                for (size_t j = 0; j < dst_arr.size(); ++j) {
+                                    if (dst_arr[j].is_object() && JsonInt32(dst_arr[j], "PID", -2) == vpid) {
+                                        MergePrDIncremental(dst_arr[j], v[i], k);
+                                        matched_by_pid = true;
+                                        break;
+                                    }
+                                }
+                                if (!matched_by_pid) {
+                                    dst_arr.push_back(v[i]);
+                                }
+                                continue;
+                            }
+                        }
+                        if (dst_arr.size() <= i) {
+                            while (dst_arr.size() <= i) {
+                                dst_arr.push_back(json::object());
+                            }
                         }
                         if (!dst_arr[i].is_object() || dst_arr[i].empty()) {
                             dst_arr[i] = v[i];
