@@ -1,9 +1,10 @@
 // SandboxAssetDelivery.mm
-// Compiled with `-fobjc-arc`. Implements Dual-Layer DLS 2027 v27.040 AssetPack Delivery:
-//   Layer 1: Native `SUPPORT:AssetPack_Config.dat` v3 seeder (`AllowAppStore=0, AllowAWS=1` + 4 weighted CDNs)
-//   Layer 2: Streaming `NSURLSessionDownloadTask` bridge for `NSBundleResourceRequest` (ODR) with live
-//            `NSProgress` fraction updates, 64 KiB chunked CRC32 verification against `assetmanifest.dat`,
-//            automatic 4-CDN failover, and `-[NSBundle pathForResource:ofType:]` `.pak` resolution.
+// Compiled with `-fobjc-arc`. Implements Native-Safe DLS 2027 v27.040 ODR Streaming Delivery (v4.4):
+//   - Removes legacy `SUPPORT:AssetPack_Config.dat` pre-main so all 370 packs stay on iOS-native
+//     `CFTTAssetPack_iPhone` (zero RAM buffering, main-thread VFS mount safety on `NEWUSER` Captain Selection).
+//   - Bounded-concurrency (max 2 active streams) `NSURLSessionDownloadTask` bridge for
+//     `NSBundleResourceRequest` (ODR) with throttled `NSProgress` updates, 64 KiB chunked CRC32
+//     verification against `assetmanifest.dat`, automatic 4-CDN failover, and `NSBundle` `.pak` lookup.
 
 #import "SandboxAssetDelivery.h"
 #import <objc/runtime.h>
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -411,6 +413,18 @@ dispatch_queue_t GetOdrWorkerQueue() {
     return s_queue;
 }
 
+// Limits concurrent active CDN HTTP streams to 2 so simultaneous Captain Selection / cold-boot
+// ODR requests (9x Starhead_* + Comm_Eng + PlayerPhotos + TopMips*) never exhaust GCD worker threads
+// or spike device memory.
+dispatch_semaphore_t GetCdnDownloadConcurrencySemaphore() {
+    static dispatch_semaphore_t s_sem = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_sem = dispatch_semaphore_create(2);
+    });
+    return s_sem;
+}
+
 bool DownloadSingleTagFromOfficialCdns(const std::string &tag,
                                        const AssetPackMeta &meta,
                                        void (^onTagProgress)(int64_t bytesDone)) {
@@ -446,6 +460,16 @@ bool DownloadSingleTagFromOfficialCdns(const std::string &tag,
             return true;
         }
     }
+
+    // Acquire bounded network concurrency slot only when an actual CDN transfer is required
+    dispatch_semaphore_t netSem = GetCdnDownloadConcurrencySemaphore();
+    dispatch_semaphore_wait(netSem, DISPATCH_TIME_FOREVER);
+    struct ScopedNetSlotRelease {
+        dispatch_semaphore_t sem;
+        ~ScopedNetSlotRelease() {
+            if (sem) dispatch_semaphore_signal(sem);
+        }
+    } netSlotGuard{netSem};
 
     std::string verDir;
     {
@@ -569,59 +593,18 @@ extern "C" void SandboxSeedNativeAwsAssetPackConfig(const char *appSupportDirUtf
         EnsureDirectoriesInitialized();
         if (g_app_support_dir.empty()) return;
 
-        // Exact DLS27 v27.040 `SUPPORT:AssetPack_Config.dat` v3 binary structure (0x100d6e7e0..0x100d6ea60):
-        //   0x00 (4B)   : uint32_t magic = 3
-        //   0x04 (128B) : char version_dir[128] ("dls7/27040-ios")
-        //   0x84 (4B)   : int32_t bandwidth_analytics_ppm = 0
-        //   0x88 (4B)   : int32_t num_pack_rules = 1
-        //   0x8C (4B)   : int32_t num_custom_urls = 4
-        //   0x90 (40B)  : PackRule[0] { char id[32] = "" (global default), int32_t allow_app_store = 0, int32_t allow_aws = 1 }
-        //   0xB8 (1040B): CustomUrl[0..3] { char full_url[256], int32_t weight }
-        static constexpr size_t kHeaderBytes = 0x90;
-        static constexpr size_t kRuleBytes   = 0x28;
-        static constexpr size_t kUrlBytes    = 0x104;
-        static constexpr size_t kTotalBytes  = kHeaderBytes + 1 * kRuleBytes + 4 * kUrlBytes; // 1224 bytes
-
-        std::vector<uint8_t> buf(kTotalBytes, 0);
-        const uint32_t magic   = 3u;
-        const int32_t ppm      = 0;
-        const int32_t numRules = 1;
-        const int32_t numUrls  = 4;
-        std::memcpy(buf.data() + 0x00, &magic, 4);
-        std::snprintf(reinterpret_cast<char *>(buf.data() + 0x04), 0x80, "%s", verDir.c_str());
-        std::memcpy(buf.data() + 0x84, &ppm, 4);
-        std::memcpy(buf.data() + 0x88, &numRules, 4);
-        std::memcpy(buf.data() + 0x8C, &numUrls, 4);
-
-        const int32_t allowAppStore = 0;
-        const int32_t allowAws      = 1;
-        std::memcpy(buf.data() + kHeaderBytes + 0x20, &allowAppStore, 4);
-        std::memcpy(buf.data() + kHeaderBytes + 0x24, &allowAws, 4);
-
-        const int32_t kWeights[4] = {40, 30, 20, 10};
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t off = kHeaderBytes + kRuleBytes + i * kUrlBytes;
-            const std::string fullBaseUrl = std::string(kOfficialCdnRoots[i]) + "/" + verDir;
-            std::snprintf(reinterpret_cast<char *>(buf.data() + off), 0x100, "%s", fullBaseUrl.c_str());
-            std::memcpy(buf.data() + off + 0x100, &kWeights[i], 4);
-        }
-
+        // v4.4 Fix for cold-boot `NEWUSER` Captain Selection crash:
+        // Remove any legacy `AssetPack_Config.dat` override so `FTTAssetDelivery::Init` instantiates
+        // iOS-native `CFTTAssetPack_iPhone` (ODR) instead of in-RAM `CFTTAssetPack_HTTP` for all 370 packs.
+        // Every pack download then flows cleanly through our zero-RAM bounded-concurrency ODR streaming bridge.
         const std::string cfgPath = g_app_support_dir + "/AssetPack_Config.dat";
         const std::string tmpPath = cfgPath + ".tmp";
-        FILE *fp = std::fopen(tmpPath.c_str(), "wb");
-        if (fp != nullptr) {
-            size_t written = std::fwrite(buf.data(), 1, buf.size(), fp);
-            std::fflush(fp);
-            std::fclose(fp);
-            if (written == buf.size()) {
-                std::rename(tmpPath.c_str(), cfgPath.c_str());
-                sandbox::server::BootTraceLogger::Instance().Log(
-                    "AssetDelivery",
-                    "Seeded SUPPORT:AssetPack_Config.dat (AllowAWS=1, AllowAppStore=0, CDNs=4, dir=" + verDir + ")");
-            } else {
-                std::remove(tmpPath.c_str());
-            }
-        }
+        bool removedLegacy = (std::remove(cfgPath.c_str()) == 0);
+        (void)std::remove(tmpPath.c_str());
+        sandbox::server::BootTraceLogger::Instance().Log(
+            "AssetDelivery",
+            std::string("Native ODR 4-CDN streaming mode armed (dir=") + verDir +
+            (removedLegacy ? ", purged legacy AssetPack_Config.dat)" : ")"));
     }
 }
 
@@ -734,11 +717,15 @@ extern "C" void SandboxHandleODRBeginAccessing(NSBundleResourceRequest *request,
 
             const int64_t baseBytes = completedPriorTagsBytes;
             const int64_t tagMax    = static_cast<int64_t>(tt.meta.size);
+            __block int64_t lastReportedDone = baseBytes;
             bool ok = DownloadSingleTagFromOfficialCdns(tt.tag, tt.meta, ^(int64_t currentWritten) {
                 if (reqProgress != nil && grandTotalBytes > 0) {
                     int64_t clamped = std::clamp<int64_t>(currentWritten, 0, tagMax > 0 ? tagMax : currentWritten);
                     int64_t totalDone = std::min<int64_t>(grandTotalBytes, baseBytes + clamped);
-                    reqProgress.completedUnitCount = totalDone;
+                    if (totalDone >= grandTotalBytes || (totalDone - lastReportedDone) >= 65536) {
+                        lastReportedDone = totalDone;
+                        reqProgress.completedUnitCount = totalDone;
+                    }
                 }
             });
 

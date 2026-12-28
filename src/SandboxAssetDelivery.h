@@ -1,9 +1,11 @@
 // SandboxAssetDelivery.h
-// Dual-Layer DLS 2027 v27.040 Extra Resource / AssetPack Download Engine (v4.3):
-//   1. Pre-main `SUPPORT:AssetPack_Config.dat` binary seeder activating native C++
-//      `CFTTAssetPack_HTTP` across all 4 weighted official FTG CDNs (`AllowAWS=1, AllowAppStore=0`).
-//   2. Streaming 4-CDN `NSBundleResourceRequest` (ODR) download bridge with live `NSProgress`,
-//      chunked zlib CRC32 verification against `PKG:assetmanifest.dat`, and `NSBundle` `.pak` lookup.
+// Native-Safe DLS 2027 v27.040 Extra Resource / AssetPack ODR Streaming Engine (v4.4):
+//   - Cleans up any legacy `SUPPORT:AssetPack_Config.dat` override pre-main so `FTTAssetDelivery::Init`
+//     always uses iOS-native `CFTTAssetPack_iPhone` (eliminating `CFTTAssetPack_HTTP` multi-pack RAM
+//     spikes and VFS race crashes on first cold-boot `NEWUSER` Captain Selection).
+//   - Streams all 370 `assetmanifest.dat` packs directly to disk via bounded-concurrency 4-CDN
+//     `NSURLSessionDownloadTask` with live throttled `NSProgress`, 64 KiB chunked CRC32 verification,
+//     and `-[NSBundle pathForResource:ofType:]` `.pak` resolution.
 
 #pragma once
 
@@ -16,8 +18,8 @@ extern "C" {
 // Marks an NSURLSessionConfiguration so swizzled `-protocolClasses` leaves it 100% native.
 void SandboxMarkCleanURLSessionConfiguration(NSURLSessionConfiguration *cfg);
 
-// Writes `Library/Application Support/AssetPack_Config.dat` (v3 binary schema) before `main()`
-// so `FTTAssetDelivery::Init` instantiates native `CFTTAssetPack_HTTP` downloaders for all packs.
+// Prepares clean iOS-native `CFTTAssetPack_iPhone` (ODR) asset delivery state before `main()`
+// by removing any legacy `AssetPack_Config.dat` override that would force in-RAM `CFTTAssetPack_HTTP`.
 void SandboxSeedNativeAwsAssetPackConfig(const char *appSupportDirUtf8);
 
 // Installs `-[NSBundle pathForResource:ofType:]` `.pak` fallback and preloads `assetmanifest.dat`.

@@ -411,7 +411,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.3-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v4.4-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -576,7 +576,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         @"Content-Type": @"application/json",
                         @"Content-Length": lenHdr,
                         @"Date": dateHdr,
-                        @"X-Sandbox-Backend": @"DLS2027-v4.3-SmartBootstrap"
+                        @"X-Sandbox-Backend": @"DLS2027-v4.4-SmartBootstrap"
                     };
                     NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
                         initWithURL:strongSelf.request.URL
@@ -756,9 +756,9 @@ static void DLS2027LocalSandboxConstructor(void) {
             [fm createDirectoryAtPath:appSupRoot withIntermediateDirectories:YES attributes:nil error:nil];
         }
 
-        // 0. Pre-main AssetDelivery Dual-Layer Initialization:
-        //    Writes `SUPPORT:AssetPack_Config.dat` (`AllowAWS=1, AllowAppStore=0` + 4 weighted FTG CDNs)
-        //    before `FTTAssetDelivery::Init` runs, and arms ODR + NSBundle `.pak` fallback hooks.
+        // 0. Pre-main Native ODR 4-CDN AssetDelivery Initialization:
+        //    Purges any legacy `SUPPORT:AssetPack_Config.dat` override so `FTTAssetDelivery::Init`
+        //    uses iOS-native `CFTTAssetPack_iPhone`, and arms 4-CDN streaming ODR + NSBundle `.pak` hooks.
         SandboxSeedNativeAwsAssetPackConfig(appSupRoot.length > 0 ? appSupRoot.UTF8String : "");
         SandboxInstallAssetDeliveryBridgeHooks();
 

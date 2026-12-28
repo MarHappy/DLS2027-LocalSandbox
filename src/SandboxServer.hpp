@@ -417,7 +417,7 @@ public:
         EnsureConfigVersionAndSeeded(config_path_,
                                      bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
                                      DefaultSandboxConfigJson(),
-                                     "2027.4.3");
+                                     "2027.4.4");
         EnsureFileSeeded(custom_preset_path_,
                          bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/custom_career_preset.json"),
                          DefaultCareerPresetJson());
@@ -1024,7 +1024,7 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.4.3"},
+            {"config_version", "2027.4.4"},
             {"sandbox_enabled", true},
             {"sandbox_mode", "smart_auto"},
             {"network_interception", {

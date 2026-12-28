@@ -9,8 +9,12 @@ on:
 
 jobs:
   build-ios-arm64:
-    name: Cross-Compile arm64 libLocalSandbox.dylib (iphoneos SDK)
-    runs-on: macos-latest
+    name: Cross-Compile arm64 libLocalSandbox.dylib (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-15-intel, macos-latest ]
 
     steps:
       - name: Checkout Repository
@@ -99,7 +103,7 @@ jobs:
       - name: Upload Self-Contained ESign Injection Bundle Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DLS2027-LocalSandbox-arm64-ESign-Bundle
+          name: DLS2027-LocalSandbox-arm64-ESign-Bundle-${{ matrix.os }}
           path: |
             dist/libLocalSandbox.dylib
             dist/presets/sandbox_config.json

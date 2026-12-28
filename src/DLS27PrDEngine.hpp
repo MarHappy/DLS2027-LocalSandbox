@@ -329,12 +329,12 @@ public:
 
             std::lock_guard<std::mutex> lk(mtx_);
 
-            // 1. Cache authentic server `Config` (`b&z` + `el`) for future offline cold boots,
-            //    patching `AssetDelivery` inside `Config` so `0x100d70130` (`ApplyServerConfig`)
-            //    preserves `AllowAppStore=0, AllowAWS=1` + 4 weighted CDNs across sessions.
+            // 1. Cache authentic untouched server `Config` (`b&z` + `el`) for future offline cold boots.
+            //    CRITICAL (v4.4): Never overwrite `Config[iOS].AssetDelivery` — preserving official
+            //    `PreCaptainPopup`, `PostCaptainPopup`, `JITWaitGame`, and `JITWaitUnveil` keys prevents
+            //    onboarding state mismatches during `NEWUSER` Captain Selection.
             if (outer_resp.contains("Config") && outer_resp["Config"].is_object() &&
                 outer_resp["Config"].contains("b&z") && outer_resp["Config"].contains("el")) {
-                EnsureAwsAssetDeliveryInConfigBlock(outer_resp["Config"]);
                 cached_config_block_ = outer_resp["Config"];
                 has_cached_config_   = true;
                 SaveCachedConfigLocked();
@@ -382,7 +382,11 @@ public:
             }
             inner_resp["PrD"]["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
             inner_resp["PrD"]["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
-            inner_resp["PrD"]["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+            // Official `CAREERINIT` response only returns `Onb, DrT, Car, DrS, PrPs, DSPls, TrMP`
+            // during captain unveiling; sync `SPa` on subsequent post-onboarding transactions / `SIGNIN`.
+            if (tx_type != "CAREERINIT") {
+                inner_resp["PrD"]["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+            }
             inner_resp["PrD"]["Prf"]["DrT"]["CKU"] = true;
             inner_resp["PrD"]["Prf"]["DrT"]["CLU"] = true;
             SavePrdStateToDiskLocked();
@@ -453,6 +457,11 @@ public:
                 prd_state_["Prf"]["SPa"]["PTW"] = true;
                 pending_qa_max_season_pass_ = false;
                 force_qa_full_sync          = true;
+            }
+            if (pending_qa_max_facilities_) {
+                ApplyMaxClubFacilitiesAndFormationsLocked();
+                pending_qa_max_facilities_ = false;
+                force_qa_full_sync         = true;
             }
             pending_full_prd_sync_ = false;
 
@@ -701,6 +710,15 @@ public:
         pending_full_prd_sync_  = true;
         SavePrdStateToDiskLocked();
         return prd_state_["Prf"]["TrMP"]["TrMPI"].size();
+    }
+
+    void QAMaxOutClubFacilitiesAndFormations() noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        EnsureStateReadyLocked();
+        ApplyMaxClubFacilitiesAndFormationsLocked();
+        pending_qa_max_facilities_ = true;
+        pending_full_prd_sync_     = true;
+        SavePrdStateToDiskLocked();
     }
 
     // Structure-aware recursive incremental merger matching DLS27 0x1008b52a0:
@@ -1785,7 +1803,66 @@ private:
         }
     }
 
-    // Verified from 0x100358aa0 (`FCIndex`, `FCLevel` = old level) & 0x1003594d0 (`SC0`..`SC9` -> `Sta.ScM[10]`)
+    // Exact Formation Group bitmask helper verified from DLS v27.040 ARM64 `0x1006b1c34..0x1006b2000`
+    // and `0x1005f47ec..0x1005f4824` (`Prf.Sta.Frm` uint32 bitmask, default `134217729` = `(1u<<0)|(1u<<27)`):
+    //   Group 0: {6, 8, 10, 12, 13}
+    //   Group 1: {1, 2, 5, 14, 15}
+    //   Group 2: {3, 4, 7, 16, 17}
+    //   Group 3: {9, 11, 18, 19, 21}
+    //   Group 4: {22, 23, 24, 25, 26}
+    static uint32_t FormationGroupBitmask(int32_t group_idx) {
+        static constexpr uint32_t kDefaultFrmMask = (1u << 0) | (1u << 20) | (1u << 27);
+        static constexpr uint32_t kGroupMasks[5] = {
+            (1u << 6)  | (1u << 8)  | (1u << 10) | (1u << 12) | (1u << 13),
+            (1u << 1)  | (1u << 2)  | (1u << 5)  | (1u << 14) | (1u << 15),
+            (1u << 3)  | (1u << 4)  | (1u << 7)  | (1u << 16) | (1u << 17),
+            (1u << 9)  | (1u << 11) | (1u << 18) | (1u << 19) | (1u << 21),
+            (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26)
+        };
+        if (group_idx >= 0 && group_idx < 5) {
+            return kGroupMasks[group_idx];
+        }
+        return kDefaultFrmMask | kGroupMasks[0] | kGroupMasks[1] | kGroupMasks[2] | kGroupMasks[3] | kGroupMasks[4];
+    }
+
+    static void SetDynamicBitmaskArrayBit(json& arr, int32_t bit_index) {
+        if (bit_index < 0 || bit_index >= 512) return;
+        if (!arr.is_array()) arr = json::array();
+        const size_t word_idx = static_cast<size_t>(bit_index / 32);
+        const uint32_t bit_mask = (1u << static_cast<uint32_t>(bit_index % 32));
+        while (arr.size() <= word_idx) {
+            arr.push_back(0u);
+        }
+        uint32_t cur_word = arr[word_idx].is_number_integer()
+                                ? static_cast<uint32_t>(arr[word_idx].get<int64_t>() & 0xFFFFFFFFLL)
+                                : 0u;
+        cur_word |= bit_mask;
+        arr[word_idx] = cur_word;
+    }
+
+    void ApplyMaxClubFacilitiesAndFormationsLocked() {
+        auto& prf = prd_state_["Prf"];
+        if (!prf.contains("Sta") || !prf["Sta"].is_object()) {
+            prf["Sta"] = json::object();
+        }
+        auto& sta = prf["Sta"];
+        // Verified @ 0x1001600b4 & 0x100353f58:
+        //   Fac[2] (Accommodation Centre) max level is 10 (5.0 stars = Max Squad Size 64);
+        //   Fac[0,1,3,4,5] (Training, Medical, Commercial, Recruitment, FanZone) max level is 5.
+        sta["Fac"] = json::array({5, 5, 10, 5, 5, 5});
+        uint32_t cur_frm = sta.contains("Frm") && sta["Frm"].is_number_integer()
+                               ? static_cast<uint32_t>(sta["Frm"].get<int64_t>() & 0xFFFFFFFFLL)
+                               : 134217729u;
+        sta["Frm"] = cur_frm | FormationGroupBitmask(-1);
+    }
+
+    // Verified from DLS v27.040 ARM64:
+    //   - `0x1001600b4..0x1001600e0` & `0x100353f58..0x100353f84`:
+    //       `FCIndex == 2` (Accommodation Centre, `Prf.Sta.Fac[2]` @ `0x45b2`) max level is `10` (`0xa`, 0.5 star/lvl -> 64 max squad)!
+    //       `FCIndex != 2` (`0:Training, 1:Medical, 3:Commercial, 4:Recruitment, 5:FanZone`) max level is `5` (`cmp w8, #4; b.hi`)!
+    //   - `0x100358b2c..0x100358b44`: `FCFormationGroup` (`0..4`) unlocks formation bits in `Prf.Sta.Frm`.
+    //   - `0x1003594d0..0x100359728`: `SC0`..`SC9` -> `Prf.Sta.ScM[10]` (slots 8..9 default `-1`) & `PTIndex` -> `Prf.Sta.PtP`.
+    //   - `0x10034e7ac..0x10034e7f0` & `0x10072aaa4..0x10072ac74`: `USui` -> `Extra.USu`, `Prf.Sta.USt`, `Prf.Sta.USuB`.
     void HandleStadiumEditLocked(const json& values, json& prd_delta, json& extra) {
         auto& prf = prd_state_["Prf"];
         if (!prf.contains("Sta") || !prf["Sta"].is_object()) {
@@ -1804,23 +1881,54 @@ private:
         }
 
         if (values.contains("FCIndex") && values["FCIndex"].is_number_integer()) {
-            int32_t fc_idx = values.value("FCIndex", -1);
+            const int32_t fc_idx = values.value("FCIndex", -1);
             if (fc_idx >= 0 && fc_idx < 6) {
-                int32_t cur_lvl = sta["Fac"][static_cast<size_t>(fc_idx)].is_number_integer()
-                                      ? sta["Fac"][static_cast<size_t>(fc_idx)].get<int32_t>()
-                                      : 0;
-                int32_t req_lvl = values.value("FCLevel", cur_lvl);
-                int32_t next_lvl = std::clamp(std::max(cur_lvl, req_lvl) + 1, 1, 5);
+                const int32_t max_fac_lvl = (fc_idx == 2) ? 10 : 5;
+                const int32_t cur_lvl = sta["Fac"][static_cast<size_t>(fc_idx)].is_number_integer()
+                                            ? sta["Fac"][static_cast<size_t>(fc_idx)].get<int32_t>()
+                                            : 0;
+                const int32_t req_lvl = values.value("FCLevel", cur_lvl);
+                const int32_t next_lvl = std::clamp(std::max(cur_lvl, req_lvl) + 1, 1, max_fac_lvl);
                 sta["Fac"][static_cast<size_t>(fc_idx)] = next_lvl;
+
+                if (fc_idx == 0) {
+                    uint32_t cur_frm = sta.contains("Frm") && sta["Frm"].is_number_integer()
+                                           ? static_cast<uint32_t>(sta["Frm"].get<int64_t>() & 0xFFFFFFFFLL)
+                                           : 134217729u;
+                    if (values.contains("FCFormationGroup") && values["FCFormationGroup"].is_number_integer()) {
+                        int32_t fg = values.value("FCFormationGroup", -1);
+                        if (fg >= 0 && fg < 5) {
+                            cur_frm |= FormationGroupBitmask(fg);
+                        }
+                    }
+                    if (next_lvl >= 5) {
+                        cur_frm |= FormationGroupBitmask(-1);
+                    }
+                    sta["Frm"] = cur_frm;
+                }
+            }
+        } else if (values.contains("FCFormationGroup") && values["FCFormationGroup"].is_number_integer()) {
+            int32_t fg = values.value("FCFormationGroup", -1);
+            if (fg >= 0 && fg < 5) {
+                uint32_t cur_frm = sta.contains("Frm") && sta["Frm"].is_number_integer()
+                                       ? static_cast<uint32_t>(sta["Frm"].get<int64_t>() & 0xFFFFFFFFLL)
+                                       : 134217729u;
+                sta["Frm"] = cur_frm | FormationGroupBitmask(fg);
             }
         }
 
-        bool stand_edited = false;
+        if (values.contains("PTIndex") && values["PTIndex"].is_number_integer()) {
+            const int32_t pt_idx = values.value("PTIndex", 0);
+            if (pt_idx >= 0) {
+                sta["PtP"] = pt_idx;
+            }
+        }
+
         for (int i = 0; i < 10; ++i) {
             std::string sc_key = "SC" + std::to_string(i);
             if (values.contains(sc_key) && values[sc_key].is_number_integer()) {
                 if (!sta.contains("ScM") || !sta["ScM"].is_array() || sta["ScM"].size() < 10) {
-                    json scm = json::array({0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+                    json scm = json::array({78, 8, 106, 10, 104, 8, 106, 10, -1, -1});
                     if (sta.contains("ScM") && sta["ScM"].is_array()) {
                         for (size_t k = 0; k < std::min<size_t>(10, sta["ScM"].size()); ++k) {
                             scm[k] = sta["ScM"][k];
@@ -1828,14 +1936,21 @@ private:
                     }
                     sta["ScM"] = std::move(scm);
                 }
-                sta["ScM"][static_cast<size_t>(i)] = values[sc_key].get<int32_t>();
-                stand_edited = true;
+                const int32_t sc_val = values[sc_key].get<int32_t>();
+                sta["ScM"][static_cast<size_t>(i)] = sc_val;
+                if (i < 8 && sc_val >= 0) {
+                    SetDynamicBitmaskArrayBit(sta["UScB"], sc_val);
+                }
             }
         }
-        (void)stand_edited;
 
         if (values.contains("USui") && values["USui"].is_number_integer()) {
-            extra["USu"] = values["USui"].get<int32_t>();
+            const int32_t usui = values["USui"].get<int32_t>();
+            extra["USu"] = usui;
+            if (usui >= 0) {
+                sta["USt"] = usui;
+                SetDynamicBitmaskArrayBit(sta["USuB"], usui);
+            }
         }
         prd_delta["Prf"]["Sta"] = sta;
     }
@@ -2270,49 +2385,24 @@ private:
         }
     }
 
-    static void EnsureAwsAssetDeliveryInConfigBlock(json& cfg_block) {
+    // Validates whether a cached `Config` block retains official iOS `AssetDelivery` onboarding keys
+    // (discarding any legacy v4.3 cache that stripped `JITWaitUnveil` / `PreCaptainPopup`).
+    static bool IsCachedConfigBlockClean(const json& cfg_block) {
         if (!cfg_block.is_object() || !cfg_block.contains("b&z") || !cfg_block.contains("el")) {
-            return;
+            return false;
         }
         json cfg_inner;
         if (!TryDecodeBzPayload(cfg_block, cfg_inner) || !cfg_inner.is_object()) {
-            return;
+            return false;
         }
-        const json aws_delivery = {
-            {"AllowAppStore", 0},
-            {"AllowAWS", 1},
-            {"BandwidthAnalyticsPPM", 0},
-            {"URLs", json::array({
-                {{"URL", "https://ftgdls7.b-cdn.net"}, {"Weight", 40}},
-                {{"URL", "https://d2rgopxhbo2gka.cloudfront.net"}, {"Weight", 30}},
-                {{"URL", "https://ftgdls7.cachefly.net"}, {"Weight", 20}},
-                {{"URL", "https://dls7.ftpcf.net/AssetDelivery"}, {"Weight", 10}}
-            })}
-        };
-
-        bool patched = false;
-        auto patch_section = [&](json& sec) {
-            if (!sec.is_object()) return;
-            if (sec.contains("AssetDelivery") || sec.contains("LaunchPopup") || sec.contains("yecg3qvz")) {
-                sec["AssetDelivery"] = aws_delivery;
-                patched = true;
-            }
-        };
-        patch_section(cfg_inner);
-        for (auto it = cfg_inner.begin(); it != cfg_inner.end(); ++it) {
-            if (it.value().is_object()) {
-                patch_section(it.value());
+        if (cfg_inner.contains("iOS") && cfg_inner["iOS"].is_object() &&
+            cfg_inner["iOS"].contains("AssetDelivery") && cfg_inner["iOS"]["AssetDelivery"].is_object()) {
+            const auto& ad = cfg_inner["iOS"]["AssetDelivery"];
+            if (!ad.contains("JITWaitUnveil") && !ad.contains("PreCaptainPopup")) {
+                return false;
             }
         }
-        if (!patched) {
-            return;
-        }
-
-        std::string serialized = cfg_inner.dump(-1, ' ', false, json::error_handler_t::replace);
-        std::string bz_b64;
-        ZlibCompressToBase64(serialized, bz_b64);
-        cfg_block["b&z"] = std::move(bz_b64);
-        cfg_block["el"]  = static_cast<int32_t>(serialized.size());
+        return true;
     }
 
     void LoadCachedConfigLocked() {
@@ -2322,9 +2412,7 @@ private:
         std::ostringstream oss;
         oss << ifs.rdbuf();
         json parsed = json::parse(oss.str(), nullptr, false);
-        if (!parsed.is_discarded() && parsed.is_object() &&
-            parsed.contains("b&z") && parsed.contains("el")) {
-            EnsureAwsAssetDeliveryInConfigBlock(parsed);
+        if (!parsed.is_discarded() && IsCachedConfigBlockClean(parsed)) {
             cached_config_block_ = std::move(parsed);
             has_cached_config_   = true;
             ParseSeasonPassMetadataFromCachedConfigLocked();
@@ -2412,7 +2500,17 @@ private:
                     {"Man", {{"LU", lu}, {"Ro", json::array({cap, cap, cap, cap, cap})}}}
                 }},
                 {"Cur", {{"Cr", kFullCoinsTarget}, {"Gm", kFullGemsTarget}}},
-                {"Sta", {{"Fac", json::array({0, 0, 0, 0, 0, 0})}}},
+                {"Sta", {
+                    {"Fac", json::array({0, 0, 0, 0, 0, 0})},
+                    {"Frm", 134217729},
+                    {"PtP", 0},
+                    {"Nm", "DREAM FC STADIUM"},
+                    {"SHC", 12694},
+                    {"ScM", json::array({78, 8, 106, 10, 104, 8, 106, 10, -1, -1})},
+                    {"USuB", json::array()},
+                    {"UScB", json::array()},
+                    {"USt", -1}
+                }},
                 {"Car", {
                     {"Mai", {{"Ini", true}, {"Msk", 21}, {"MsC", 21}, {"Rou", 0}, {"NFx", {{"HID", 146}, {"AID", 258}, {"TID", 7}}}}},
                     {"TIn", {{"Tou", json::array({
@@ -2458,6 +2556,7 @@ private:
     bool pending_qa_max_squad_{false};
     bool pending_qa_star_market_{false};
     bool pending_qa_max_season_pass_{false};
+    bool pending_qa_max_facilities_{false};
 
     uint64_t tx_counter_{0};
     std::string last_tx_type_{"NONE"};

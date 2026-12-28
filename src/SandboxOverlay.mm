@@ -186,7 +186,7 @@
     [self.panelContainer addGestureRecognizer:pan];
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
-    titleLabel.text = @"DLS 2027 LocalSandbox v4.3 - Bảng Điều Khiển";
+    titleLabel.text = @"DLS 2027 LocalSandbox v4.4 - Bảng Điều Khiển";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
@@ -221,6 +221,7 @@
     NSArray<NSString *> *btnTitles = @[
         @"Bơm Full Tài Nguyên (88M Vàng, 888K KC, 999 Full HLV/Scout)",
         @"Kích Hoạt Season Pass Premium & Mở Khóa Full Cấp 21",
+        @"Nâng Max 6 Cơ Sở CLB (Accommodation Max 64 & Mở Full Đội Hình)",
         @"Nâng Max Chỉ Số Đội Hình Hiện Tại (Full 100 / Thẻ Đen)",
         @"Làm Mới TTCN Toàn Siêu Sao 84-87+ & Hồi 100% Thể Lực",
         @"Chế Độ: [SMART_AUTO] -> Chuyển Sang LOCAL_SANDBOX",
@@ -229,9 +230,10 @@
         @"Đóng Bảng Điều Khiển"
     ];
 
-    SEL actions[8] = {
+    SEL actions[9] = {
         @selector(actionRefillResources),
         @selector(actionUnlockFullSeasonPass),
+        @selector(actionMaxClubFacilities),
         @selector(actionMaxOutSquadStats),
         @selector(actionHealAndRefreshMarket),
         @selector(actionToggleSandboxMode),
@@ -247,12 +249,14 @@
         btn.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         if (i == 1) {
             btn.backgroundColor = [UIColor colorWithRed:0.78 green:0.54 blue:0.10 alpha:0.94];
-        } else if (i == 4) {
+        } else if (i == 2) {
+            btn.backgroundColor = [UIColor colorWithRed:0.16 green:0.62 blue:0.32 alpha:0.93];
+        } else if (i == 5) {
             self.modeToggleButton = btn;
             btn.backgroundColor = [UIColor colorWithRed:0.14 green:0.58 blue:0.44 alpha:0.92];
-        } else if (i == 5 || i == 6) {
+        } else if (i == 6 || i == 7) {
             btn.backgroundColor = [UIColor colorWithRed:0.42 green:0.32 blue:0.78 alpha:0.90];
-        } else if (i == 7) {
+        } else if (i == 8) {
             btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
         } else {
             btn.backgroundColor = [UIColor colorWithRed:0.15 green:0.46 blue:0.90 alpha:0.90];
@@ -441,6 +445,12 @@
     self.toastLabel.text = [NSString stringWithFormat:
         @"Đã kích hoạt Season Pass Premium + Mở Cấp %d/21 (vào Season Pass để nhận quà)",
         static_cast<int>(tier)];
+}
+
+- (void)actionMaxClubFacilities {
+    sandbox::dls27::DLS27PrDEngine::Instance().QAMaxOutClubFacilitiesAndFormations();
+    [self refreshMetricsHeader];
+    self.toastLabel.text = @"Đã nâng Max 5 Sao cho cả 6 Cơ Sở CLB (Accommodation Max 64 + Mở Full Sơ Đồ)";
 }
 
 - (void)actionMaxOutSquadStats {
