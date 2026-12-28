@@ -411,7 +411,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.4-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v4.5-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -576,7 +576,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
                         @"Content-Type": @"application/json",
                         @"Content-Length": lenHdr,
                         @"Date": dateHdr,
-                        @"X-Sandbox-Backend": @"DLS2027-v4.4-SmartBootstrap"
+                        @"X-Sandbox-Backend": @"DLS2027-v4.5-SmartBootstrap"
                     };
                     NSHTTPURLResponse *cleanResp = [[NSHTTPURLResponse alloc]
                         initWithURL:strongSelf.request.URL

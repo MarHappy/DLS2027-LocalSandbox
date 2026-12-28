@@ -1,5 +1,5 @@
 // SandboxAssetDelivery.mm
-// Compiled with `-fobjc-arc`. Implements Native-Safe DLS 2027 v27.040 ODR Streaming Delivery (v4.4):
+// Compiled with `-fobjc-arc`. Implements Native-Safe DLS 2027 v27.040 ODR Streaming Delivery (v4.5):
 //   - Removes legacy `SUPPORT:AssetPack_Config.dat` pre-main so all 370 packs stay on iOS-native
 //     `CFTTAssetPack_iPhone` (zero RAM buffering, main-thread VFS mount safety on `NEWUSER` Captain Selection).
 //   - Bounded-concurrency (max 2 active streams) `NSURLSessionDownloadTask` bridge for
@@ -593,7 +593,7 @@ extern "C" void SandboxSeedNativeAwsAssetPackConfig(const char *appSupportDirUtf
         EnsureDirectoriesInitialized();
         if (g_app_support_dir.empty()) return;
 
-        // v4.4 Fix for cold-boot `NEWUSER` Captain Selection crash:
+        // v4.4+ Fix for cold-boot `NEWUSER` Captain Selection crash:
         // Remove any legacy `AssetPack_Config.dat` override so `FTTAssetDelivery::Init` instantiates
         // iOS-native `CFTTAssetPack_iPhone` (ODR) instead of in-RAM `CFTTAssetPack_HTTP` for all 370 packs.
         // Every pack download then flows cleanly through our zero-RAM bounded-concurrency ODR streaming bridge.

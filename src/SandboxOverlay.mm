@@ -186,7 +186,7 @@
     [self.panelContainer addGestureRecognizer:pan];
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 10.0, 382.0, 20.0)];
-    titleLabel.text = @"DLS 2027 LocalSandbox v4.4 - Bảng Điều Khiển";
+    titleLabel.text = @"DLS 2027 LocalSandbox v4.5 - Bảng Điều Khiển";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.5];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];
@@ -219,7 +219,7 @@
     scroll.showsVerticalScrollIndicator = YES;
 
     NSArray<NSString *> *btnTitles = @[
-        @"Bơm Full Tài Nguyên (88M Vàng, 888K KC, 999 Full HLV/Scout)",
+        @"Bơm Full Tài Nguyên & Mở Khóa 100% Tính Năng (Không Cần Đá Đủ Trận)",
         @"Kích Hoạt Season Pass Premium & Mở Khóa Full Cấp 21",
         @"Nâng Max 6 Cơ Sở CLB (Accommodation Max 64 & Mở Full Đội Hình)",
         @"Nâng Max Chỉ Số Đội Hình Hiện Tại (Full 100 / Thẻ Đen)",
@@ -436,7 +436,7 @@
     sandbox::dls27::DLS27PrDEngine::Instance().QARefillAllResources();
     (void)sandbox::db::SandboxDatabase::Instance().QARefillResources();
     [self refreshMetricsHeader];
-    self.toastLabel.text = @"Đã nạp 88M Vàng + 888K KC + 999 HLV/Scout & Active Season Pass!";
+    self.toastLabel.text = @"Đã nạp 88M Vàng + 888K KC + 999 HLV/Scout & Mở Khóa 100% Tính Năng!";
 }
 
 - (void)actionUnlockFullSeasonPass {

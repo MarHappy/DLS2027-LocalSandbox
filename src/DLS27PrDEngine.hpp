@@ -37,11 +37,12 @@ using json = nlohmann::json;
 
 class DLS27PrDEngine {
 public:
-    static constexpr int64_t kFullCoinsFloor  = 50000000LL;
-    static constexpr int64_t kFullCoinsTarget = 88888888LL;
-    static constexpr int64_t kFullGemsFloor   = 500000LL;
-    static constexpr int64_t kFullGemsTarget  = 888888LL;
-    static constexpr int32_t kFullStaffCount  = 999;
+    static constexpr int64_t kFullCoinsFloor             = 50000000LL;
+    static constexpr int64_t kFullCoinsTarget            = 88888888LL;
+    static constexpr int64_t kFullGemsFloor              = 500000LL;
+    static constexpr int64_t kFullGemsTarget             = 888888LL;
+    static constexpr int32_t kFullStaffCount             = 999;
+    static constexpr int32_t kUnlockedCareerMatchesFloor = 100;
 
     static DLS27PrDEngine& Instance() {
         static DLS27PrDEngine s_engine;
@@ -258,14 +259,18 @@ public:
         if (!LoadPrdStateFromDiskLocked()) {
             // Attempt zero-friction takeover from host's existing DOCS:RemoteProfile.dat
             if (TryImportHostRemoteProfileDatLocked()) {
-                EnforceFullResourcesLocked(prd_state_);
-                EnsureSeasonPassActivatedLocked(prd_state_);
-                EnsureStarMarketPopulatedLocked(false);
+                if (IsCareerInitializedLocked()) {
+                    EnforceFullResourcesLocked(prd_state_);
+                    EnsureSeasonPassActivatedLocked(prd_state_);
+                    EnsureAllFeaturesUnlockedLocked(prd_state_);
+                    EnsureStarMarketPopulatedLocked(false);
+                }
                 SavePrdStateToDiskLocked();
             }
-        } else {
+        } else if (IsCareerInitializedLocked()) {
             EnforceFullResourcesLocked(prd_state_);
             EnsureSeasonPassActivatedLocked(prd_state_);
+            EnsureAllFeaturesUnlockedLocked(prd_state_);
             SavePrdStateToDiskLocked();
         }
     }
@@ -301,6 +306,7 @@ public:
             if (TryImportHostRemoteProfileDatLocked() && IsCareerInitializedLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
                 EnsureSeasonPassActivatedLocked(prd_state_);
+                EnsureAllFeaturesUnlockedLocked(prd_state_);
                 SavePrdStateToDiskLocked();
                 return false;
             }
@@ -330,7 +336,7 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
 
             // 1. Cache authentic untouched server `Config` (`b&z` + `el`) for future offline cold boots.
-            //    CRITICAL (v4.4): Never overwrite `Config[iOS].AssetDelivery` — preserving official
+            //    CRITICAL (v4.5): Never overwrite `Config[iOS].AssetDelivery` — preserving official
             //    `PreCaptainPopup`, `PostCaptainPopup`, `JITWaitGame`, and `JITWaitUnveil` keys prevents
             //    onboarding state mismatches during `NEWUSER` Captain Selection.
             if (outer_resp.contains("Config") && outer_resp["Config"].is_object() &&
@@ -371,24 +377,34 @@ public:
 
             EnforceFullResourcesLocked(prd_state_);
             EnsureSeasonPassActivatedLocked(prd_state_);
+            EnsureAllFeaturesUnlockedLocked(prd_state_);
             if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
                 inner_resp["PrD"] = json::object();
             }
             if (!inner_resp["PrD"].contains("Prf") || !inner_resp["PrD"]["Prf"].is_object()) {
                 inner_resp["PrD"]["Prf"] = json::object();
             }
-            if (!inner_resp["PrD"]["Prf"].contains("DrT") || !inner_resp["PrD"]["Prf"]["DrT"].is_object()) {
-                inner_resp["PrD"]["Prf"]["DrT"] = json::object();
+            auto& resp_prf = inner_resp["PrD"]["Prf"];
+            if (!resp_prf.contains("DrT") || !resp_prf["DrT"].is_object()) {
+                resp_prf["DrT"] = json::object();
             }
-            inner_resp["PrD"]["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
-            inner_resp["PrD"]["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
-            // Official `CAREERINIT` response only returns `Onb, DrT, Car, DrS, PrPs, DSPls, TrMP`
-            // during captain unveiling; sync `SPa` on subsequent post-onboarding transactions / `SIGNIN`.
+            resp_prf["Cur"] = prd_state_["Prf"]["Cur"];
+            resp_prf["Stf"] = prd_state_["Prf"]["Stf"];
+            resp_prf["Onb"] = prd_state_["Prf"]["Onb"];
+            resp_prf["PT"]  = prd_state_["Prf"]["PT"];
+            resp_prf["PSt"] = prd_state_["Prf"]["PSt"];
+            resp_prf["PrL"] = prd_state_["Prf"]["PrL"];
+            resp_prf["PUB"] = true;
+            // Official `CAREERINIT` response unveils the captain before landing on Main Hub;
+            // keep `SPa` deferred on `CAREERINIT` while delivering all feature-unlock blocks live.
             if (tx_type != "CAREERINIT") {
-                inner_resp["PrD"]["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+                resp_prf["SPa"] = prd_state_["Prf"]["SPa"];
             }
-            inner_resp["PrD"]["Prf"]["DrT"]["CKU"] = true;
-            inner_resp["PrD"]["Prf"]["DrT"]["CLU"] = true;
+            resp_prf["DrT"]["CKU"] = true;
+            resp_prf["DrT"]["CLU"] = true;
+            resp_prf["DrT"]["KTU"] = prd_state_["Prf"]["DrT"]["KTU"];
+            resp_prf["DrT"]["LTU"] = prd_state_["Prf"]["DrT"]["LTU"];
+            resp_prf["DrT"]["OfU"] = prd_state_["Prf"]["DrT"]["OfU"];
             SavePrdStateToDiskLocked();
 
             const json* cfg_ptr = (outer_resp.contains("Config") && outer_resp["Config"].is_object())
@@ -479,8 +495,11 @@ public:
 
             // 2. Dispatch exact DLS27 v27.040 transaction semantics
             if (tx_type == "NEWUSER" || tx_type == "SIGNIN") {
-                EnforceFullResourcesLocked(prd_state_);
-                EnsureStarMarketPopulatedLocked(false);
+                if (IsCareerInitializedLocked()) {
+                    EnforceFullResourcesLocked(prd_state_);
+                    EnsureAllFeaturesUnlockedLocked(prd_state_);
+                    EnsureStarMarketPopulatedLocked(false);
+                }
                 attach_full_prd = true;
                 std::time_t t_now = std::time(nullptr);
                 struct tm utc_tm{};
@@ -496,6 +515,7 @@ public:
             } else if (tx_type == "CAREERINIT") {
                 HandleCareerInitLocked(values);
                 EnforceFullResourcesLocked(prd_state_);
+                EnsureAllFeaturesUnlockedLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(true);
                 attach_full_prd = true;
                 extra = {
@@ -558,9 +578,14 @@ public:
                 extra["Dv"] = json::array({{{"Nm", "iPhone"}, {"Cur", true}}});
             }
 
-            // 3. Enforce topped-up resources, Season Pass Premium/Boost & unlocks after every transaction
-            EnforceFullResourcesLocked(prd_state_);
-            EnsureSeasonPassActivatedLocked(prd_state_);
+            // 3. Enforce topped-up resources, Season Pass Premium/Boost & 100% feature unlocks
+            //    once Career club onboarding (`CAREERINIT`) has completed.
+            const bool career_initialized = IsCareerInitializedLocked();
+            if (career_initialized) {
+                EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
+                EnsureAllFeaturesUnlockedLocked(prd_state_);
+            }
             SavePrdStateToDiskLocked();
 
             json inner_resp = json::object();
@@ -573,11 +598,21 @@ public:
                     prd_delta["Prf"] = json::object();
                 }
                 prd_delta["Sys"] = prd_state_["Sys"];
-                prd_delta["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
-                prd_delta["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
-                prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
-                prd_delta["Prf"]["DrT"]["CKU"] = true;
-                prd_delta["Prf"]["DrT"]["CLU"] = true;
+                if (career_initialized) {
+                    prd_delta["Prf"]["Cur"] = prd_state_["Prf"]["Cur"];
+                    prd_delta["Prf"]["Stf"] = prd_state_["Prf"]["Stf"];
+                    prd_delta["Prf"]["SPa"] = prd_state_["Prf"]["SPa"];
+                    prd_delta["Prf"]["Onb"] = prd_state_["Prf"]["Onb"];
+                    prd_delta["Prf"]["PT"]  = prd_state_["Prf"]["PT"];
+                    prd_delta["Prf"]["PSt"] = prd_state_["Prf"]["PSt"];
+                    prd_delta["Prf"]["PrL"] = prd_state_["Prf"]["PrL"];
+                    prd_delta["Prf"]["PUB"] = true;
+                    prd_delta["Prf"]["DrT"]["CKU"] = true;
+                    prd_delta["Prf"]["DrT"]["CLU"] = true;
+                    prd_delta["Prf"]["DrT"]["KTU"] = prd_state_["Prf"]["DrT"]["KTU"];
+                    prd_delta["Prf"]["DrT"]["LTU"] = prd_state_["Prf"]["DrT"]["LTU"];
+                    prd_delta["Prf"]["DrT"]["OfU"] = prd_state_["Prf"]["DrT"]["OfU"];
+                }
                 inner_resp["PrD"] = std::move(prd_delta);
             }
             inner_resp["Extra"] = std::move(extra);
@@ -668,12 +703,15 @@ public:
     void QARefillAllResources() noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureStateReadyLocked();
-        prd_state_["Prf"]["Cur"]["Cr"] = kFullCoinsTarget;
-        prd_state_["Prf"]["Cur"]["Gm"] = kFullGemsTarget;
-        EnforceFullResourcesLocked(prd_state_);
-        EnsureSeasonPassActivatedLocked(prd_state_);
-        pending_full_prd_sync_ = true;
-        SavePrdStateToDiskLocked();
+        if (IsCareerInitializedLocked()) {
+            prd_state_["Prf"]["Cur"]["Cr"] = kFullCoinsTarget;
+            prd_state_["Prf"]["Cur"]["Gm"] = kFullGemsTarget;
+            EnforceFullResourcesLocked(prd_state_);
+            EnsureSeasonPassActivatedLocked(prd_state_);
+            EnsureAllFeaturesUnlockedLocked(prd_state_);
+            pending_full_prd_sync_ = true;
+            SavePrdStateToDiskLocked();
+        }
     }
 
     int32_t QAUnlockFullSeasonPassTiers() noexcept {
@@ -983,6 +1021,129 @@ private:
         }
         prf["DrT"]["CKU"] = true;
         prf["DrT"]["CLU"] = true;
+    }
+
+    static json BuildDefaultGmsSlotJson() {
+        return {
+            {"Pla", 0},
+            {"Win", 0},
+            {"Los", 0},
+            {"GoF", 0},
+            {"GoA", 0},
+            {"Cle", 0},
+            {"Red", 0},
+            {"Yel", 0},
+            {"LRe", {{"UsH", false}, {"Tea", json::array({0, 0})}, {"Sco", json::array({0, 0})}, {"Pen", json::array({0, 0})}}},
+            {"BWi", {{"Tea", json::array({0, 0})}, {"Sco", json::array({0, 0})}}},
+            {"BLo", {{"Tea", json::array({0, 0})}, {"Sco", json::array({0, 0})}}},
+            {"For", json::array({0, 0, 0, 0, 0})}
+        };
+    }
+
+    // Verified across DLS v27.040 ARM64 feature-gate table (0x100a21dc0..0x100a26ff0),
+    // Prf reflections (0x1008a8150..0x1008a9130), and all 126 `[RemoteProfile + 0x11c]`
+    // (`Prf.PSt.GMS[0].Pla`) / `[RemoteProfile + 0x120]` (`Prf.PSt.GMS[0].Win`) checks:
+    //   - Unlocks all 11 `Prf.Onb` feature flags (`UAg..ClU`) while preserving `OnbS/OnbHT/OnbTD/PkC/PkM`
+    //   - Unlocks Stadium & all 6 Club Facilities (`Prf.PT.StU` + `Prf.PT.FaU[6]`)
+    //   - Unlocks Custom Kit/Logo (`CKU`, `CLU`), all 38 Kit Templates (`KTU[38]`),
+    //     all 30 Logo Templates (`LTU[30]`), and all 11 Manager Outfits (`OfU[11]`)
+    //   - Unlocks Profile Progression (`Prf.PrL.Unl`) & Promo Offers (`Prf.PUB`)
+    //   - Raises `Prf.PSt.GMS[0].Pla` & `Win` once to `>= 100` so Multiplayer / Dream League Live,
+    //     Friend Match, Clans (50-match gate), Dream Draft (12-match gate), Live Events (6-match gate),
+    //     Scenarios, Daily/Weekly Challenges, and Special Store Tabs unlock immediately at Career Round 0
+    //     while keeping `GMS[0].Pla` constant across mid-match suspend/resume (`0x1006ce42c`).
+    static void EnsureAllFeaturesUnlockedLocked(json& prd) {
+        if (!prd.is_object()) prd = json::object();
+        if (!prd.contains("Prf") || !prd["Prf"].is_object()) {
+            prd["Prf"] = json::object();
+        }
+        auto& prf = prd["Prf"];
+
+        // 1. Prf.Onb: 11 explicit feature-unlock booleans (preserve OnbS/OnbHT/OnbTD/PkC/PkM)
+        if (!prf.contains("Onb") || !prf["Onb"].is_object()) {
+            prf["Onb"] = {
+                {"OnbS", 0}, {"OnbHT", 0}, {"OnbTD", 0},
+                {"PkC", true}, {"PkM", true}
+            };
+        }
+        static constexpr const char* kOnbUnlockFlags[11] = {
+            "UAg", "USc", "UCo", "UFb", "UPh",
+            "DUn", "EUn", "SUn", "DrUn", "DTUn", "ClU"
+        };
+        for (const char* flag : kOnbUnlockFlags) {
+            prf["Onb"][flag] = true;
+        }
+
+        // 2. Prf.PT: Stadium (`StU`) & all 6 Club Facilities (`FaU[6]`) unlocked
+        if (!prf.contains("PT") || !prf["PT"].is_object()) {
+            prf["PT"] = {
+                {"NCS", 0}, {"NFB", 0}, {"NSc", 0},
+                {"StU", true}, {"CSB", false}
+            };
+        }
+        prf["PT"]["StU"] = true;
+        prf["PT"]["FaU"] = json::array({true, true, true, true, true, true});
+
+        // 3. Prf.DrT: Custom Kit/Logo, 38 Kit Templates, 30 Logo Templates, 11 Manager Outfits
+        if (!prf.contains("DrT") || !prf["DrT"].is_object()) {
+            prf["DrT"] = json::object();
+        }
+        auto& drt = prf["DrT"];
+        auto make_true_array = [](size_t count) {
+            json arr = json::array();
+            for (size_t i = 0; i < count; ++i) {
+                arr.push_back(true);
+            }
+            return arr;
+        };
+        drt["CKU"] = true;
+        drt["CLU"] = true;
+        drt["KTU"] = make_true_array(38);
+        drt["LTU"] = make_true_array(30);
+        drt["OfU"] = make_true_array(11);
+
+        // 4. Prf.PrL & Prf.PUB: Profile Level Progression & Store/Promo tabs unlocked
+        if (!prf.contains("PrL") || !prf["PrL"].is_object()) {
+            prf["PrL"] = {{"Unl", true}, {"LID", 9}, {"CuT", 0}, {"PoT", 0}, {"PrC", 0}};
+        } else {
+            prf["PrL"]["Unl"] = true;
+        }
+        prf["PUB"] = true;
+
+        // 5. Prf.PSt.GMS[0]: Satisfy all direct `GMS[0].Pla` & `GMS[0].Win` match-count gates
+        //    without altering Career League `Car.TIn.Tou[0].Rou` or league table standings.
+        if (!prf.contains("PSt") || !prf["PSt"].is_object()) {
+            prf["PSt"] = {
+                {"Dif", 0}, {"DfM", 1}, {"NSU", 0}, {"NPB", 0},
+                {"TSS", 0}, {"LEM", 0}, {"OWS", 0},
+                {"GMS", json::array()}
+            };
+        }
+        auto& pst = prf["PSt"];
+        if (!pst.contains("GMS") || !pst["GMS"].is_array()) {
+            pst["GMS"] = json::array();
+        }
+        auto& gms = pst["GMS"];
+        while (gms.size() < 7) {
+            gms.push_back(BuildDefaultGmsSlotJson());
+        }
+        for (size_t i = 0; i < 7; ++i) {
+            if (!gms[i].is_object() || gms[i].empty()) {
+                gms[i] = BuildDefaultGmsSlotJson();
+            }
+        }
+        auto& gms0 = gms[0];
+        int32_t cur_pla = gms0.value("Pla", 0);
+        int32_t cur_win = gms0.value("Win", 0);
+        int32_t cur_los = std::max<int32_t>(0, gms0.value("Los", 0));
+        if (cur_win < kUnlockedCareerMatchesFloor) {
+            cur_win = kUnlockedCareerMatchesFloor;
+            gms0["Win"] = cur_win;
+        }
+        const int32_t min_pla = std::max<int32_t>(kUnlockedCareerMatchesFloor, cur_win + cur_los);
+        if (cur_pla < min_pla) {
+            gms0["Pla"] = min_pla;
+        }
     }
 
     int32_t ResolveLatestConfigSeasonIdLocked(int32_t fallback_sid = 225) const {
@@ -2345,15 +2506,19 @@ private:
         }
         if (LoadPrdStateFromDiskLocked()) return;
         if (TryImportHostRemoteProfileDatLocked()) {
-            EnforceFullResourcesLocked(prd_state_);
-            EnsureSeasonPassActivatedLocked(prd_state_);
-            EnsureStarMarketPopulatedLocked(false);
+            if (IsCareerInitializedLocked()) {
+                EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
+                EnsureAllFeaturesUnlockedLocked(prd_state_);
+                EnsureStarMarketPopulatedLocked(false);
+            }
             SavePrdStateToDiskLocked();
             return;
         }
         prd_state_     = BuildFallbackBasePrD();
         has_prd_state_ = true;
         EnforceFullResourcesLocked(prd_state_);
+        EnsureAllFeaturesUnlockedLocked(prd_state_);
         EnsureStarMarketPopulatedLocked(true);
     }
 
@@ -2533,6 +2698,7 @@ private:
         };
         EnforceFullResourcesLocked(base);
         EnsureSeasonPassActivatedLocked(base);
+        EnsureAllFeaturesUnlockedLocked(base);
         return base;
     }
 
