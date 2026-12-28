@@ -16,6 +16,7 @@
 //      Stadium (Accommodation Centre FCIndex=2 up to max level 10), Form Boost,
 //      Season Pass Premium/Boost, Daily/DLL/Collection rewards, and 100% feature unlocks.
 
+#include "DLS27MultiplayerProtocol.hpp"
 #include "DLS27PrDEngine.hpp"
 
 #undef NDEBUG
@@ -633,9 +634,149 @@ int main() {
     json ann2 = SendRpcAndDecodeInner(eng, "CLAIMANNUITYREWARD", {{"ID", 3}}, client_prd);
     assert(ann1["Extra"]["AnID"].get<int32_t>() == 3);
     assert(ann2["Extra"]["AnID"].get<int32_t>() == 3);
-    std::printf("[PASS 7/7] 37 Special Players (Coins + oz7yct7s boost), Promo Gems, Unique Stadiums, Dream Points, Prize Ladder & Annuity verified.\n");
+    std::printf("[PASS 7/8] 37 Special Players (Coins + oz7yct7s boost), Promo Gems, Unique Stadiums, Dream Points, Prize Ladder & Annuity verified.\n");
+
+    // -------------------------------------------------------------------------
+    // TEST 8: v5.0 Solo Wi-Fi LAN & Remote Online Multiplayer Protocol, Per-Device Unique UId & MP Frontline RPCs
+    // -------------------------------------------------------------------------
+    {
+        namespace mp = sandbox::mp;
+
+        // 8a. MatchingServer 19-byte password check (`"FTT_ONLINE_V_0_0_5\x01"`)
+        const auto& pw = mp::GetMatchingServerPassword();
+        assert(pw.size() == 19);
+        assert(std::memcmp(pw.data(), "FTT_ONLINE_V_0_0_5", 18) == 0);
+        assert(pw[18] == 0x01);
+
+        // 8b. RakNet 0x86 MatchCriteria (0xF4 B) & MatchFound (0x164 B = 0x104 + 0x60) round-trip
+        std::vector<uint8_t> crit_pkt;
+        assert(mp::EncodeMatchCriteriaPacketForTest("682941", "TRAN_TRONG_FC", 0x1122334455667788ULL, crit_pkt));
+        mp::DecodedMatchCriteria dec_crit{};
+        assert(mp::TryDecodeMatchCriteriaPacket(crit_pkt.data(), crit_pkt.size(), dec_crit));
+        assert(dec_crit.protocol_tag == 0x04);
+        assert(dec_crit.client_version == "IP_DLS_27040");
+        assert(dec_crit.club_tag == "TRAN_TRONG_FC");
+        assert(dec_crit.match_code == "682941");
+        assert(dec_crit.user_token_id == 0x1122334455667788ULL);
+
+        std::vector<uint8_t> home_found_pkt, away_found_pkt;
+        assert(mp::EncodeMatchFoundPacket("127.0.0.1", 36105, false /* HOME */, 0xAABBCCDDEEFF0011ULL, home_found_pkt));
+        assert(mp::EncodeMatchFoundPacket("192.168.1.25", 36105, true /* AWAY */, 0x1122334455667788ULL, away_found_pkt));
+
+        mp::DecodedMatchFound dec_home{}, dec_away{};
+        assert(mp::TryDecodeMatchFoundPacket(home_found_pkt.data(), home_found_pkt.size(), dec_home));
+        assert(mp::TryDecodeMatchFoundPacket(away_found_pkt.data(), away_found_pkt.size(), dec_away));
+        assert(dec_home.game_server_host == "127.0.0.1" && dec_home.game_server_port == 36105);
+        assert(!dec_home.is_away() && dec_home.opponent_info[0x11] == 0x00);
+        assert(dec_home.team_checksum() == mp::kDlsTeamAdler32Seed);
+        assert(dec_away.game_server_host == "192.168.1.25" && dec_away.game_server_port == 36105);
+        assert(dec_away.is_away() && dec_away.opponent_info[0x11] == 0x01);
+        assert(dec_away.opponent_info[0x16] == 0x00);
+
+        // 8c. Team stats Adler32 chain (`0x948dee3e` seed over 10 int32->double stats)
+        std::vector<std::array<int32_t, 10>> modded_100_squad(16, {1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 250, 250});
+        uint32_t cksum_a = mp::ComputePlayerStatsChainAdler32(modded_100_squad);
+        uint32_t cksum_b = mp::ComputePlayerStatsChainAdler32(modded_100_squad);
+        assert(cksum_a == cksum_b && cksum_a != mp::kDlsTeamAdler32Seed);
+
+        // 8d. MQTT v3.1.1 Binary Codec & Multi-Kilobyte Team Packet Tunneling (> 128 B & > 16384 B variable length)
+        auto conn_pkt = mp::MqttBinaryCodec::BuildConnectPacket("dls27_solo_test", 25);
+        assert(conn_pkt[0] == 0x10);
+        const uint8_t mock_connack[4] = {0x20, 0x02, 0x00, 0x00};
+        assert(mp::MqttBinaryCodec::IsConnAckAccepted(mock_connack, sizeof(mock_connack)));
+
+        auto sub_pkt = mp::MqttBinaryCodec::BuildSubscribePacket(7, "dls27/v5/solo/682941/c2h");
+        assert(sub_pkt[0] == 0x82);
+        const uint8_t mock_suback[5] = {0x90, 0x03, 0x00, 0x07, 0x00};
+        assert(mp::MqttBinaryCodec::IsSubAck(mock_suback, sizeof(mock_suback)));
+
+        // Simulate a 4,500-byte compressed RakNet team roster UDP datagram containing embedded 0x00 and 0xFF bytes
+        std::vector<uint8_t> big_udp_team_pkt(4500);
+        for (size_t i = 0; i < big_udp_team_pkt.size(); ++i) {
+            big_udp_team_pkt[i] = static_cast<uint8_t>((i * 73u) & 0xFFu);
+        }
+        big_udp_team_pkt[0] = 0x8A;
+        big_udp_team_pkt[10] = 0x00;
+        big_udp_team_pkt[11] = 0xFF;
+
+        auto tun_encoded = mp::EncodeTunnelDatagram(
+            mp::TunnelChannel::kGameUdp, 1 /* Joiner */, 42, big_udp_team_pkt.data(), big_udp_team_pkt.size());
+        auto mqtt_pub = mp::MqttBinaryCodec::BuildPublishPacket(
+            "dls27/v5/solo/682941/c2h", tun_encoded.data(), tun_encoded.size());
+
+        std::string parsed_topic;
+        std::vector<uint8_t> parsed_tun_raw;
+        assert(mp::MqttBinaryCodec::TryParsePublishPacket(
+            mqtt_pub.data(), mqtt_pub.size(), parsed_topic, parsed_tun_raw));
+        assert(parsed_topic == "dls27/v5/solo/682941/c2h");
+
+        mp::TunnelDatagram parsed_dg{};
+        assert(mp::TryDecodeTunnelDatagram(parsed_tun_raw.data(), parsed_tun_raw.size(), parsed_dg));
+        assert(parsed_dg.channel == mp::TunnelChannel::kGameUdp);
+        assert(parsed_dg.sender_role == 1);
+        assert(parsed_dg.seq == 42);
+        assert(parsed_dg.payload == big_udp_team_pkt);
+
+        // 8e. LAN Wi-Fi / Hotspot Auto-Discovery Beacon round-trip
+        assert(mp::IsLanDiscoverProbe(mp::BuildLanDiscoverProbe()));
+        std::string beacon_msg = mp::BuildLanHostAnnounce("54321", "CLB|Ha Noi\nFC", 36100, 36105);
+        mp::LanHostBeacon parsed_beacon{};
+        assert(mp::TryParseLanHostAnnounce(beacon_msg, "172.20.10.1", parsed_beacon));
+        assert(parsed_beacon.room_code == "54321");
+        assert(parsed_beacon.club_name == "CLB Ha Noi FC");
+        assert(parsed_beacon.host_ip == "172.20.10.1");
+        assert(parsed_beacon.matching_port == 36100 && parsed_beacon.game_port == 36105);
+
+        // 8f. Pre-Match & Post-Match Multiplayer Frontline RPCs (`MP_FLUSH`, `CHALLENGERIVAL`, `MP_ENDMATCH`)
+        client_prd["Prf"]["PrPs"]["PrPl"][0]["En"] = 18500;
+        json mp_flush = SendRpcAndDecodeInner(
+            eng, "MP_FLUSH", {{"PMd", {{"Prf", {{"PrPs", client_prd["Prf"]["PrPs"]}}}}}}, client_prd);
+        assert(mp_flush["MdA"].get<int32_t>() == 1);
+        assert(mp_flush["PrD"]["Prf"]["PrPs"]["PrPl"][0]["En"].get<int32_t>() == 37500);
+
+        json chal_riv = SendRpcAndDecodeInner(eng, "CHALLENGERIVAL", {{"OID", 778899}}, client_prd);
+        assert(chal_riv["Extra"]["OID"].get<int32_t>() == 778899);
+
+        json mp_end = SendRpcAndDecodeInner(eng, "MP_ENDMATCH", {{"HSc", 3}, {"ASc", 1}}, client_prd);
+        assert(mp_end["Extra"]["Result"].get<std::string>() == "OK");
+        assert(mp_end["PrD"]["Prf"]["PrPs"]["PrPl"][0]["En"].get<int32_t>() == 37500);
+
+        // 8g. Two separate devices running the same `.ipa` offline MUST get distinct non-colliding `UId`s!
+        const fs::path dev_a_dir = tmp_root / "solo_device_A";
+        const fs::path dev_b_dir = tmp_root / "solo_device_B";
+        fs::create_directories(dev_a_dir / "captures");
+        fs::create_directories(dev_b_dir / "captures");
+
+        eng.Initialize(dev_a_dir.string(), (tmp_root / "empty_docs_a").string(), (tmp_root / "empty_sup_a").string());
+        std::string tx_a;
+        json resp_a = json::parse(eng.HandleFrontlineRawRequest(EncodeClientZobRequest("SIGNIN", json::object()), tx_a));
+        json inner_a;
+        assert(DLS27PrDEngine::TryDecodeBzPayload(resp_a, inner_a));
+        int32_t uid_a = inner_a["PrD"]["UId"].get<int32_t>();
+        std::string tks_a = inner_a["PrD"]["Tok"]["TkS"].get<std::string>();
+        assert(uid_a > 0 && uid_a != 1432490595);
+
+        // Re-initializing Device A must keep the exact same persisted UId
+        eng.Initialize(dev_a_dir.string(), (tmp_root / "empty_docs_a").string(), (tmp_root / "empty_sup_a").string());
+        json resp_a2 = json::parse(eng.HandleFrontlineRawRequest(EncodeClientZobRequest("SIGNIN", json::object()), tx_a));
+        json inner_a2;
+        assert(DLS27PrDEngine::TryDecodeBzPayload(resp_a2, inner_a2));
+        assert(inner_a2["PrD"]["UId"].get<int32_t>() == uid_a);
+
+        // Initializing Device B must generate a different UId & TkS
+        eng.Initialize(dev_b_dir.string(), (tmp_root / "empty_docs_b").string(), (tmp_root / "empty_sup_b").string());
+        std::string tx_b;
+        json resp_b = json::parse(eng.HandleFrontlineRawRequest(EncodeClientZobRequest("SIGNIN", json::object()), tx_b));
+        json inner_b;
+        assert(DLS27PrDEngine::TryDecodeBzPayload(resp_b, inner_b));
+        int32_t uid_b = inner_b["PrD"]["UId"].get<int32_t>();
+        std::string tks_b = inner_b["PrD"]["Tok"]["TkS"].get<std::string>();
+        assert(uid_b > 0 && uid_b != 1432490595);
+        assert(uid_a != uid_b && tks_a != tks_b);
+    }
+    std::printf("[PASS 8/8] v5.0 Solo Wi-Fi LAN & Remote Online protocols, MQTT binary tunnel, unique device UId & MP RPCs verified.\n");
 
     fs::remove_all(tmp_root);
-    std::printf("=== ALL DLS27 v4.8 C++17 REGRESSION TESTS PASSED ===\n");
+    std::printf("=== ALL DLS27 v5.0 C++17 REGRESSION TESTS PASSED ===\n");
     return 0;
 }

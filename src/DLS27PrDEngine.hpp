@@ -620,10 +620,14 @@ public:
         host_app_support_dir_ = host_app_support_dir;
         prd_state_path_       = sandbox_dir + "/prd_state.json";
         config_cache_path_    = sandbox_dir + "/captures/config_cache.json";
+        device_uid_path_      = sandbox_dir + "/device_uid.txt";
+        device_unique_uid_    = 0;
+        device_unique_tks_.clear();
         has_prd_state_        = false;
         prd_state_            = json::object();
         pushed_v48_config_this_session_ = false;
         special_player_boosts_.clear();
+        EnsurePerDeviceUniqueUidReadyLocked();
 
         LoadCachedConfigLocked();
         UpgradeExistingHostDlsConfigOnDiskLocked();
@@ -631,6 +635,7 @@ public:
         if (!LoadPrdStateFromDiskLocked()) {
             // Attempt zero-friction takeover from host's existing DOCS:RemoteProfile.dat
             if (TryImportHostRemoteProfileDatLocked()) {
+                EnsureUniqueDeviceUidOnProfileLocked();
                 if (IsCareerInitializedLocked()) {
                     EnforceFullResourcesLocked(prd_state_);
                     EnsureSeasonPassActivatedLocked(prd_state_);
@@ -640,13 +645,16 @@ public:
                 }
                 SavePrdStateToDiskLocked();
             }
-        } else if (IsCareerInitializedLocked()) {
-            EnforceFullResourcesLocked(prd_state_);
-            EnsureSeasonPassActivatedLocked(prd_state_);
-            EnsureAllFeaturesUnlockedLocked(prd_state_);
-            SanitizeSquadAndMarketStateLocked(false);
-            EnsureStarMarketPopulatedLocked(false);
-            SavePrdStateToDiskLocked();
+        } else {
+            EnsureUniqueDeviceUidOnProfileLocked();
+            if (IsCareerInitializedLocked()) {
+                EnforceFullResourcesLocked(prd_state_);
+                EnsureSeasonPassActivatedLocked(prd_state_);
+                EnsureAllFeaturesUnlockedLocked(prd_state_);
+                SanitizeSquadAndMarketStateLocked(false);
+                EnsureStarMarketPopulatedLocked(false);
+                SavePrdStateToDiskLocked();
+            }
         }
     }
 
@@ -1082,6 +1090,33 @@ public:
                 extra["SetWeeklyCha"] = true;
             } else if (tx_type == "DEVICES_ON_PROFILE" || tx_type == "REMOVE_DEVICE_FROM_PROFILE") {
                 extra["Dv"] = json::array({{{"Nm", "iPhone"}, {"Cur", true}}});
+            } else if (tx_type == "MP_FLUSH" || tx_type == "FLUSHMODS" || tx_type == "MPMATCHSETUP" ||
+                       tx_type == "RIVALLISTUPDATE" || tx_type == "SERVER_ADD_FRIEND") {
+                // Pre-Match & Friend Match Frontline transactions (`TX 2, 3, 9, 128, 130`):
+                //   Verified at `0x10071e70c` (`MP_FLUSH` -> `0x10070ccd0(1, 0, 0)` -> starts CFTTNet Friend Match)
+                //   and `0x1007263dc`: clean `Extra: {}` + healed squad energy so both Solo teams start at 100% stamina!
+                HealFullSquadLocked();
+                prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
+            } else if (tx_type == "CHALLENGERIVAL") {
+                // Verified at `0x10071d6d0`: checks `Extra.OID` (int32)
+                extra["OID"] = std::max<int32_t>(1, JsonInt32(values, "OID", 10001));
+            } else if (tx_type == "MP_ENDMATCH") {
+                // Post-Match Multiplayer settlement (`TX 20` @ `0x10071f03c..0x10071f0b8`):
+                //   Checks `Extra.Result` string (`"Aba"` if abandoned, `"OK"` for normal full-time finish),
+                //   heals squad back to 100% (`37500`), and advances Season Pass XP.
+                HealFullSquadLocked();
+                EnsureSeasonPassActivatedLocked(prd_state_);
+                {
+                    auto& spa = prd_state_["Prf"]["SPa"];
+                    int32_t old_cut = std::clamp(JsonInt32(spa, "CuT", 1), 1, 21);
+                    int32_t new_cut = std::min<int32_t>(21, old_cut + 1);
+                    spa["CuT"] = new_cut;
+                    spa["SXP"] = std::max<int32_t>(JsonInt32(spa, "SXP", 0) + 400, new_cut * 400);
+                    spa["PoT"] = 0;
+                }
+                prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
+                prd_delta["Prf"]["SPa"]  = prd_state_["Prf"]["SPa"];
+                extra["Result"] = "OK";
             }
 
             // 3. Enforce topped-up resources, Season Pass Premium/Boost & 100% feature unlocks
@@ -4288,6 +4323,12 @@ private:
                 int32_t promo_id = JsonInt32(values, "PromoID", 0);
                 return (promo_id > 0) ? json{{"TiU", promo_id}} : json::object();
             }
+            if (tx_type == "MP_ENDMATCH") {
+                return {{"Result", "OK"}};
+            }
+            if (tx_type == "CHALLENGERIVAL") {
+                return {{"OID", std::max<int32_t>(1, JsonInt32(values, "OID", 10001))}};
+            }
         } catch (...) {
         }
         return json::object();
@@ -4299,7 +4340,9 @@ private:
         if (has_prd_state_ && prd_state_.is_object() && prd_state_.contains("Prf")) {
             return;
         }
+        EnsurePerDeviceUniqueUidReadyLocked();
         if (LoadPrdStateFromDiskLocked()) {
+            EnsureUniqueDeviceUidOnProfileLocked();
             if (IsCareerInitializedLocked()) {
                 SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
@@ -4307,6 +4350,7 @@ private:
             return;
         }
         if (TryImportHostRemoteProfileDatLocked()) {
+            EnsureUniqueDeviceUidOnProfileLocked();
             if (IsCareerInitializedLocked()) {
                 EnforceFullResourcesLocked(prd_state_);
                 EnsureSeasonPassActivatedLocked(prd_state_);
@@ -4487,10 +4531,11 @@ private:
         }
         while (fix.size() < 512) fix.push_back(0);
 
+        EnsurePerDeviceUniqueUidReadyLocked();
         json base = {
-            {"UId", 1432490595},
+            {"UId", device_unique_uid_},
             {"PrDBv", 270100},
-            {"Tok", {{"TkS", "100669dc-b209-a2e6-b49e-33cc03d9920d"}}},
+            {"Tok", {{"TkS", device_unique_tks_}}},
             {"Sys", {{"VDa", 27122026}, {"ERT", now_sec + 86400}, {"ClMT", now_sec}, {"SMT", now_sec}}},
             {"Prf", {
                 {"Onb", {{"PkC", true}, {"PkM", true}}},
@@ -4541,6 +4586,75 @@ private:
         return base;
     }
 
+    // Generates & persists a unique per-device `UId` + `Tok.TkS` in `LocalSandbox/device_uid.txt`
+    // so two friends installing the exact same `.ipa` never share fallback `UId == 1432490595` during Solo!
+    void EnsurePerDeviceUniqueUidReadyLocked() {
+        if (device_unique_uid_ > 0 && device_unique_uid_ != 1432490595 && !device_unique_tks_.empty()) {
+            return;
+        }
+        if (!device_uid_path_.empty()) {
+            std::ifstream ifs(device_uid_path_, std::ios::in);
+            if (ifs.is_open()) {
+                int64_t saved_uid = 0;
+                std::string saved_tks;
+                if ((ifs >> saved_uid >> saved_tks) &&
+                    saved_uid >= 100000000LL && saved_uid <= 2100000000LL &&
+                    saved_uid != 1432490595LL && !saved_tks.empty()) {
+                    device_unique_uid_ = static_cast<int32_t>(saved_uid);
+                    device_unique_tks_ = saved_tks;
+                    return;
+                }
+            }
+        }
+
+        std::random_device rd;
+        uint64_t entropy = (static_cast<uint64_t>(rd()) << 32) ^
+                           static_cast<uint64_t>(rd()) ^
+                           static_cast<uint64_t>(std::hash<std::string>{}(sandbox_dir_)) ^
+                           static_cast<uint64_t>(std::time(nullptr));
+        std::mt19937_64 gen(entropy);
+        std::uniform_int_distribution<int32_t> uid_dist(110000000, 2090000000);
+        int32_t gen_uid = uid_dist(gen);
+        if (gen_uid == 1432490595) gen_uid += 73;
+
+        char uuid_buf[64];
+        uint32_t p1 = static_cast<uint32_t>(gen());
+        uint16_t p2 = static_cast<uint16_t>(gen());
+        uint16_t p3 = static_cast<uint16_t>((gen() & 0x0FFFu) | 0x4000u);
+        uint16_t p4 = static_cast<uint16_t>((gen() & 0x3FFFu) | 0x8000u);
+        uint64_t p5 = gen() & 0xFFFFFFFFFFFFULL;
+        std::snprintf(uuid_buf, sizeof(uuid_buf),
+                      "%08x-%04x-%04x-%04x-%012llx",
+                      p1, p2, p3, p4, static_cast<unsigned long long>(p5));
+
+        device_unique_uid_ = gen_uid;
+        device_unique_tks_ = uuid_buf;
+
+        if (!device_uid_path_.empty()) {
+            FILE* fp = std::fopen(device_uid_path_.c_str(), "wb");
+            if (fp != nullptr) {
+                std::string line = std::to_string(device_unique_uid_) + " " + device_unique_tks_ + "\n";
+                std::fwrite(line.data(), 1, line.size(), fp);
+                std::fflush(fp);
+                std::fclose(fp);
+            }
+        }
+    }
+
+    void EnsureUniqueDeviceUidOnProfileLocked() {
+        if (!prd_state_.is_object()) return;
+        EnsurePerDeviceUniqueUidReadyLocked();
+        const int64_t cur_uid = JsonInt64(prd_state_, "UId", 0LL);
+        if (cur_uid <= 0 || cur_uid == 1432490595LL) {
+            prd_state_["UId"] = device_unique_uid_;
+            if (!prd_state_.contains("Tok") || !prd_state_["Tok"].is_object() ||
+                JsonStr(prd_state_["Tok"], "TkS", "") == "100669dc-b209-a2e6-b49e-33cc03d9920d" ||
+                JsonStr(prd_state_["Tok"], "TkS", "").empty()) {
+                prd_state_["Tok"] = {{"TkS", device_unique_tks_}};
+            }
+        }
+    }
+
     mutable std::mutex mtx_;
     std::mt19937 rng_;
     std::string sandbox_dir_;
@@ -4548,6 +4662,9 @@ private:
     std::string host_app_support_dir_;
     std::string prd_state_path_;
     std::string config_cache_path_;
+    std::string device_uid_path_;
+    int32_t     device_unique_uid_{0};
+    std::string device_unique_tks_;
 
     bool has_prd_state_{false};
     json prd_state_;

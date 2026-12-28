@@ -29,6 +29,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "DLS27MultiplayerEngine.h"
 #include "MachORebind.hpp"
 #include "SandboxAssetDelivery.h"
 #include "SandboxDatabase.hpp"
@@ -411,7 +412,7 @@ static NSURLSession* GetCleanPassthroughNSURLSession(void) {
         @"Content-Type": contentType,
         @"Content-Length": lenStr,
         @"Date": dateStr,
-        @"X-Sandbox-Backend": @"DLS2027-v4.8-ARM64",
+        @"X-Sandbox-Backend": @"DLS2027-v5.0-ARM64",
         @"X-Sandbox-Route-Matched": pkt.matched_route ? @"1" : @"0"
     };
 
@@ -827,8 +828,9 @@ static void DLS2027LocalSandboxConstructor(void) {
         });
         InstallNSURLSessionInterception();
 
-        // 3. Install Sideload Re-Signed Entitlement & ODR Compatibility Hooks
+        // 3. Install Sideload Re-Signed Entitlement, ODR & Solo Multiplayer Compatibility Hooks
         InstallSandboxEntitlementsCompatHooks();
+        sandbox::mp::DLS27MultiplayerEngine::Instance().InitializeHooks();
 
         // 4. Spawn background microservice event loop without blocking main UI / Metal render thread
         std::thread([]() {
