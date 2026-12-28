@@ -245,7 +245,7 @@ int main() {
     for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
         assert(sl["En"].get<int32_t>() == 37500 && "Legacy En=1000 was not migrated to 37500!");
     }
-    std::printf("[PASS 1/5] Legacy v4.6 save migration (En=1000 -> 37500 & bench/market dedup) verified.\n");
+    std::printf("[PASS 1/7] Legacy v4.6 save migration (En=1000 -> 37500 & bench/market dedup) verified.\n");
 
     // -------------------------------------------------------------------------
     // TEST 2: Match Fatigue Preservation + Pre-Match 100% Heal (TEAMRECOVERY / HEALPLAYER / USEPHYSIO -> 37500)
@@ -302,7 +302,7 @@ int main() {
     for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
         assert(sl["En"].get<int32_t>() == 37500 && "USEPHYSIO must restore 100% full 37500 stamina!");
     }
-    std::printf("[PASS 2/5] Stamina fatigue preservation + HEALPLAYER / TEAMRECOVERY / USEPHYSIO (37500) verified.\n");
+    std::printf("[PASS 2/7] Stamina fatigue preservation + HEALPLAYER / TEAMRECOVERY / USEPHYSIO (37500) verified.\n");
 
     // -------------------------------------------------------------------------
     // TEST 3: Transfer Market Buy -> Immediate Disappearance & Zero Bench Duplicates
@@ -361,7 +361,7 @@ int main() {
     assert(dev_resp["Extra"]["PlayerIDs"].is_array() && dev_resp["Extra"]["PlayerIDs"].size() == 1);
     assert(dev_resp["Extra"]["TeamIDs"].is_array() && dev_resp["Extra"]["TeamIDs"].size() == 1);
     AssertNoDuplicatesAndCleanMarket(client_prd);
-    std::printf("[PASS 3/5] Transfer Market, Scout, Agent & Developed Player buy/dedup lifecycle verified.\n");
+    std::printf("[PASS 3/7] Transfer Market, Scout, Agent & Developed Player buy/dedup lifecycle verified.\n");
 
     // -------------------------------------------------------------------------
     // TEST 4: Coach -> "Re-train" Polymorphic Array PID & Classic Coach Crash Regression
@@ -407,7 +407,7 @@ int main() {
         client_prd);
     assert(maxed_retrain["Extra"]["NumPlayers"].get<int32_t>() >= 1);
     assert(!maxed_retrain["Extra"]["PlayerIDs"].empty());
-    std::printf("[PASS 4/5] Coach initial + 5x Re-train (array PID) + Classic Coach + Maxed-Squad Re-train verified.\n");
+    std::printf("[PASS 4/7] Coach initial + 5x Re-train (array PID) + Classic Coach + Maxed-Squad Re-train verified.\n");
 
     // -------------------------------------------------------------------------
     // TEST 5: Non-Regression on Form Boost, Stadium Accommodation Lv10, Career, Season Pass & Rewards
@@ -444,9 +444,198 @@ int main() {
     assert(client_prd["Prf"]["Cur"]["Gm"].get<int64_t>() >= 500000LL);
     assert(client_prd["Prf"]["PSt"]["GMS"][0]["Pla"].get<int32_t>() >= 100);
     AssertNoDuplicatesAndCleanMarket(client_prd);
-    std::printf("[PASS 5/5] FormBoost, Accommodation Lv10, Rewards, Career, SeasonPass & Full Unlocks verified.\n");
+    std::printf("[PASS 5/7] FormBoost, Accommodation Lv10, Rewards, Career, SeasonPass & Full Unlocks verified.\n");
+
+    // -------------------------------------------------------------------------
+    // TEST 6: v4.8 SUPPORT:dlsconfig.dat 0x4582dbe1u XOR Codec, IAP->Coins/Gems & No-Ads Transform
+    // -------------------------------------------------------------------------
+    json mock_official_cfg = {
+        {"Common", {
+            {"CCV", 27040},
+            {"kmi4p3fo", {{"n4bum3oi", json::array({
+                {{"cd4la7ax", 1}, {"fgb4j4ij", "09/12/2026"}, {"shf2e4t5", "14/12/2026"},
+                 {"espdzpv7", json::array({
+                     {{"5onxnaf2", 25093}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}},
+                     {{"5onxnaf2", 26840}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}}
+                 })}},
+                {{"cd4la7ax", 2}, {"fgb4j4ij", "23/12/2026"}, {"shf2e4t5", "02/01/2027"},
+                 {"espdzpv7", json::array({
+                     {{"5onxnaf2", 27204}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}},
+                     {{"5onxnaf2", 27094}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}},
+                     {{"5onxnaf2", 27095}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}},
+                     {{"5onxnaf2", 26837}, {"jrz4lihe", "dls7_129_credits_iap"}, {"cauwmwmb", 300000}}
+                 })}}
+            })}}},
+            {"yjx7i5sv", {{"n4bum3oi", json::array({
+                {{"cd4la7ax", 1}, {"5onxnaf2", 25096}, {"kv5gh6iz", -1995}, {"2cgfph6q", true},
+                 {"ibpss2mq", "dls7_501_credits_iap"}, {"cauwmwmb", 300000},
+                 {"oz7yct7s", json::array({60, 60, 60, 60, 60, 60, 60, 60, 60, 60})}},
+                {{"cd4la7ax", 2}, {"5onxnaf2", 25841}, {"kv5gh6iz", -1995}, {"2cgfph6q", true},
+                 {"ibpss2mq", "dls7_501_credits_iap"}, {"cauwmwmb", 300000}}
+            })}}},
+            {"t6yzznzf", {{"ymu6w2oo", json::array({
+                {{"kv5gh6iz", 0}, {"ibpss2mq", "dls7_402_credits_iap"}, {"cauwmwmb", 250000}},
+                {{"kv5gh6iz", -1500}, {"ibpss2mq", ""}}
+            })}}},
+            {"ztwfnjja", {{"mc24jcrr", {
+                {"nnslq5kv", json::array({
+                    {{"cd4la7ax", 1}, {"sk3pxpuf", 1}, {"nnslq5kv", 1000}, {"kv5gh6iz", 1500}},
+                    {{"cd4la7ax", 5}, {"sk3pxpuf", 0}, {"nnslq5kv", 5000}, {"gy6s3xhz", "dls7_17_credits_iap"}, {"cauwmwmb", 80000}},
+                    {{"cd4la7ax", 6}, {"sk3pxpuf", 0}, {"nnslq5kv", 25000}, {"gy6s3xhz", "dls7_23_credits_iap"}, {"cauwmwmb", 200000}}
+                })}
+            }}}},
+            {"yy7zqy45", {{"stg3uhxx", json::array({
+                {{"cd4la7ax", 3}, {"5pzc5cvs", json::array({
+                    {{"ujdkh3my", ""}, {"cauwmwmb", 0}},
+                    {{"ujdkh3my", "dls7_147_credits_iap"}, {"cauwmwmb", 4900}}
+                })}}
+            })}}}
+        }},
+        {"iOS", {
+            {"AssetDelivery", {
+                {"JITWaitUnveil", true},
+                {"PreCaptainPopup", true},
+                {"PostCaptainPopup", false},
+                {"URLs", json::array({"https://ftgdls7.b-cdn.net"})}
+            }},
+            {"t7e63n6w", json::array({
+                {{"cd4la7ax", 1}, {"ibpss2mq", "dls7_7_credits_iap"}, {"cauwmwmb", 40000}},
+                {{"cd4la7ax", 99}, {"ibpss2mq", "dls7_14_credits_iap"}, {"p75llmrk", json::array({{{"ibpss2mq", "dls7_14_credits_iap"}}})}}
+            })},
+            {"wbmq2ktl", json::array({
+                {{"cd4la7ax", 3}, {"yfa7k7al", false}, {"ibpss2mq", "dls7_300_credits_iap"}, {"2llkt6ga", -1}, {"cauwmwmb", 180000}}
+            })},
+            {"dxxrfpaw", {
+                {"pzbthfe3", true}, {"notevlwm", true}, {"rwq55umv", true},
+                {"nqduaorb", {{"x74yntyn", true}, {"a34yilot", true}, {"psh4mmnh", 2}}},
+                {"65bfsnnv", {{"ucfrtowm", 30}}}
+            }}
+        }}
+    };
+
+    // Write raw un-upgraded official `dlsconfig.dat` into `appsupport/dlsconfig.dat`, then re-Initialize
+    const fs::path host_cfg_file = tmp_root / "appsupport" / "dlsconfig.dat";
+    assert(DLS27PrDEngine::AtomicWriteHostDlsConfigDatFile(host_cfg_file.string(), mock_official_cfg));
+
+    eng.Initialize(tmp_v46.string(), (tmp_root / "docs").string(), (tmp_root / "appsupport").string());
+
+    // Verify pre-main in-place upgrade of `dlsconfig.dat` AND one-time live `"Config"` push on next Frontline TX
+    json upgraded_disk_cfg;
+    assert(DLS27PrDEngine::TryDecodeHostDlsConfigDatFile(host_cfg_file.string(), upgraded_disk_cfg));
+    assert(upgraded_disk_cfg["Common"]["CCV"].get<int32_t>() == 27040);
+    // AssetDelivery MUST remain 100% untouched!
+    assert(upgraded_disk_cfg["iOS"]["AssetDelivery"]["JITWaitUnveil"].get<bool>() == true);
+    assert(upgraded_disk_cfg["iOS"]["AssetDelivery"]["PreCaptainPopup"].get<bool>() == true);
+    // Curated Drop Special Players -> Coins (-2500 negated -> +2500 Coins) & extended active date
+    const auto& drop1 = upgraded_disk_cfg["Common"]["kmi4p3fo"]["n4bum3oi"][1];
+    assert(drop1["shf2e4t5"].get<std::string>() == "31/12/2030");
+    for (const auto& sp_item : drop1["espdzpv7"]) {
+        assert(sp_item["jrz4lihe"].get<std::string>().empty());
+        assert(sp_item["77xyq2au"].get<int32_t>() == -2500);
+        assert(sp_item["cauwmwmb"].get<int32_t>() == 0);
+    }
+    // Spotlight Special Players -> Coins (+2500) & IAP flag disabled
+    for (const auto& ev_sp : upgraded_disk_cfg["Common"]["yjx7i5sv"]["n4bum3oi"]) {
+        assert(ev_sp["2cgfph6q"].get<bool>() == false);
+        assert(ev_sp["ibpss2mq"].get<std::string>().empty());
+        assert(ev_sp["kv5gh6iz"].get<int32_t>() == 2500);
+    }
+    // Unique Stadium -> Coins (+2500), Dream Points -> Coins (+7500/+25000), Prize Ladder -> Free, Promo -> 150 Gems, Annuity -> Free
+    assert(upgraded_disk_cfg["Common"]["t6yzznzf"]["ymu6w2oo"][0]["ibpss2mq"].get<std::string>().empty());
+    assert(upgraded_disk_cfg["Common"]["t6yzznzf"]["ymu6w2oo"][0]["kv5gh6iz"].get<int32_t>() == 2500);
+    assert(upgraded_disk_cfg["Common"]["ztwfnjja"]["mc24jcrr"]["nnslq5kv"][1]["gy6s3xhz"].get<std::string>().empty());
+    assert(upgraded_disk_cfg["Common"]["ztwfnjja"]["mc24jcrr"]["nnslq5kv"][1]["sk3pxpuf"].get<int32_t>() == 1);
+    assert(upgraded_disk_cfg["Common"]["ztwfnjja"]["mc24jcrr"]["nnslq5kv"][1]["kv5gh6iz"].get<int32_t>() == 7500);
+    assert(upgraded_disk_cfg["Common"]["yy7zqy45"]["stg3uhxx"][0]["5pzc5cvs"][1]["ujdkh3my"].get<std::string>().empty());
+    assert(upgraded_disk_cfg["iOS"]["t7e63n6w"][0]["ibpss2mq"].get<std::string>().empty());
+    assert(upgraded_disk_cfg["iOS"]["t7e63n6w"][0]["fc65vl2o"].get<int32_t>() == 150);
+    // Multi-subpack container left safe
+    assert(upgraded_disk_cfg["iOS"]["t7e63n6w"][1]["ibpss2mq"].get<std::string>() == "dls7_14_credits_iap");
+    assert(upgraded_disk_cfg["iOS"]["wbmq2ktl"][0]["yfa7k7al"].get<bool>() == true);
+    assert(upgraded_disk_cfg["iOS"]["wbmq2ktl"][0]["ibpss2mq"].get<std::string>().empty());
+    // Ads disabled in Config.iOS.dxxrfpaw
+    assert(upgraded_disk_cfg["iOS"]["dxxrfpaw"]["pzbthfe3"].get<bool>() == false);
+    assert(upgraded_disk_cfg["iOS"]["dxxrfpaw"]["notevlwm"].get<bool>() == false);
+    assert(upgraded_disk_cfg["iOS"]["dxxrfpaw"]["rwq55umv"].get<bool>() == false);
+    assert(upgraded_disk_cfg["iOS"]["dxxrfpaw"]["nqduaorb"]["x74yntyn"].get<bool>() == false);
+
+    // First post-init Frontline RPC for existing save MUST push outer `"Config"` once, then omit on subsequent TXs
+    {
+        std::string tx_out;
+        std::string raw1 = eng.HandleFrontlineRawRequest(EncodeClientZobRequest("DAILYOBJECTIVESSET", json::object()), tx_out);
+        json outer1 = json::parse(raw1);
+        assert(outer1.contains("Config") && outer1["Config"].contains("b&z") && outer1["Config"].contains("el"));
+        json live_cfg;
+        assert(DLS27PrDEngine::TryDecodeBzPayload(outer1["Config"], live_cfg));
+        assert(live_cfg["iOS"]["dxxrfpaw"]["pzbthfe3"].get<bool>() == false);
+
+        std::string raw2 = eng.HandleFrontlineRawRequest(EncodeClientZobRequest("DAILYOBJECTIVESSET", json::object()), tx_out);
+        json outer2 = json::parse(raw2);
+        assert(!outer2.contains("Config") && "Config should only be pushed once per session unless CDBv == 0!");
+    }
+    std::printf("[PASS 6/7] dlsconfig.dat 0x4582dbe1u XOR codec, IAP->Coins/Gems & No-Ads live push verified.\n");
+
+    // -------------------------------------------------------------------------
+    // TEST 7: Buying All Special Players (Curated Drop & Boosted Spotlight), Promo Gems, Dream Points, Prize Ladder & Unique Stadiums
+    // -------------------------------------------------------------------------
+    assert(sandbox::dls27::kSeasonPassSpecialCatalogCount == 37);
+
+    // 7a. Buy Curated Drop Special Players (Batistuta 27204, Rivaldo 27094, Tony Adams 25093) with Coins (`CuE` + `Cr: 2500`)
+    for (int32_t sp_pid : {27204, 27094, 25093, 25841, 25842}) {
+        json sp_buy = SendRpcAndDecodeInner(
+            eng,
+            "BUYPLAYER",
+            {{"PID", sp_pid}, {"Cr", 2500}, {"Gm", 0}, {"SpP", false}, {"PlLo", -1}, {"CuE", 1},
+             {"PMd", {{"Prf", {{"CuD", {{"ID", 2}, {"Bought", json::array({sp_pid})}}}}}}}},
+            client_prd);
+        client_prd["Prf"]["PrPs"]["PrPl"] = sp_buy["PrD"]["Prf"]["PrPs"]["PrPl"];
+        assert(sp_buy["Extra"]["PlayerID"].get<int32_t>() == sp_pid);
+        AssertNoDuplicatesAndCleanMarket(client_prd);
+    }
+
+    // 7b. Buy Spotlight Special Player Davor Suker (25096) with `oz7yct7s` [+60..+60] stat boost using Coins!
+    //     Base Suker PSt[0]=789, PSt[6]=899 -> Boosted must equal 849 and 959!
+    json suker_buy = SendRpcAndDecodeInner(
+        eng, "BUYPLAYER", {{"PID", 25096}, {"Cr", 2500}, {"Gm", 0}, {"SpP", true}, {"PlLo", -1}}, client_prd);
+    client_prd["Prf"]["PrPs"]["PrPl"] = suker_buy["PrD"]["Prf"]["PrPs"]["PrPl"];
+    bool verified_suker_boost = false;
+    for (const auto& sl : client_prd["Prf"]["PrPs"]["PrPl"]) {
+        if (sl["PID"].get<int32_t>() == 25096) {
+            assert(sl["PSt"][0].get<int32_t>() == 789 + 60);
+            assert(sl["PSt"][6].get<int32_t>() == 899 + 60);
+            assert(sl["En"].get<int32_t>() == 37500);
+            assert(sl["PPt"].back().get<int32_t>() == 1);
+            verified_suker_boost = true;
+        }
+    }
+    assert(verified_suker_boost);
+    AssertNoDuplicatesAndCleanMarket(client_prd);
+
+    // 7c. Buy Unique Stadium (`STADIUMEDIT` with `USui: 2, STCost: 2500`), Promo Pack (`BUY_PROMO_GEMS`),
+    //     Dream Points (`BUYDREAMPOINTS`), Prize Ladder (`PRIZELADDER_COLLECTPRIZE`), and Annuity (`STARTFREEANNUITY` / `CLAIMANNUITYREWARD`)
+    json ust_resp = SendRpcAndDecodeInner(eng, "STADIUMEDIT", {{"USui", 2}, {"STCost", 2500}}, client_prd);
+    assert(ust_resp["Extra"]["USu"].get<int32_t>() == 2);
+    assert(client_prd["Prf"]["Sta"]["USt"].get<int32_t>() == 2);
+
+    json promo_resp = SendRpcAndDecodeInner(eng, "BUY_PROMO_GEMS", {{"PromoID", 1}}, client_prd);
+    assert(promo_resp["Extra"]["TiU"].get<int32_t>() == 1);
+    assert(!promo_resp["Extra"].contains("RtR"));
+
+    json dp_resp = SendRpcAndDecodeInner(eng, "BUYDREAMPOINTS", {{"ID", 4}, {"DP", 5000}}, client_prd);
+    assert(dp_resp["Extra"].is_object());
+
+    json pl_resp = SendRpcAndDecodeInner(eng, "PRIZELADDER_COLLECTPRIZE", {{"PID", 26842}}, client_prd);
+    client_prd["Prf"]["PrPs"]["PrPl"] = pl_resp["PrD"]["Prf"]["PrPs"]["PrPl"];
+    assert(pl_resp["Extra"]["SecretPlayerInfo"][0]["PID"].get<int32_t>() == 26842);
+    AssertNoDuplicatesAndCleanMarket(client_prd);
+
+    json ann1 = SendRpcAndDecodeInner(eng, "STARTFREEANNUITY", {{"ID", 3}}, client_prd);
+    json ann2 = SendRpcAndDecodeInner(eng, "CLAIMANNUITYREWARD", {{"ID", 3}}, client_prd);
+    assert(ann1["Extra"]["AnID"].get<int32_t>() == 3);
+    assert(ann2["Extra"]["AnID"].get<int32_t>() == 3);
+    std::printf("[PASS 7/7] 37 Special Players (Coins + oz7yct7s boost), Promo Gems, Unique Stadiums, Dream Points, Prize Ladder & Annuity verified.\n");
 
     fs::remove_all(tmp_root);
-    std::printf("=== ALL DLS27 v4.7 C++17 REGRESSION TESTS PASSED ===\n");
+    std::printf("=== ALL DLS27 v4.8 C++17 REGRESSION TESTS PASSED ===\n");
     return 0;
 }

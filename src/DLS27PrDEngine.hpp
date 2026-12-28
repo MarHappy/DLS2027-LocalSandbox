@@ -334,6 +334,281 @@ public:
         return outer;
     }
 
+    static bool EncodeBzContainer(const json& inner_obj, json& out_block) {
+        if (!inner_obj.is_object()) return false;
+        std::string serialized = inner_obj.dump(-1, ' ', false, json::error_handler_t::replace);
+        std::string b64;
+        if (!ZlibCompressToBase64(serialized, b64)) return false;
+        out_block = {
+            {"b&z", std::move(b64)},
+            {"el", static_cast<int32_t>(serialized.size())}
+        };
+        return true;
+    }
+
+    // ==================== Native `SUPPORT:dlsconfig.dat` Codec & IAP->Coins/Gems + No-Ads Transformer ====================
+    // Verified byte-for-byte from DLS v27.040 ARM64 `0x100715e34..0x100715f74` & `0x1009464a8..0x100946588`:
+    //   - `dlsconfig.dat` has NO header: it is `compress2(json_utf8, strlen(json_utf8), level=9)`
+    //     with the first `byte_len / 4` little-endian `uint32_t` words XORed by `0x4582dbe1u`
+    //     (trailing `byte_len % 4` bytes are left un-XORed!).
+
+    static constexpr uint32_t kDlsConfigXorKey = 0x4582dbe1u;
+
+    static bool TryDecodeHostDlsConfigDatBytes(const std::vector<uint8_t>& raw_bytes, json& out_cfg_inner) {
+        if (raw_bytes.size() < 16 || raw_bytes.size() > 8 * 1024 * 1024) return false;
+        std::vector<uint8_t> buf = raw_bytes;
+        const size_t num_words = buf.size() / 4;
+        for (size_t i = 0; i < num_words; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, buf.data() + i * 4, 4);
+            w ^= kDlsConfigXorKey;
+            std::memcpy(buf.data() + i * 4, &w, 4);
+        }
+        std::string plain;
+        if (!ZlibInflateBuffer(buf.data(), buf.size(), plain)) return false;
+        while (!plain.empty() && plain.back() == '\0') {
+            plain.pop_back();
+        }
+        json parsed = json::parse(plain, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object() ||
+            !parsed.contains("Common") || !parsed["Common"].is_object() ||
+            !parsed.contains("iOS") || !parsed["iOS"].is_object()) {
+            return false;
+        }
+        out_cfg_inner = std::move(parsed);
+        return true;
+    }
+
+    static bool TryDecodeHostDlsConfigDatFile(const std::string& file_path, json& out_cfg_inner) {
+        if (file_path.empty()) return false;
+        std::ifstream ifs(file_path, std::ios::in | std::ios::binary);
+        if (!ifs.is_open()) return false;
+        std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)),
+                                  std::istreambuf_iterator<char>());
+        return TryDecodeHostDlsConfigDatBytes(buf, out_cfg_inner);
+    }
+
+    static bool EncodeHostDlsConfigDatBytes(const json& cfg_inner, std::vector<uint8_t>& out_bytes) {
+        if (!cfg_inner.is_object() || !cfg_inner.contains("Common") || !cfg_inner.contains("iOS")) {
+            return false;
+        }
+        std::string plain = cfg_inner.dump(-1, ' ', false, json::error_handler_t::replace);
+        uLongf dest_len = compressBound(static_cast<uLong>(plain.size()));
+        out_bytes.assign(dest_len > 0 ? static_cast<size_t>(dest_len) : 64u, 0);
+        int rc = compress2(reinterpret_cast<Bytef*>(out_bytes.data()),
+                           &dest_len,
+                           reinterpret_cast<const Bytef*>(plain.data()),
+                           static_cast<uLong>(plain.size()),
+                           9);
+        if (rc != Z_OK) {
+            out_bytes.clear();
+            return false;
+        }
+        out_bytes.resize(static_cast<size_t>(dest_len));
+        const size_t num_words = out_bytes.size() / 4;
+        for (size_t i = 0; i < num_words; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, out_bytes.data() + i * 4, 4);
+            w ^= kDlsConfigXorKey;
+            std::memcpy(out_bytes.data() + i * 4, &w, 4);
+        }
+        return true;
+    }
+
+    static bool AtomicWriteHostDlsConfigDatFile(const std::string& file_path, const json& cfg_inner) {
+        if (file_path.empty()) return false;
+        std::vector<uint8_t> encoded;
+        if (!EncodeHostDlsConfigDatBytes(cfg_inner, encoded)) return false;
+
+        // Self-verify lossless round-trip before touching disk
+        json verify_parsed;
+        if (!TryDecodeHostDlsConfigDatBytes(encoded, verify_parsed)) return false;
+
+        const std::string tmp_path = file_path + ".tmp";
+        FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+        if (fp == nullptr) return false;
+        const size_t written = std::fwrite(encoded.data(), 1, encoded.size(), fp);
+        std::fflush(fp);
+        std::fclose(fp);
+        if (written != encoded.size()) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        if (std::rename(tmp_path.c_str(), file_path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    // Verified against DLS v27.040 ARM64 reflections & purchase dispatchers:
+    //   1) `Common.kmi4p3fo.n4bum3oi[*].espdzpv7[*]` (Curated Drop Special Players @ 0x10063fb28..0x10063fbc4):
+    //      `"jrz4lihe": ""` + `"77xyq2au": -2500` (client executes `neg w8, w8` -> +2,500 Coins -> `TX 13: BUYPLAYER`)!
+    //   2) `Common.yjx7i5sv.n4bum3oi[*]` (Spotlight/Event Special Players @ 0x10063fa60):
+    //      `"2cgfph6q": false` + `"ibpss2mq": ""` + `"kv5gh6iz": 2500` (+2,500 Coins -> `TX 13: BUYPLAYER`)!
+    //   3) `Common.t6yzznzf.ymu6w2oo[*]` (Unique Stadiums @ 0x1009eec50 & 0x1006684e0):
+    //      `"ibpss2mq": ""` + `"kv5gh6iz": 2500` (if 0 -> +2,500 Coins -> `TX 18: STADIUMEDIT` with `USui`)!
+    //   4) `Common.ztwfnjja.mc24jcrr.nnslq5kv[*]` (Dream Points Packs @ 0x1009f2e24):
+    //      `"sk3pxpuf": 1` + `"gy6s3xhz": ""` + `"kv5gh6iz": 7500..25000` (Coins -> `TX 111: BUYDREAMPOINTS`)!
+    //   5) `Common.yy7zqy45.stg3uhxx[*].5pzc5cvs[*]` (Prize Ladder Steps):
+    //      `"ujdkh3my": ""` + `"cauwmwmb": 0` (direct in-game claim -> `TX 108: PRIZELADDER_COLLECTPRIZE`)!
+    //   6) `iOS.t7e63n6w[*]` (Top-level Promo Packs @ 0x100a10c9c & 0x10046538c):
+    //      `"ibpss2mq": ""` + `"fc65vl2o": 150` (150 Gems -> `TX 132: BUY_PROMO_GEMS` with `PromoID`)!
+    //   7) `iOS.wbmq2ktl[*]` (Annuity Offers @ 0x100a105a8):
+    //      `"yfa7k7al": true` + `"ibpss2mq": ""` + `"2llkt6ga": 1` + `"cauwmwmb": 0`!
+    //   8) `iOS.dxxrfpaw` (In-Game / Half-Time Interstitial & Banner Ad Config @ 0x100a11fbc):
+    //      `"pzbthfe3": false`, `"notevlwm": false`, `"rwq55umv": false`, `"nqduaorb.x74yntyn": false`!
+    //   CRITICAL: Leaves `iOS.AssetDelivery` and `Common.CCV` 100% untouched!
+    static bool TransformConfigForCoinsGemsAndNoAds(json& cfg_inner) {
+        if (!cfg_inner.is_object()) return false;
+        bool mutated = false;
+
+        if (cfg_inner.contains("Common") && cfg_inner["Common"].is_object()) {
+            auto& common = cfg_inner["Common"];
+
+            // 1. Curated Drop Special Players (`kmi4p3fo`)
+            if (common.contains("kmi4p3fo") && common["kmi4p3fo"].is_object() &&
+                common["kmi4p3fo"].contains("n4bum3oi") && common["kmi4p3fo"]["n4bum3oi"].is_array() &&
+                !common["kmi4p3fo"]["n4bum3oi"].empty()) {
+                auto& drops = common["kmi4p3fo"]["n4bum3oi"];
+                for (auto& drop : drops) {
+                    if (!drop.is_object()) continue;
+                    if (drop.contains("espdzpv7") && drop["espdzpv7"].is_array()) {
+                        for (auto& entry : drop["espdzpv7"]) {
+                            if (!entry.is_object()) continue;
+                            entry["jrz4lihe"] = "";
+                            entry["77xyq2au"] = -2500; // Negated @ 0x10063fbc4 -> +2,500 Coins
+                            entry["cauwmwmb"] = 0;
+                            mutated = true;
+                        }
+                    }
+                }
+                if (drops.back().is_object()) {
+                    drops.back()["shf2e4t5"] = "31/12/2030";
+                    mutated = true;
+                }
+            }
+
+            // 2. Spotlight / Event Special Players (`yjx7i5sv`)
+            if (common.contains("yjx7i5sv") && common["yjx7i5sv"].is_object() &&
+                common["yjx7i5sv"].contains("n4bum3oi") && common["yjx7i5sv"]["n4bum3oi"].is_array()) {
+                for (auto& item : common["yjx7i5sv"]["n4bum3oi"]) {
+                    if (!item.is_object()) continue;
+                    item["2cgfph6q"] = false;
+                    item["ibpss2mq"] = "";
+                    item["cauwmwmb"] = 0;
+                    item["kv5gh6iz"] = 2500; // +2,500 Coins
+                    mutated = true;
+                }
+            }
+
+            // 3. Unique Stadiums (`t6yzznzf.ymu6w2oo`)
+            if (common.contains("t6yzznzf") && common["t6yzznzf"].is_object() &&
+                common["t6yzznzf"].contains("ymu6w2oo") && common["t6yzznzf"]["ymu6w2oo"].is_array()) {
+                for (auto& st : common["t6yzznzf"]["ymu6w2oo"]) {
+                    if (!st.is_object()) continue;
+                    st["ibpss2mq"] = "";
+                    st["cauwmwmb"] = 0;
+                    if (JsonInt32(st, "kv5gh6iz", 0) == 0) {
+                        st["kv5gh6iz"] = 2500; // +2,500 Coins
+                    }
+                    mutated = true;
+                }
+            }
+
+            // 4. Dream Points Packs (`ztwfnjja.mc24jcrr.nnslq5kv`)
+            if (common.contains("ztwfnjja") && common["ztwfnjja"].is_object() &&
+                common["ztwfnjja"].contains("mc24jcrr") && common["ztwfnjja"]["mc24jcrr"].is_object()) {
+                auto& mc = common["ztwfnjja"]["mc24jcrr"];
+                if (mc.contains("nnslq5kv") && mc["nnslq5kv"].is_array()) {
+                    for (auto& dp : mc["nnslq5kv"]) {
+                        if (!dp.is_object()) continue;
+                        if (!JsonStr(dp, "gy6s3xhz", "").empty() || JsonInt32(dp, "kv5gh6iz", 0) == 0) {
+                            int32_t pts = std::max<int32_t>(1000, JsonInt32(dp, "nnslq5kv", 5000));
+                            dp["sk3pxpuf"] = 1;
+                            dp["gy6s3xhz"] = "";
+                            dp["cauwmwmb"] = 0;
+                            if (JsonInt32(dp, "kv5gh6iz", 0) == 0) {
+                                dp["kv5gh6iz"] = std::clamp<int32_t>((pts * 3) / 2, 1500, 25000);
+                            }
+                            mutated = true;
+                        }
+                    }
+                }
+            }
+
+            // 5. Prize Ladder (`yy7zqy45.stg3uhxx[*].5pzc5cvs[*]`)
+            if (common.contains("yy7zqy45") && common["yy7zqy45"].is_object() &&
+                common["yy7zqy45"].contains("stg3uhxx") && common["yy7zqy45"]["stg3uhxx"].is_array()) {
+                for (auto& ladder : common["yy7zqy45"]["stg3uhxx"]) {
+                    if (!ladder.is_object() || !ladder.contains("5pzc5cvs") || !ladder["5pzc5cvs"].is_array()) {
+                        continue;
+                    }
+                    for (auto& step : ladder["5pzc5cvs"]) {
+                        if (!step.is_object()) continue;
+                        step["ujdkh3my"] = "";
+                        step["cauwmwmb"] = 0;
+                        mutated = true;
+                    }
+                }
+            }
+        }
+
+        if (cfg_inner.contains("iOS") && cfg_inner["iOS"].is_object()) {
+            auto& ios = cfg_inner["iOS"];
+            // NOTE: `ios["AssetDelivery"]` is NEVER touched here!
+
+            // 6. Promo Packs (`iOS.t7e63n6w[*]`, skipping multi-subpack containers `p75llmrk`)
+            if (ios.contains("t7e63n6w") && ios["t7e63n6w"].is_array()) {
+                for (auto& promo : ios["t7e63n6w"]) {
+                    if (!promo.is_object()) continue;
+                    const bool has_subpacks =
+                        promo.contains("p75llmrk") && promo["p75llmrk"].is_array() && !promo["p75llmrk"].empty();
+                    if (has_subpacks) continue;
+                    promo["ibpss2mq"] = "";
+                    promo["cauwmwmb"] = 0;
+                    if (JsonInt32(promo, "fc65vl2o", 0) <= 0) {
+                        promo["fc65vl2o"] = 150; // 150 Gems -> `TX 132: BUY_PROMO_GEMS` @ 0x10046538c
+                    }
+                    mutated = true;
+                }
+            }
+
+            // 7. Annuity Offers (`iOS.wbmq2ktl[*]`)
+            if (ios.contains("wbmq2ktl") && ios["wbmq2ktl"].is_array()) {
+                for (auto& ann : ios["wbmq2ktl"]) {
+                    if (!ann.is_object()) continue;
+                    ann["yfa7k7al"] = true;
+                    ann["ibpss2mq"] = "";
+                    ann["2llkt6ga"] = 1;
+                    ann["cauwmwmb"] = 0;
+                    mutated = true;
+                }
+            }
+
+            // 8. In-Game / Half-Time Interstitial & Banner Ad Disabler (`iOS.dxxrfpaw`)
+            if (!ios.contains("dxxrfpaw") || !ios["dxxrfpaw"].is_object()) {
+                ios["dxxrfpaw"] = json::object();
+            }
+            auto& ad = ios["dxxrfpaw"];
+            ad["pzbthfe3"] = false;
+            ad["notevlwm"] = false;
+            ad["rwq55umv"] = false;
+            ad["7fgkxcg4"] = false;
+            ad["nqduaorb"] = {
+                {"x74yntyn", false},
+                {"a34yilot", false},
+                {"psh4mmnh", 0}
+            };
+            ad["65bfsnnv"] = {
+                {"ucfrtowm", 999999}
+            };
+            mutated = true;
+        }
+
+        return mutated;
+    }
+
     // ==================== Lifecycle & Native `RemoteProfile.dat` Takeover ====================
 
     void Initialize(const std::string& sandbox_dir,
@@ -347,8 +622,11 @@ public:
         config_cache_path_    = sandbox_dir + "/captures/config_cache.json";
         has_prd_state_        = false;
         prd_state_            = json::object();
+        pushed_v48_config_this_session_ = false;
+        special_player_boosts_.clear();
 
         LoadCachedConfigLocked();
+        UpgradeExistingHostDlsConfigOnDiskLocked();
         first_client_sync_pending_ = true;
         if (!LoadPrdStateFromDiskLocked()) {
             // Attempt zero-friction takeover from host's existing DOCS:RemoteProfile.dat
@@ -440,15 +718,25 @@ public:
 
             std::lock_guard<std::mutex> lk(mtx_);
 
-            // 1. Cache authentic untouched server `Config` (`b&z` + `el`) whenever present.
-            //    CRITICAL (v4.6): Never overwrite `Config[iOS].AssetDelivery` — preserving official
-            //    `PreCaptainPopup`, `PostCaptainPopup`, `JITWaitGame`, and `JITWaitUnveil` keys prevents
-            //    onboarding state mismatches during `NEWUSER` Captain Selection.
+            // 1. Cache server `Config` (`b&z` + `el`) whenever present, transforming IAP tables to
+            //    Coins/Gems and disabling in-game/half-time ads while leaving `iOS.AssetDelivery` 100% untouched.
             if (outer_resp.contains("Config") && outer_resp["Config"].is_object() &&
                 outer_resp["Config"].contains("b&z") && outer_resp["Config"].contains("el")) {
-                cached_config_block_ = outer_resp["Config"];
-                has_cached_config_   = true;
-                SaveCachedConfigLocked();
+                json cfg_inner;
+                if (TryDecodeBzPayload(outer_resp["Config"], cfg_inner) && IsDecodedConfigClean(cfg_inner)) {
+                    ExtractSpecialPlayerBoostsFromConfigLocked(cfg_inner);
+                    TransformConfigForCoinsGemsAndNoAds(cfg_inner);
+                    json transformed_block;
+                    if (EncodeBzContainer(cfg_inner, transformed_block)) {
+                        cached_config_block_ = std::move(transformed_block);
+                        has_cached_config_   = true;
+                        SaveCachedConfigLocked();
+                    }
+                } else {
+                    cached_config_block_ = outer_resp["Config"];
+                    has_cached_config_   = true;
+                    SaveCachedConfigLocked();
+                }
             }
 
             json inner_resp;
@@ -533,11 +821,18 @@ public:
             resp_prf["DrT"]["KTU"] = prd_state_["Prf"]["DrT"]["KTU"];
             resp_prf["DrT"]["LTU"] = prd_state_["Prf"]["DrT"]["LTU"];
             resp_prf["DrT"]["OfU"] = prd_state_["Prf"]["DrT"]["OfU"];
+            if (prd_state_["Prf"].contains("DrS")) {
+                resp_prf["DrS"] = prd_state_["Prf"]["DrS"];
+            }
             SavePrdStateToDiskLocked();
 
-            const json* cfg_ptr = (outer_resp.contains("Config") && outer_resp["Config"].is_object())
-                                      ? &outer_resp["Config"]
-                                      : nullptr;
+            const json* cfg_ptr = nullptr;
+            if (has_cached_config_ && (outer_resp.contains("Config") || !pushed_v48_config_this_session_)) {
+                cfg_ptr = &cached_config_block_;
+                pushed_v48_config_this_session_ = true;
+            } else if (outer_resp.contains("Config") && outer_resp["Config"].is_object()) {
+                cfg_ptr = &outer_resp["Config"];
+            }
             json rebuilt = EncodeBzResponse(inner_resp, cfg_ptr);
             out_mutated_resp_body = rebuilt.dump(-1, ' ', false, json::error_handler_t::replace);
             return BootstrapInterceptAction::kDeliverMutatedSuccess;
@@ -768,8 +1063,15 @@ public:
                 HandleDailyObjectivesCollectLocked(values, prd_delta, extra);
             } else if (tx_type == "DREAMPOINTSBOOST_BUY") {
                 extra["PBL"] = JsonInt32(values, "Lev", 2);
+            } else if (tx_type == "BUYDREAMPOINTS") {
+                HandleBuyDreamPointsLocked(values, prd_delta, extra);
+            } else if (tx_type == "PRIZELADDER_COLLECTPRIZE" ||
+                       tx_type == "PRIZELADDER_STARTLADDER" ||
+                       tx_type == "PRIZELADDER_ENDLADDER" ||
+                       tx_type == "PRIZELADDER_BUYPROGRESS") {
+                HandlePrizeLadderActionLocked(tx_type, values, prd_delta, extra);
             } else if (tx_type == "CLAIMANNUITYREWARD" || tx_type == "STARTFREEANNUITY") {
-                extra["AnID"] = JsonInt32(values, "ID", 1);
+                extra["AnID"] = std::max<int32_t>(1, JsonInt32(values, "ID", 1));
             } else if (tx_type == "EXCHANGE_AGENTS") {
                 extra["SpecialPlayerReplacementCommonCoaches"] = 1;
             } else if (tx_type == "IAP_UPDATESTOREDIAP" || tx_type == "IAP_VERIFY" ||
@@ -830,15 +1132,27 @@ public:
                     prd_delta["Prf"]["DrT"]["KTU"] = prd_state_["Prf"]["DrT"]["KTU"];
                     prd_delta["Prf"]["DrT"]["LTU"] = prd_state_["Prf"]["DrT"]["LTU"];
                     prd_delta["Prf"]["DrT"]["OfU"] = prd_state_["Prf"]["DrT"]["OfU"];
+                    if (prd_state_["Prf"].contains("DrS")) {
+                        prd_delta["Prf"]["DrS"] = prd_state_["Prf"]["DrS"];
+                    }
                 }
                 inner_resp["PrD"] = std::move(prd_delta);
             }
             inner_resp["Extra"] = std::move(extra);
 
-            // Attach cached `Config` if client requested cold config (`CDBv == 0`)
+            // Attach transformed `Config` on cold config request (`CDBv == 0`) OR once per session
+            // for existing initialized clubs so Coins/Gems Special Players & No-Ads activate live.
             const json* cfg_ptr = nullptr;
-            if ((JsonInt64(values, "CDBv", 270100LL) == 0 || tx_type == "NEWUSER") && has_cached_config_) {
-                cfg_ptr = &cached_config_block_;
+            if (has_cached_config_) {
+                if (JsonInt64(values, "CDBv", 270100LL) == 0 || tx_type == "NEWUSER") {
+                    cfg_ptr = &cached_config_block_;
+                    if (career_initialized && tx_type != "NEWUSER") {
+                        pushed_v48_config_this_session_ = true;
+                    }
+                } else if (career_initialized && !pushed_v48_config_this_session_) {
+                    cfg_ptr = &cached_config_block_;
+                    pushed_v48_config_this_session_ = true;
+                }
             }
 
             json outer_resp = EncodeBzResponse(inner_resp, cfg_ptr);
@@ -1388,6 +1702,24 @@ private:
         if (cur_pla < min_pla) {
             gms0["Pla"] = min_pla;
         }
+
+        // 6. Prf.DrS: Convert any IAP-only Dream Points slots to Coins/Gems (`"IAP": ""`, `"DPC": 7500` if 0)
+        if (prf.contains("DrS")) {
+            if (prf["DrS"].is_array()) {
+                for (auto& d : prf["DrS"]) {
+                    if (!d.is_object()) continue;
+                    d["IAP"] = "";
+                    if (JsonInt32(d, "DPC", 0) == 0) {
+                        d["DPC"] = 7500;
+                    }
+                }
+            } else if (prf["DrS"].is_object()) {
+                prf["DrS"]["IAP"] = "";
+                if (JsonInt32(prf["DrS"], "DPC", 0) == 0) {
+                    prf["DrS"]["DPC"] = 7500;
+                }
+            }
+        }
     }
 
     int32_t ResolveLatestConfigSeasonIdLocked(int32_t fallback_sid = 225) const {
@@ -1397,12 +1729,93 @@ private:
         return (fallback_sid > 0) ? fallback_sid : 225;
     }
 
-    // Parses cached `Config` (`b&z`) once to cache active Season Pass `SID` (`t4fwd3de`)
-    // and any tier special-player PID (`l3mvbdjt`) rewards across seasons.
+    void ExtractSpecialPlayerBoostsFromConfigLocked(const json& cfg_inner) {
+        if (!cfg_inner.is_object() || !cfg_inner.contains("Common") || !cfg_inner["Common"].is_object()) {
+            return;
+        }
+        const auto& common = cfg_inner["Common"];
+        auto ingest_entry = [this](const json& item) {
+            if (!item.is_object()) return;
+            const int32_t pid = JsonInt32(item, "5onxnaf2", 0);
+            if (pid <= 0 || !item.contains("oz7yct7s") || !item["oz7yct7s"].is_array() ||
+                item["oz7yct7s"].size() < 10) {
+                return;
+            }
+            std::array<int32_t, 10> boost{};
+            bool has_positive = false;
+            for (size_t k = 0; k < 10; ++k) {
+                boost[k] = std::clamp<int32_t>(ElemInt32(item["oz7yct7s"][k], 0), 0, 300);
+                if (boost[k] > 0) has_positive = true;
+            }
+            if (!has_positive) return;
+            auto it = special_player_boosts_.find(pid);
+            if (it == special_player_boosts_.end()) {
+                special_player_boosts_[pid] = boost;
+            } else {
+                for (size_t k = 0; k < 10; ++k) {
+                    it->second[k] = std::max(it->second[k], boost[k]);
+                }
+            }
+        };
+
+        if (common.contains("yjx7i5sv") && common["yjx7i5sv"].is_object() &&
+            common["yjx7i5sv"].contains("n4bum3oi") && common["yjx7i5sv"]["n4bum3oi"].is_array()) {
+            for (const auto& item : common["yjx7i5sv"]["n4bum3oi"]) {
+                ingest_entry(item);
+            }
+        }
+        if (common.contains("kmi4p3fo") && common["kmi4p3fo"].is_object() &&
+            common["kmi4p3fo"].contains("n4bum3oi") && common["kmi4p3fo"]["n4bum3oi"].is_array()) {
+            for (const auto& drop : common["kmi4p3fo"]["n4bum3oi"]) {
+                if (drop.is_object() && drop.contains("espdzpv7") && drop["espdzpv7"].is_array()) {
+                    for (const auto& entry : drop["espdzpv7"]) {
+                        ingest_entry(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    // Applies `oz7yct7s[10]` Special Player stat boosts idempotently relative to `players.dat` base stats,
+    // matching the client's `0x10063f84c..0x10063f998` Special Player preview calculation (`cap = 1000`).
+    void ApplySpecialPlayerStatBoostIfAnyLocked(int32_t pid) {
+        if (pid <= 0) return;
+        auto it = special_player_boosts_.find(pid);
+        if (it == special_player_boosts_.end()) return;
+        const AuthenticPlayerEntry* star = FindCatalogStar(pid);
+        if (star == nullptr) return;
+
+        auto& prpl = EnsurePrPlArrayLocked();
+        for (auto& slot : prpl) {
+            if (!slot.is_object() || JsonInt32(slot, "PID", -1) != pid) continue;
+            if (!slot.contains("PSt") || !slot["PSt"].is_array() || slot["PSt"].size() < 10) break;
+            int32_t boost_sum = 0;
+            int32_t boost_cnt = 0;
+            const bool is_gk = (star->pfp == 0);
+            for (size_t k = 0; k < 10; ++k) {
+                const int32_t target_val = std::clamp<int32_t>(star->pst[k] + it->second[k], 10, 1000);
+                const int32_t cur_val    = ElemInt32(slot["PSt"][k], star->pst[k]);
+                slot["PSt"][k]           = std::max(cur_val, target_val);
+                if ((is_gk && k >= 8) || (!is_gk && k < 8)) {
+                    boost_sum += (target_val - star->pst[k]);
+                    ++boost_cnt;
+                }
+            }
+            if (boost_cnt > 0 && boost_sum > 0) {
+                const int32_t boosted_ira = std::min<int32_t>(9900, star->ira + (boost_sum / boost_cnt));
+                slot["IRa"] = std::max(JsonInt32(slot, "IRa", star->ira), boosted_ira);
+            }
+            break;
+        }
+    }
+
+    // Parses cached `Config` (`b&z`) once to cache active Season Pass `SID` (`t4fwd3de`),
+    // tier special-player PID (`l3mvbdjt`) rewards, and `oz7yct7s[10]` Special Player stat boosts.
     void ParseSeasonPassMetadataFromCachedConfigLocked() {
         if (!has_cached_config_) return;
         json cfg_inner;
         if (!TryDecodeBzPayload(cached_config_block_, cfg_inner)) return;
+        ExtractSpecialPlayerBoostsFromConfigLocked(cfg_inner);
         if (!cfg_inner.contains("Common") || !cfg_inner["Common"].is_object()) return;
         const auto& common = cfg_inner["Common"];
         if (!common.contains("nlsvbotd") || !common["nlsvbotd"].is_object()) return;
@@ -2564,9 +2977,10 @@ private:
             pid = picks.empty() ? 14756 : picks[0]->pid;
         }
 
-        // Sign into single deduplicated `PrPl` slot (`En = 37500`, `Sig = true`, `PPt = [1]`)
-        // and register once in `DrT.Man.LU` & `DSPls.DSPl`.
+        // Sign into single deduplicated `PrPl` slot (`En = 37500`, `Sig = true`, `PPt = [1]`),
+        // apply any `oz7yct7s[10]` Special Player stat boost, and register once in `DrT.Man.LU` & `DSPls.DSPl`.
         FindOrUpsertPrPlSlotLocked(pid, true);
+        ApplySpecialPlayerStatBoostIfAnyLocked(pid);
         RegisterPlayerInSquadTrackingLocked(pid);
 
         // 1. Remove bought player from `Prf.PrEM.ScPl` (authentic Scout path @ CRemoteProfile+0xbc70)
@@ -2680,6 +3094,15 @@ private:
         prd_delta["Prf"]["DSPls"]      = prf["DSPls"];
         prd_delta["Prf"]["TrMP"]       = prf["TrMP"];
         prd_delta["Prf"]["PrEM"]       = prf["PrEM"];
+        if (values.is_object() && values.contains("PMd") && values["PMd"].is_object() &&
+            values["PMd"].contains("Prf") && values["PMd"]["Prf"].is_object()) {
+            const auto& pmd_prf = values["PMd"]["Prf"];
+            for (const char* sp_key : {"CuD", "SpP", "EvP"}) {
+                if (pmd_prf.contains(sp_key) && prf.contains(sp_key)) {
+                    prd_delta["Prf"][sp_key] = prf[sp_key];
+                }
+            }
+        }
 
         // Satisfies BOTH `0x100719e60` (`TX == 13 BUYPLAYER` / `TX == 177 CHOOSEOFFEREDPLAYER` single keys)
         // AND `0x10071b878` (`TX == 45 BUYDEVELOPEDPLAYER` unchecked `NumPlayers`/`PlayerIDs`/`TeamIDs`)!
@@ -3717,15 +4140,71 @@ private:
         };
     }
 
+    void HandleBuyDreamPointsLocked(const json& values, json& prd_delta, json& extra) {
+        auto& prf = prd_state_["Prf"];
+        const int32_t req_id = JsonInt32(values, "ID", JsonInt32(values, "DrSID", 0));
+        if (prf.contains("DrS")) {
+            if (prf["DrS"].is_array()) {
+                for (auto& d : prf["DrS"]) {
+                    if (!d.is_object()) continue;
+                    d["IAP"] = "";
+                    if (JsonInt32(d, "DPC", 0) == 0) d["DPC"] = 7500;
+                    if (req_id > 0 && JsonInt32(d, "ID", -1) == req_id) {
+                        d["DPu"] = true;
+                    }
+                }
+            } else if (prf["DrS"].is_object()) {
+                prf["DrS"]["IAP"] = "";
+                if (JsonInt32(prf["DrS"], "DPC", 0) == 0) prf["DrS"]["DPC"] = 7500;
+                prf["DrS"]["DPu"] = true;
+                prf["DrS"]["DP"]  = JsonInt32(prf["DrS"], "DP", 0) + std::max<int32_t>(1000, JsonInt32(values, "DP", 5000));
+            }
+            prd_delta["Prf"]["DrS"] = prf["DrS"];
+        }
+        if (prf.contains("SpP") && prf["SpP"].is_object()) {
+            prd_delta["Prf"]["SpP"] = prf["SpP"];
+        }
+        extra = json::object();
+    }
+
+    void HandlePrizeLadderActionLocked(const std::string& tx_type,
+                                       const json& values,
+                                       json& prd_delta,
+                                       json& extra) {
+        auto& prf = prd_state_["Prf"];
+        if (tx_type == "PRIZELADDER_COLLECTPRIZE") {
+            const int32_t reward_pid = JsonInt32(values, "PID", 0);
+            if (reward_pid > 0) {
+                FindOrUpsertPrPlSlotLocked(reward_pid, true);
+                ApplySpecialPlayerStatBoostIfAnyLocked(reward_pid);
+                RegisterPlayerInSquadTrackingLocked(reward_pid);
+                SanitizeSquadAndMarketStateLocked(true);
+                prd_delta["Prf"]["DrT"]["Man"] = prf["DrT"]["Man"];
+                prd_delta["Prf"]["PrPs"]       = prf["PrPs"];
+                prd_delta["Prf"]["DSPls"]      = prf["DSPls"];
+                prd_delta["Prf"]["TrMP"]       = prf["TrMP"];
+                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", 1}}});
+                extra["CNw"]                   = 1;
+            }
+        }
+        if (prf.contains("PzL")) {
+            prd_delta["Prf"]["PzL"] = prf["PzL"];
+        }
+    }
+
     void HandleStoreIapLocked(const std::string& tx_type, const json& values, json& extra) {
         if (tx_type == "IAP_VERIFY" || tx_type == "BUY_PROMO_GEMS" || tx_type == "CURRENCY_CONVERT") {
             prd_state_["Prf"]["Cur"]["Cr"] = std::max<int64_t>(
                 JsonInt64(prd_state_["Prf"]["Cur"], "Cr", kFullCoinsTarget) + 250000LL, kFullCoinsTarget);
             prd_state_["Prf"]["Cur"]["Gm"] = std::max<int64_t>(
                 JsonInt64(prd_state_["Prf"]["Cur"], "Gm", kFullGemsTarget) + 5000LL, kFullGemsTarget);
-            extra["RtR"] = true;
+            if (tx_type == "BUY_PROMO_GEMS") {
+                const int32_t promo_id = JsonInt32(values, "PromoID", 0);
+                if (promo_id > 0) {
+                    extra["TiU"] = promo_id;
+                }
+            }
         }
-        (void)values;
     }
 
     // Emergency non-null `Extra` builder so even if an exception ever escaped into `catch (...)`,
@@ -3799,6 +4278,16 @@ private:
                     {"Reward2", 0}, {"RewardType2", 0}, {"RewardLevel2", 0}
                 };
             }
+            if (tx_type == "CLAIMANNUITYREWARD" || tx_type == "STARTFREEANNUITY") {
+                return {{"AnID", std::max<int32_t>(1, JsonInt32(values, "ID", 1))}};
+            }
+            if (tx_type == "DREAMPOINTSBOOST_BUY") {
+                return {{"PBL", JsonInt32(values, "Lev", 2)}};
+            }
+            if (tx_type == "BUY_PROMO_GEMS") {
+                int32_t promo_id = JsonInt32(values, "PromoID", 0);
+                return (promo_id > 0) ? json{{"TiU", promo_id}} : json::object();
+            }
         } catch (...) {
         }
         return json::object();
@@ -3864,16 +4353,10 @@ private:
         }
     }
 
-    // Validates whether a cached `Config` block retains official iOS `AssetDelivery` onboarding keys
+    // Validates whether a decoded `Config` JSON retains official iOS `AssetDelivery` onboarding keys
     // (discarding any legacy v4.3 cache that stripped `JITWaitUnveil` / `PreCaptainPopup`).
-    static bool IsCachedConfigBlockClean(const json& cfg_block) {
-        if (!cfg_block.is_object() || !cfg_block.contains("b&z") || !cfg_block.contains("el")) {
-            return false;
-        }
-        json cfg_inner;
-        if (!TryDecodeBzPayload(cfg_block, cfg_inner) || !cfg_inner.is_object()) {
-            return false;
-        }
+    static bool IsDecodedConfigClean(const json& cfg_inner) {
+        if (!cfg_inner.is_object()) return false;
         if (cfg_inner.contains("iOS") && cfg_inner["iOS"].is_object() &&
             cfg_inner["iOS"].contains("AssetDelivery") && cfg_inner["iOS"]["AssetDelivery"].is_object()) {
             const auto& ad = cfg_inner["iOS"]["AssetDelivery"];
@@ -3884,6 +4367,17 @@ private:
         return true;
     }
 
+    static bool IsCachedConfigBlockClean(const json& cfg_block) {
+        if (!cfg_block.is_object() || !cfg_block.contains("b&z") || !cfg_block.contains("el")) {
+            return false;
+        }
+        json cfg_inner;
+        if (!TryDecodeBzPayload(cfg_block, cfg_inner)) {
+            return false;
+        }
+        return IsDecodedConfigClean(cfg_inner);
+    }
+
     void LoadCachedConfigLocked() {
         if (config_cache_path_.empty()) return;
         std::ifstream ifs(config_cache_path_, std::ios::in | std::ios::binary);
@@ -3891,10 +4385,41 @@ private:
         std::ostringstream oss;
         oss << ifs.rdbuf();
         json parsed = json::parse(oss.str(), nullptr, false);
-        if (!parsed.is_discarded() && IsCachedConfigBlockClean(parsed)) {
-            cached_config_block_ = std::move(parsed);
-            has_cached_config_   = true;
-            ParseSeasonPassMetadataFromCachedConfigLocked();
+        if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("b&z") && parsed.contains("el")) {
+            json cfg_inner;
+            if (TryDecodeBzPayload(parsed, cfg_inner) && IsDecodedConfigClean(cfg_inner)) {
+                ExtractSpecialPlayerBoostsFromConfigLocked(cfg_inner);
+                TransformConfigForCoinsGemsAndNoAds(cfg_inner);
+                json upgraded_block;
+                if (EncodeBzContainer(cfg_inner, upgraded_block)) {
+                    cached_config_block_ = std::move(upgraded_block);
+                    has_cached_config_   = true;
+                    ParseSeasonPassMetadataFromCachedConfigLocked();
+                }
+            }
+        }
+    }
+
+    // Upgrades an already-existing `Library/Application Support/dlsconfig.dat` in-place before `main()`
+    // so existing clubs upgrading from v4.7 immediately boot with Coins/Gems Special Players & No Ads,
+    // while never pre-creating `dlsconfig.dat` on a fresh cold install.
+    void UpgradeExistingHostDlsConfigOnDiskLocked() {
+        if (host_app_support_dir_.empty()) return;
+        const std::string host_cfg_path = host_app_support_dir_ + "/dlsconfig.dat";
+        json host_cfg;
+        if (!TryDecodeHostDlsConfigDatFile(host_cfg_path, host_cfg) || !IsDecodedConfigClean(host_cfg)) {
+            return;
+        }
+        ExtractSpecialPlayerBoostsFromConfigLocked(host_cfg);
+        TransformConfigForCoinsGemsAndNoAds(host_cfg);
+        AtomicWriteHostDlsConfigDatFile(host_cfg_path, host_cfg);
+        if (!has_cached_config_) {
+            json block;
+            if (EncodeBzContainer(host_cfg, block)) {
+                cached_config_block_ = std::move(block);
+                has_cached_config_   = true;
+                SaveCachedConfigLocked();
+            }
         }
     }
 
@@ -4031,6 +4556,8 @@ private:
     json cached_config_block_;
     int32_t cached_sp_latest_sid_{225};
     json cached_sp_seasons_;
+    std::map<int32_t, std::array<int32_t, 10>> special_player_boosts_;
+    bool pushed_v48_config_this_session_{false};
 
     bool pending_full_prd_sync_{false};
     bool pending_qa_max_squad_{false};

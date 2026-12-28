@@ -1,5 +1,5 @@
 // SandboxAssetDelivery.h
-// Native-Safe DLS 2027 v27.040 Extra Resource / AssetPack ODR Streaming Engine (v4.7):
+// Native-Safe DLS 2027 v27.040 Extra Resource / AssetPack ODR Streaming Engine (v4.8):
 //   - Cleans up any legacy `SUPPORT:AssetPack_Config.dat` override pre-main so `FTTAssetDelivery::Init`
 //     always uses iOS-native `CFTTAssetPack_iPhone` (eliminating `CFTTAssetPack_HTTP` multi-pack RAM
 //     spikes and VFS race crashes on first cold-boot `NEWUSER` Captain Selection).

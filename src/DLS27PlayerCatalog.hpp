@@ -223,15 +223,60 @@ inline constexpr AuthenticPlayerEntry kAuthenticStarCatalog[] = {
 
 inline constexpr size_t kAuthenticStarCatalogCount = sizeof(kAuthenticStarCatalog) / sizeof(kAuthenticStarCatalog[0]);
 
-// Authentic Season Pass / Kick-Off Stars POTW special cards extracted from players.dat (dbv=270100)
+// Authentic Special Players / Legends / Champions / POTW cards extracted from players.dat (dbv=270100)
+// Covers all 37 Special Player PIDs referenced across Curated Drops (kmi4p3fo), Spotlight Events (yjx7i5sv),
+// Season Pass (nlsvbotd), and Prize Ladder (yy7zqy45).
 // Kept separate from kAuthenticStarCatalog so standard Transfer Market draws only regular club stars.
 inline constexpr AuthenticPlayerEntry kSeasonPassSpecialCatalog[] = {
-    {29402, 8982, 300, 19, 11, 11, {710, 901, 870, 890, 880, 890, 930, 540, 140, 146}, "Raphael Belloli"},
-    {29403, 8730, 300, 18, 8, 10, {699, 929, 769, 789, 859, 949, 839, 739, 146, 148}, "Bruno Fernandes"},
+    {24595, 8776, 300, 19,  9,  0, {900, 858, 848, 821, 857, 790, 925, 439, 150, 195}, "Gabriel Batistuta"},
+    {24596, 8482, 300,  8, 10,  0, {820, 911, 820, 830, 810, 830, 820, 850, 161, 166}, "Lothar Matthäus"},
+    {24597, 8260, 300, 18,  8,  0, {800, 690, 750, 800, 890, 820, 820, 500, 147, 126}, "Paul Gascoigne"},
+    {24598, 8600, 300, 18, 19,  0, {740, 830, 840, 840, 920, 850, 850, 530, 147, 151}, "Paul Gascoigne"},
+    {25089, 8560, 300, 11, 11,  0, {840, 910, 760, 750, 800, 830, 750, 900, 180, 216}, "Graeme Souness"},
+    {25090, 8440, 300,  8, 17,  0, {840, 900, 800, 770, 810, 830, 700, 840, 206, 210}, "Emmanuel Petit"},
+    {25092, 8370, 300, 22, 10,  0, {819, 809, 759, 749, 909, 829, 819, 499, 175, 140}, "Dennis Bergkamp"},
+    {25093, 8570, 300,  5,  6,  0, {939, 859, 779, 723, 749, 779, 589, 929, 257, 161}, "Tony Adams"},
+    {25094, 8734, 300, 19, 25,  0, {665, 842, 859, 908, 917, 841, 840, 502, 149, 167}, "Gianfranco Zola"},
+    {25095, 8500, 300, 19,  9,  0, {860, 829, 850, 830, 840, 730, 870, 440, 150, 192}, "Hernán Crespo"},
+    {25096, 8510, 300, 19,  9,  0, {789, 839, 829, 829, 859, 769, 899, 446, 138, 197}, "Davor Šuker"},
+    {25097, 8400, 300,  0,  1,  0, {660, 671, 700, 670, 600, 610, 470, 560, 820, 790}, "Walter Zenga"},
+    {25098, 8340, 300, 16,  6,  0, {670, 900, 800, 830, 820, 820, 800, 700, 240, 213}, "Gaizka Mendieta"},
+    {25099, 8624, 300,  3,  3,  0, {930, 829, 829, 759, 800, 804, 579, 920, 250, 208}, "Giorgio Chiellini"},
+    {25100, 8542, 300, 22, 10,  0, {830, 830, 800, 800, 921, 840, 850, 519, 219, 157}, "Dennis Bergkamp"},
+    {25841, 9394, 300, 19, 10,  9, {649, 819, 909, 939, 970, 909, 970, 419, 186, 152}, "Lionel Messi"},
+    {25842, 9080, 300, 20,  7,  0, {850, 860, 890, 890, 920, 870, 970, 410, 215, 182}, "Cristiano Ronaldo"},
+    {26836, 8716, 300,  5,  8,  0, {949, 869, 819, 750, 801, 800, 530, 920, 270, 270}, "Marcel Desailly"},
+    {26837, 8830, 300, 19, 17,  0, {909, 839, 869, 829, 859, 749, 939, 339, 271, 270}, "David Trezeguet"},
+    {26839, 8580, 300, 17,  7,  0, {770, 830, 840, 860, 890, 870, 800, 500, 270, 270}, "Robert Pires"},
+    {26840, 8312, 300, 18, 10,  0, {769, 820, 709, 839, 869, 859, 760, 679, 270, 270}, "Carlos Valderrama"},
+    {26842, 8790, 300,  5,  5,  0, {899, 889, 819, 829, 809, 809, 539, 959, 270, 270}, "Fabio Cannavaro"},
+    {26843, 8620, 300, 18, 10,  0, {830, 790, 830, 820, 910, 870, 870, 490, 270, 270}, "Rivaldo Vitor Borba Ferreira"},
+    {27094, 8800, 300, 20, 11,  0, {820, 840, 860, 840, 920, 880, 900, 420, 270, 270}, "Rivaldo Vitor Borba Ferreira"},
+    {27095, 8676, 300, 19, 10,  0, {869, 840, 859, 840, 840, 750, 930, 370, 270, 271}, "Hernán Crespo"},
+    {27127, 8590, 300, 19, 19, 10, {719, 839, 839, 859, 869, 829, 889, 529, 121, 144}, "Julián Alvarez"},
+    {27136, 9262, 300, 21, 10,  6, {640, 821, 910, 942, 939, 920, 920, 460, 140, 142}, "Ousmane Dembélé"},
+    {27137, 9220, 300, 19, 10, 10, {750, 850, 950, 950, 910, 810, 950, 320, 169, 130}, "Kylian Mbappé"},
+    {27191, 8820, 300, 20, 11, 11, {710, 860, 860, 870, 890, 890, 900, 500, 140, 146}, "Raphael Belloli"},
+    {27199, 9118, 300, 19,  9, 11, {920, 870, 780, 750, 900, 900, 969, 530, 169, 190}, "Harry Kane"},
+    {27201, 8520, 300, 18, 10,  0, {810, 910, 810, 810, 820, 840, 850, 840, 162, 165}, "Lothar Matthäus"},
+    {27202, 8620, 300, 19, 10,  0, {830, 830, 810, 810, 920, 830, 900, 460, 219, 157}, "Dennis Bergkamp"},
+    {27204, 8744, 300, 19, 18,  0, {900, 830, 830, 820, 879, 785, 933, 410, 151, 196}, "Gabriel Batistuta"},
+    {28356, 8440, 300, 19,  9, 10, {800, 801, 830, 830, 860, 830, 870, 290, 122, 121}, "João Pedro"},
     {29315, 8542, 300, 18, 10, 12, {710, 851, 820, 800, 880, 860, 860, 570, 182, 139}, "Nico Paz"},
+    {29402, 8982, 300, 19, 11, 11, {710, 901, 870, 890, 880, 890, 930, 540, 140, 146}, "Raphael Belloli"},
+    {29403, 8730, 300, 18,  8, 10, {699, 929, 769, 789, 859, 949, 839, 739, 146, 148}, "Bruno Fernandes"},
 };
 
 inline constexpr size_t kSeasonPassSpecialCatalogCount = sizeof(kSeasonPassSpecialCatalog) / sizeof(kSeasonPassSpecialCatalog[0]);
+
+inline bool IsSpecialCatalogPlayer(int32_t pid) noexcept {
+    for (size_t i = 0; i < kSeasonPassSpecialCatalogCount; ++i) {
+        if (kSeasonPassSpecialCatalog[i].pid == pid) {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace dls27
 } // namespace sandbox

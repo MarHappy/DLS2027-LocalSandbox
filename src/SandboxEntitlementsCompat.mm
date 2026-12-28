@@ -9,6 +9,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -207,6 +208,60 @@ static void hooked_GKLocalPlayer_setAuthenticateHandler(id selfObj, SEL _cmd, vo
     });
 }
 
+// ==================== 5. AdMobProtocol In-Game / Half-Time / Banner Ad Suppressor ====================
+// Verified from DLS v27.040 ARM64 objc_class AdMobProtocol @ 0x1020b19d0 (ro @ 0x101fc62c0):
+//   - -[StartPreloadingInterstitial] / -[StopPreloadingInterstitial] / -[PlayInterstitial] : 'v16@0:8'
+//   - -[IsInterstitialAvailable] / -[IsInterstitialDisplayed] / -[GetBannerLoaded]         : 'B16@0:8'
+//   - -[GetBannerHeight]                                                                   : 'f16@0:8' (float!)
+//   - -[LoadBannerAd]                                                                      : 'v16@0:8'
+//   - -[addBannerViewToView:]                                                              : 'v24@0:8@16'
+// Rewarded video methods (StartPreloadingRewarded / IsRewardedAvailable / PlayVideo:) are intentionally
+// left native so optional rewarded actions remain safe.
+
+Class g_admobCls = Nil;
+std::atomic<uint32_t> g_admobSkipLogCount{0};
+
+static void hooked_AdMob_StartPreloadingInterstitial(id selfObj, __unused SEL _cmd) {
+    if (selfObj != nil && g_admobCls != Nil) {
+        SetBoolIvar(selfObj, g_admobCls, "m_bInterstitialEnabled", NO);
+        SetBoolIvar(selfObj, g_admobCls, "m_bStartedPreloadingInterstitial", NO);
+        SetBoolIvar(selfObj, g_admobCls, "m_bInterstitialDisplayed", NO);
+    }
+}
+
+static void hooked_AdMob_StopPreloadingInterstitial(id selfObj, __unused SEL _cmd) {
+    if (selfObj != nil && g_admobCls != Nil) {
+        SetBoolIvar(selfObj, g_admobCls, "m_bStartedPreloadingInterstitial", NO);
+        SetBoolIvar(selfObj, g_admobCls, "m_bInterstitialDisplayed", NO);
+    }
+}
+
+static void hooked_AdMob_PlayInterstitial(id selfObj, __unused SEL _cmd) {
+    if (selfObj != nil && g_admobCls != Nil) {
+        SetBoolIvar(selfObj, g_admobCls, "m_bInterstitialEnabled", NO);
+        SetBoolIvar(selfObj, g_admobCls, "m_bInterstitialDisplayed", NO);
+    }
+    if (g_admobSkipLogCount.fetch_add(1, std::memory_order_relaxed) < 5u) {
+        sandbox::server::BootTraceLogger::Instance().Log("AdMob", "PlayInterstitial -> suppressed (0ms skip)");
+    }
+}
+
+static float hooked_AdMob_GetBannerHeight(__unused id selfObj, __unused SEL _cmd) {
+    return 0.0f;
+}
+
+static void hooked_AdMob_LoadBannerAd(id selfObj, __unused SEL _cmd) {
+    if (selfObj != nil && g_admobCls != Nil) {
+        SetBoolIvar(selfObj, g_admobCls, "m_bBannerEnabled", NO);
+    }
+}
+
+static void hooked_AdMob_addBannerViewToView(id selfObj, __unused SEL _cmd, __unused id targetView) {
+    if (selfObj != nil && g_admobCls != Nil) {
+        SetBoolIvar(selfObj, g_admobCls, "m_bBannerEnabled", NO);
+    }
+}
+
 // ==================== 6. NSBundleResourceRequest (ODR) 4-CDN Streaming Bridge ====================
 
 static void hooked_ODR_conditionallyBegin(NSBundleResourceRequest* selfObj, __unused SEL _cmd, void (^cb)(BOOL)) {
@@ -275,6 +330,20 @@ static void InstallHostAndSwiftClassHooksOnce(void) {
             IMP prevGK = nullptr;
             SwizzleInstanceMethod(gkCls, "setAuthenticateHandler:", reinterpret_cast<IMP>(&hooked_GKLocalPlayer_setAuthenticateHandler), &prevGK);
             g_orig_GKSetAuth = reinterpret_cast<GKSetAuthHandlerIMP>(prevGK);
+        }
+
+        g_admobCls = objc_getClass("AdMobProtocol");
+        if (g_admobCls != Nil) {
+            SwizzleInstanceMethod(g_admobCls, "StartPreloadingInterstitial", reinterpret_cast<IMP>(&hooked_AdMob_StartPreloadingInterstitial), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "StopPreloadingInterstitial", reinterpret_cast<IMP>(&hooked_AdMob_StopPreloadingInterstitial), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "PlayInterstitial", reinterpret_cast<IMP>(&hooked_AdMob_PlayInterstitial), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "IsInterstitialAvailable", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "IsInterstitialDisplayed", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "GetBannerHeight", reinterpret_cast<IMP>(&hooked_AdMob_GetBannerHeight), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "GetBannerLoaded", reinterpret_cast<IMP>(&hooked_ReturnNO), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "LoadBannerAd", reinterpret_cast<IMP>(&hooked_AdMob_LoadBannerAd), nullptr);
+            SwizzleInstanceMethod(g_admobCls, "addBannerViewToView:", reinterpret_cast<IMP>(&hooked_AdMob_addBannerViewToView), nullptr);
+            trace.Log("Compat", "Hooked AdMobProtocol (in-game/half-time interstitials & banners disabled)");
         }
         trace.Log("Compat", "All host & Swift entitlement hooks active");
     });

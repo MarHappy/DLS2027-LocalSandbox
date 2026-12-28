@@ -417,7 +417,7 @@ public:
         EnsureConfigVersionAndSeeded(config_path_,
                                      bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/sandbox_config.json"),
                                      DefaultSandboxConfigJson(),
-                                     "2027.4.7");
+                                     "2027.4.8");
         EnsureFileSeeded(custom_preset_path_,
                          bundle_presets_dir.empty() ? "" : (bundle_presets_dir + "/custom_career_preset.json"),
                          DefaultCareerPresetJson());
@@ -1024,7 +1024,7 @@ private:
 
     static std::string DefaultSandboxConfigJson() {
         json j = {
-            {"config_version", "2027.4.7"},
+            {"config_version", "2027.4.8"},
             {"sandbox_enabled", true},
             {"sandbox_mode", "smart_auto"},
             {"network_interception", {
@@ -2146,7 +2146,7 @@ private:
             auto pkt = SandboxRouter::Instance().Dispatch(ctx);
             res.status = pkt.status_code;
             res.set_header("Date", codec::BuildHttpRfc1123DateUtc());
-            res.set_header("X-Sandbox-Backend", "DLS2027-v4.7-ARM64");
+            res.set_header("X-Sandbox-Backend", "DLS2027-v4.8-ARM64");
             res.set_header("X-Sandbox-Route-Matched", pkt.matched_route ? "1" : "0");
             res.set_content(pkt.body, pkt.content_type);
         };
