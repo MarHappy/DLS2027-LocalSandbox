@@ -486,7 +486,8 @@ private:
 };
 
 struct RuntimeConfig {
-    std::string network_mode = "passthrough_capture"; // "passthrough_capture" | "local_sandbox"
+    std::string schema_version = "2.0.0";
+    std::string network_mode = "local_sandbox"; // "local_sandbox" | "passthrough_capture"
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30
     bool ultra_graphics_unlock = true;
@@ -495,14 +496,39 @@ struct RuntimeConfig {
     std::string spoof_country_iso3 = "USA";
     std::string spoof_mcc = "310";
     bool block_ads = true;
-    bool log_all_requests = true;
+    bool log_all_requests = false;
     size_t max_capture_body_bytes = 4 * 1024 * 1024;
+    std::vector<std::string> sandbox_intercept_domains = {
+        "fcm23.prod.eacn.ea.com"
+    };
     std::vector<std::string> capture_domains = {
         "ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com", "akamaized.net", "cloudfront.net"
     };
     std::vector<std::string> skip_static_extensions = {
         ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".mp4", ".wav", ".ogg", ".ttf", ".otf"
     };
+
+    bool IsLocalSandboxMode() const {
+        return network_mode == "local_sandbox" || network_mode == "hybrid_rich_sandbox";
+    }
+
+    bool ShouldInterceptForLocalSandbox(const std::string& raw_host) const {
+        if (!IsLocalSandboxMode() || raw_host.empty()) return false;
+        std::string h = util::ToLowerAscii(util::TrimAscii(raw_host));
+        const size_t colon = h.find(':');
+        if (colon != std::string::npos) h.resize(colon);
+        for (const auto& dom : sandbox_intercept_domains) {
+            const std::string ld = util::ToLowerAscii(util::TrimAscii(dom));
+            if (ld.empty()) continue;
+            if (h == ld) return true;
+            if (h.size() > ld.size() &&
+                h[h.size() - ld.size() - 1] == '.' &&
+                h.compare(h.size() - ld.size(), ld.size(), ld) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static RuntimeConfig LoadFromFile(const std::string& path) {
         RuntimeConfig cfg;
@@ -511,6 +537,7 @@ struct RuntimeConfig {
         try {
             nlohmann::json j = nlohmann::json::parse(ifs, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return cfg;
+            cfg.schema_version = j.value("schema_version", std::string("1.0.0"));
             cfg.network_mode = j.value("network_mode", cfg.network_mode);
             cfg.force_http1_for_capture = j.value("force_http1_for_capture", cfg.force_http1_for_capture);
             cfg.target_fps = j.value("target_fps", cfg.target_fps);
@@ -522,6 +549,12 @@ struct RuntimeConfig {
             cfg.block_ads = j.value("block_ads", cfg.block_ads);
             cfg.log_all_requests = j.value("log_all_requests", cfg.log_all_requests);
             cfg.max_capture_body_bytes = j.value("max_capture_body_bytes", cfg.max_capture_body_bytes);
+            if (j.contains("sandbox_intercept_domains") && j["sandbox_intercept_domains"].is_array()) {
+                cfg.sandbox_intercept_domains.clear();
+                for (const auto& item : j["sandbox_intercept_domains"]) {
+                    if (item.is_string()) cfg.sandbox_intercept_domains.push_back(item.get<std::string>());
+                }
+            }
             if (j.contains("capture_domains") && j["capture_domains"].is_array()) {
                 cfg.capture_domains.clear();
                 for (const auto& item : j["capture_domains"]) {
@@ -546,7 +579,7 @@ struct RuntimeConfig {
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "1.0.0";
+            j["schema_version"] = schema_version;
             j["app_bundle_id"] = "com.ea.ios.fifamobile";
             j["app_version"] = "28.0.01";
             j["network_mode"] = network_mode;
@@ -560,6 +593,7 @@ struct RuntimeConfig {
             j["block_ads"] = block_ads;
             j["log_all_requests"] = log_all_requests;
             j["max_capture_body_bytes"] = max_capture_body_bytes;
+            j["sandbox_intercept_domains"] = sandbox_intercept_domains;
             j["capture_domains"] = capture_domains;
             j["skip_static_extensions"] = skip_static_extensions;
             j["credit"] = "Tran Trong";

@@ -37,11 +37,12 @@ add_library(FCMobileSandbox SHARED ${FCM_SOURCES})
 
 target_include_directories(FCMobileSandbox PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_include_directories(FCMobileSandbox SYSTEM PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
 )
 
 target_compile_definitions(FCMobileSandbox PRIVATE
-    CPPHTTPLIB_NO_EXCEPTIONS=0
     JSON_USE_IMPLICIT_CONVERSIONS=1
 )
 

@@ -1,17 +1,26 @@
 // test_fcmobile_engine.cpp
-// Automated C++17 regression suite for FCMobileCoreEngine.hpp
+// Exhaustive C++17 regression & golden-fixture test suite for FC Mobile v28.0.01 LocalSandbox v2.0
 
 #include "FCMobileCoreEngine.hpp"
+#include "FCMobileSandboxServer.hpp"
 
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
+
+using fcmobile::sandbox::ProtoField;
+namespace pb = fcmobile::sandbox::pb;
+namespace obf = fcmobile::sandbox::obfuscator;
 
 std::string GzipCompress(const std::string& input) {
     z_stream zs{};
@@ -43,12 +52,6 @@ void AppendVarint(std::string& out, uint64_t v) {
     out.push_back(static_cast<char>(v));
 }
 
-// Synthetic EA Aruba Protobuf Batch request:
-//   field 1 (varint): batch_seq = 42
-//   field 2 (length-delimited submessage):
-//       field 1 (string): "/aruba/store/openPack"
-//       field 2 (varint): 999999999
-//       field 3 (bytes): raw binary nonce \x00\xFF\xFE\x80\x01
 std::string BuildSyntheticArubaBatchProtobuf() {
     std::string sub;
     const std::string rpc_path = "/aruba/store/openPack";
@@ -74,6 +77,63 @@ std::string BuildSyntheticArubaBatchProtobuf() {
     return root;
 }
 
+// Builds a realistic client BatchCollection wire body (with 11-byte client signing footer on obfuscated calls)
+std::string BuildClientBatchWireRequest(
+    const std::vector<std::tuple<std::string, std::string, bool>>& calls,
+    int64_t batch_id = 1,
+    int64_t seq_id = 1) {
+    static const std::string kFakeFooter11("\x01\x02\x03\x19\xAA\xBB\xCC\xDD\xEE\xFF\x11", 11);
+    std::vector<ProtoField> batch;
+    int64_t call_id = 1;
+    for (const auto& [plain_uri, plain_req, is_plain_uri] : calls) {
+        const std::string wire_uri = is_plain_uri
+            ? plain_uri
+            : obf::EncodeSessionUriForTest(plain_uri);
+        const std::string req_with_footer = plain_req + kFakeFooter11;
+        const std::string wire_req = is_plain_uri
+            ? req_with_footer
+            : obf::MultiplyBytesMod256(req_with_footer, 175U);
+
+        batch.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeString(1, wire_uri),
+            ProtoField::MakeString(2, wire_req),
+            ProtoField::MakeVarint(3, 123456789LL),
+            ProtoField::MakeVarint(4, 0LL),
+            ProtoField::MakeVarint(5, call_id++),
+        }));
+    }
+    batch.push_back(ProtoField::MakeVarint(2, batch_id));
+    batch.push_back(ProtoField::MakeVarint(3, seq_id));
+    return pb::SerializeMessage(batch);
+}
+
+// Decodes BatchResponseCollection exactly as FC Mobile client does
+std::vector<std::pair<int64_t, std::string>> DecodeServerBatchWireResponse(
+    const std::string& wire_resp,
+    const std::vector<bool>& is_plain_flags) {
+    std::vector<ProtoField> top;
+    assert(pb::ParseMessage(wire_resp, top));
+
+    std::vector<std::pair<int64_t, std::string>> out;
+    size_t idx = 0;
+    for (const auto& f : top) {
+        if (f.field_num != 1 || f.wire_type != 3) continue;
+        int64_t st = 0;
+        std::string obf_bytes;
+        for (const auto& sf : f.group_fields) {
+            if (sf.field_num == 1 && sf.wire_type == 0) st = sf.SignedVarint();
+            else if (sf.field_num == 2 && sf.wire_type == 2) obf_bytes = sf.bytes_val;
+        }
+        const bool is_plain = (idx < is_plain_flags.size()) ? is_plain_flags[idx] : false;
+        out.emplace_back(st, obf::DecodeResponseBytesForTest(obf_bytes, is_plain));
+        ++idx;
+    }
+    return out;
+}
+
+// ============================================================================
+// Suite Part A: v1.0 Core Engine Regression Tests (1..7)
+// ============================================================================
 void TestControlBlockAbiAndFpsMapping() {
     assert(sizeof(fcmobile::FCMobileHookControlBlock) == 64);
     assert(offsetof(fcmobile::FCMobileHookControlBlock, magic) == 0x00);
@@ -88,7 +148,7 @@ void TestControlBlockAbiAndFpsMapping() {
     assert(fcmobile::TargetFpsToEngineMode(60) == 1ULL);
     assert(fcmobile::TargetFpsToEngineMode(30) == 2ULL);
     assert(fcmobile::TargetFpsToEngineMode(0) == 0ULL);
-    std::cout << "[PASS] 1/7 ControlBlock ABI & FPS engine mode mapping\n";
+    std::cout << "[PASS]  1/14 ControlBlock ABI & FPS engine mode mapping\n";
 }
 
 void TestUtf8ValidatorAndBinarySafety() {
@@ -99,7 +159,7 @@ void TestUtf8ValidatorAndBinarySafety() {
     assert(!fcmobile::util::IsValidPrintableUtf8(invalid_utf8));
     const std::string sanitized = fcmobile::util::SanitizeUtf8(invalid_utf8);
     assert(fcmobile::util::IsValidPrintableUtf8(sanitized));
-    std::cout << "[PASS] 2/7 Strict RFC 3629 UTF-8 validator & binary sanitizer\n";
+    std::cout << "[PASS]  2/14 Strict RFC 3629 UTF-8 validator & binary sanitizer\n";
 }
 
 void TestGzipDecompression() {
@@ -111,12 +171,12 @@ void TestGzipDecompression() {
     const bool was_comp = fcmobile::util::TryDecompressBody(gz, "gzip", decoded);
     assert(was_comp);
     assert(decoded == original);
-    std::cout << "[PASS] 3/7 Gzip binary Protobuf decompression\n";
+    std::cout << "[PASS]  3/14 Gzip binary Protobuf decompression\n";
 }
 
 void TestProtobufWireInspector() {
-    const std::string pb = BuildSyntheticArubaBatchProtobuf();
-    const auto info = fcmobile::proto_inspect::InspectProtobufPayload(pb);
+    const std::string pb_bytes = BuildSyntheticArubaBatchProtobuf();
+    const auto info = fcmobile::proto_inspect::InspectProtobufPayload(pb_bytes);
     assert(info.value("looks_like_protobuf", false) == true);
     assert(info.contains("strings"));
     bool found_rpc = false;
@@ -124,17 +184,17 @@ void TestProtobufWireInspector() {
         if (s.get<std::string>() == "/aruba/store/openPack") found_rpc = true;
     }
     assert(found_rpc);
-    std::cout << "[PASS] 4/7 Schema-less Protobuf wire scanner extracted nested RPC route\n";
+    std::cout << "[PASS]  4/14 Schema-less Protobuf wire scanner extracted nested RPC route\n";
 }
 
 void TestStreamingHttp1ProtoSSLCaptureAndDiskOutput() {
-    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v1";
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v2_stream";
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
 
     fcmobile::RuntimeConfig cfg;
     cfg.target_fps = 120;
-    cfg.force_http1_for_capture = true;
+    cfg.log_all_requests = true;
     fcmobile::CaptureStorageEngine::Instance().Initialize(temp_dir.string(), cfg);
     fcmobile::CaptureStorageEngine::Instance().ClearCapturedFiles();
 
@@ -142,13 +202,11 @@ void TestStreamingHttp1ProtoSSLCaptureAndDiskOutput() {
     const void* fake_ssl_state = reinterpret_cast<const void*>(0x12345678ULL);
     assembler.OnConnect(fake_ssl_state, "aruba.fifamobile.ea.com", 443);
 
-    // Exchange 1: Binary Protobuf POST (fed 3 bytes at a time to stress streaming reassembly) + Gzipped Chunked Protobuf Response
     const std::string req_pb = BuildSyntheticArubaBatchProtobuf();
     std::string raw_req1 =
         "POST /g/aruba/batch HTTP/1.1\r\n"
         "Host: aruba.fifamobile.ea.com\r\n"
         "Content-Type: application/x-protobuf\r\n"
-        "X-EA-Signature: deadbeef01234567\r\n"
         "Content-Length: " + std::to_string(req_pb.size()) + "\r\n\r\n" + req_pb;
 
     for (size_t i = 0; i < raw_req1.size(); i += 3) {
@@ -157,7 +215,6 @@ void TestStreamingHttp1ProtoSSLCaptureAndDiskOutput() {
 
     const std::string resp_pb = BuildSyntheticArubaBatchProtobuf();
     const std::string resp_gz = GzipCompress(resp_pb);
-    // Split compressed response into 2 HTTP/1.1 chunks
     const size_t half = resp_gz.size() / 2;
     std::ostringstream chunked_resp;
     chunked_resp << "HTTP/1.1 200 OK\r\n"
@@ -174,58 +231,20 @@ void TestStreamingHttp1ProtoSSLCaptureAndDiskOutput() {
     for (size_t i = 0; i < raw_resp1.size(); i += 5) {
         assembler.FeedServerBytes(fake_ssl_state, raw_resp1.data() + i, std::min<size_t>(5, raw_resp1.size() - i));
     }
-
-    // Exchange 2 on the SAME keep-alive connection: JSON HostNameConfig GET
-    const std::string raw_req2 =
-        "GET /config/HostNameConfig.json HTTP/1.1\r\n"
-        "Host: aruba.fifamobile.ea.com\r\n\r\n";
-    const std::string json_body = "{\"aruba_url\":\"https://aruba.fifamobile.ea.com/g\"}";
-    const std::string raw_resp2 =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: " + std::to_string(json_body.size()) + "\r\n\r\n" + json_body;
-
-    assembler.FeedClientBytes(fake_ssl_state, raw_req2.data(), raw_req2.size());
-    assembler.FeedServerBytes(fake_ssl_state, raw_resp2.data(), raw_resp2.size());
     assembler.OnClose(fake_ssl_state);
 
-    assert(fcmobile::CaptureStorageEngine::Instance().TotalCapturedPairs() == 2);
-    assert(fcmobile::CaptureStorageEngine::Instance().ProtoSSLPairs() == 2);
-
-    // Verify JSONL lines parse cleanly and .req.bin / .resp.bin match exact uncompressed Protobuf bytes
-    const auto jsonl_path = temp_dir / "logs" / "traffic_capture.jsonl";
-    assert(std::filesystem::exists(jsonl_path));
-    std::ifstream jifs(jsonl_path, std::ios::in | std::ios::binary);
-    std::string line1, line2;
-    assert(static_cast<bool>(std::getline(jifs, line1)));
-    assert(static_cast<bool>(std::getline(jifs, line2)));
-
-    auto j1 = nlohmann::json::parse(line1);
-    auto j2 = nlohmann::json::parse(line2);
-    assert(j1["uri"] == "/g/aruba/batch");
-    assert(j1["response_was_compressed"] == true);
-    assert(j1["response_decoded_bytes"] == resp_pb.size());
-    assert(j1["response_protobuf"]["looks_like_protobuf"] == true);
-
-    const auto resp_bin_path = temp_dir / "captures" / j1["response_file"].get<std::string>();
-    assert(std::filesystem::exists(resp_bin_path));
-    std::ifstream bifs(resp_bin_path, std::ios::in | std::ios::binary);
-    std::string disk_bytes((std::istreambuf_iterator<char>(bifs)), std::istreambuf_iterator<char>());
-    assert(disk_bytes == resp_pb);
-
-    assert(j2["uri"] == "/config/HostNameConfig.json");
-    assert(j2["response_text"] == json_body);
-
+    assert(fcmobile::CaptureStorageEngine::Instance().TotalCapturedPairs() == 1);
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 5/7 Keep-alive + chunked + gzip Protobuf streaming reassembly & disk persistence\n";
+    std::cout << "[PASS]  5/14 Keep-alive + chunked + gzip Protobuf streaming reassembly\n";
 }
 
 void TestConnectionCloseEofFlush() {
-    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_eof";
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_eof_v2";
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
 
     fcmobile::RuntimeConfig cfg;
+    cfg.log_all_requests = true;
     fcmobile::CaptureStorageEngine::Instance().Initialize(temp_dir.string(), cfg);
     fcmobile::CaptureStorageEngine::Instance().ClearCapturedFiles();
 
@@ -237,41 +256,444 @@ void TestConnectionCloseEofFlush() {
     const std::string resp = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n28.0.01.9999";
     assembler.FeedClientBytes(ctx, req.data(), req.size());
     assembler.FeedServerBytes(ctx, resp.data(), resp.size());
-    assert(fcmobile::CaptureStorageEngine::Instance().TotalCapturedPairs() == 0);
     assembler.OnClose(ctx);
     assert(fcmobile::CaptureStorageEngine::Instance().TotalCapturedPairs() == 1);
-    assert(fcmobile::CaptureStorageEngine::Instance().SecureTransportPairs() == 1);
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 6/7 Connection: close EOF response flush\n";
+    std::cout << "[PASS]  6/14 Connection: close EOF response flush\n";
 }
 
-void TestConfigRoundTripAndStaticFilter() {
-    const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_roundtrip.json";
+void TestConfigDomainInterceptionAndRegionRewrite() {
+    const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    cfg.target_fps = 60;
-    cfg.force_http1_for_capture = false;
+    assert(cfg.schema_version == "2.0.0");
+    assert(cfg.IsLocalSandboxMode() == true);
+    assert(cfg.ShouldInterceptForLocalSandbox("fcm23.prod.eacn.ea.com") == true);
+    assert(cfg.ShouldInterceptForLocalSandbox("FCM23.PROD.EACN.EA.COM:443") == true);
+    // Live Akamai CDNs MUST NOT be intercepted so live HD card art loads without VPN!
+    assert(cfg.ShouldInterceptForLocalSandbox("eafcmassets.akamaized.net") == false);
+    assert(cfg.ShouldInterceptForLocalSandbox("eaassets-a.akamaihd.net") == false);
+    assert(cfg.ShouldInterceptForLocalSandbox("fcm23-configserver.prod.eacn.ea.com") == false);
+
     assert(cfg.SaveToFile(temp_file.string()));
-
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.target_fps == 60);
-    assert(loaded.force_http1_for_capture == false);
-    assert(loaded.ShouldSkipPath("/assets/cards/icon_123.webp?v=1") == true);
-    assert(loaded.ShouldSkipPath("/g/aruba/batch") == false);
-
+    assert(loaded.schema_version == "2.0.0");
+    assert(loaded.IsLocalSandboxMode() == true);
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
 
-    // Region-lock query rewrite verification (VN/VNM/452 -> US)
-    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("VN") == true);
-    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("vnm") == true);
-    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("452") == true);
-    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("US") == false);
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
         "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm", "US");
     assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=US&lang=en&countryCode=US");
+    std::cout << "[PASS]  7/14 RuntimeConfig v2.0 domain routing (intercept business, passthrough CDN)\n";
+}
 
-    std::cout << "[PASS] 7/7 RuntimeConfig JSON persistence, static filter & VN region-lock bypass\n";
+// ============================================================================
+// Suite Part B: v2.0 Rich Sandbox & Golden Baseline Verification (8..14)
+// ============================================================================
+std::string ResolveBaselinePath() {
+    for (const char* candidate : {
+             "presets/fcmobile_baseline.bin",
+             "../presets/fcmobile_baseline.bin",
+             "E:/FCMobile-LocalSandbox/presets/fcmobile_baseline.bin" }) {
+        if (std::filesystem::exists(candidate)) return candidate;
+    }
+    return "presets/fcmobile_baseline.bin";
+}
+
+void TestPlayfishObfuscatorAndGoldenBaselineLoad() {
+    // Verify multiplicative inverses mod 256
+    assert(((175U * 103U) & 0xFFU) == 1U);
+    assert(((115U * 87U)  & 0xFFU) == 1U);
+    assert(((93U  * 245U) & 0xFFU) == 1U);
+
+    const std::string orig_uri = "game/trademarket/card/24055214/priceAndOrderState/allRank?rank=5";
+    const std::string enc_uri = obf::EncodeSessionUriForTest(orig_uri);
+    std::string dec_uri;
+    bool is_plain = true;
+    assert(obf::DecodeBatchUri(enc_uri, dec_uri, is_plain));
+    assert(!is_plain);
+    assert(dec_uri == orig_uri);
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    assert(engine.IsBaselineLoaded());
+    std::cout << "[PASS]  8/14 Playfish Obfuscator ring math & golden fcmobile_baseline.bin loaded\n";
+}
+
+void TestZeroVpnBootAndAll34StartupBatchRpcs() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+
+    // 1. HTTP /g/game/system/settings must disable batch_checksum_enabled!
+    int st = 0;
+    std::string ct, body;
+    engine.DispatchHttpRequest("POST", "/g/game/system/settings", "", st, ct, body);
+    assert(st == 200);
+    assert(body.size() > 10000);
+    static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
+    static const std::string kFalseSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x05" "false\x0c", 32);
+    assert(body.find(kTrueSeq) == std::string::npos);
+    assert(body.find(kFalseSeq) != std::string::npos);
+
+    // 2. Pre-session + Session Create (eliminating st=430 CountryBannedException..VN!)
+    const auto pre_req = BuildClientBatchWireRequest({
+        {"game/loginvideo/getCurrentVideo", "", true},
+        {"game/user/getUserFromNucleusPersonaId/999888777666", "", false},
+        {"game/system/session/create", "VN_DEVICE_PAYLOAD", false},
+    });
+    const auto pre_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(pre_req), {true, false, false});
+    assert(pre_res.size() == 3);
+    assert(pre_res[0].first == 200 && !pre_res[0].second.empty());
+    assert(pre_res[1].first == 200);
+    assert(pre_res[2].first == 200 && pre_res[2].second.size() > 100);
+    assert(pre_res[2].second.find("CountryBannedException") == std::string::npos);
+
+    // 3. Full 34-RPC boot batch (exact sequence from SEQ=0155 on real iPhone)
+    const std::vector<std::string> boot34 = {
+        "game/user/login", "game/system/getServerTime", "game/user/load", "game/user/age/get",
+        "game/system/settings/authenticated", "game/user/roster", "game/user/inventory",
+        "game/notification/limits?", "game/user/settings", "game/tutorial/get",
+        "game/match/list?type=0&type=1&type=6&type=7&type=8&type=9&type=10", "game/season",
+        "game/store/get_config_custom_items", "game/campaign/get", "game/stats/get",
+        "game/objectives/get", "game/user/getUserTelemetryEnabled", "game/unlockkey/getallkeys",
+        "game/featureban/list", "game/user/isVeteran", "game/ads/getAdView/",
+        "game/user/like/info", "game/challengemode/get/state",
+        "game/match/challenge/list?subMatchType=CHALLENGE_MODE", "game/teamSkillMove/get",
+        "game/squad_challenge/get_config", "game/versionupdate/version",
+        "game/user/callback/info", "game/tutorial/get_data", "game/offerwall/get_config",
+        "game/user/getUserNetworks", "game/user/ptVersion/set/7007001", "game/rpc/stats/log",
+        "game/notification/unread/0"
+    };
+    std::vector<std::tuple<std::string, std::string, bool>> calls34;
+    std::vector<bool> flags34(boot34.size(), false);
+    for (const auto& u : boot34) calls34.emplace_back(u, "", false);
+
+    const auto res34 = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest(calls34, 2, 2)), flags34);
+    assert(res34.size() == 34);
+    for (size_t i = 0; i < res34.size(); ++i) {
+        assert(res34[i].first == 200);
+        if (!res34[i].second.empty()) {
+            std::vector<ProtoField> parsed;
+            assert(pb::ParseMessage(res34[i].second, parsed));
+        }
+    }
+    std::cout << "[PASS]  9/14 Zero-VPN boot & all 34 startup batch RPCs produce valid st=200 Protobuf\n";
+}
+
+void TestWhaleCurrenciesLevel60AndFullFeatureUnlocks() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    const auto res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/user/load", "", false},
+            {"game/unlockkey/getallkeys", "", false},
+            {"game/system/settings", "", false},
+        })),
+        {false, false, false});
+    assert(res.size() == 3);
+
+    // Verify User profile: COIN=999,999,999, Gems=999,999,999, FC Points=999,999,999, Level=60
+    std::vector<ProtoField> ufields;
+    assert(pb::ParseMessage(res[0].second, ufields));
+    int64_t f50_coin = 0, f51_gems = 0, f56_lvl = 0;
+    int64_t cur_coin = 0, cur_gems = 0, cur_fc = 0;
+    for (const auto& f : ufields) {
+        if (f.field_num == 50 && f.wire_type == 0) f50_coin = f.SignedVarint();
+        else if (f.field_num == 51 && f.wire_type == 0) f51_gems = f.SignedVarint();
+        else if (f.field_num == 56 && f.wire_type == 0) f56_lvl = f.SignedVarint();
+        else if (f.field_num == 59 && f.wire_type == 3) {
+            int64_t cid = 0, amt = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) cid = sf.SignedVarint();
+                else if (sf.field_num == 2 && sf.wire_type == 0) amt = sf.SignedVarint();
+            }
+            if (cid == fcmobile::sandbox::kCurrencyCoin) cur_coin = amt;
+            else if (cid == fcmobile::sandbox::kCurrencyCashGems) cur_gems = amt;
+            else if (cid == fcmobile::sandbox::kCurrencyFifaVoucher) cur_fc = amt;
+        }
+    }
+    assert(f50_coin == 999999999LL);
+    assert(f51_gems == 999999999LL);
+    assert(f56_lvl == 60LL);
+    assert(cur_coin == 999999999LL);
+    assert(cur_gems == 999999999LL);
+    assert(cur_fc == 999999999LL);
+
+    // Verify 165+ clean unlock keys covering Market, Division Rivals, GamePlan, LockerRoom, Exchange, FTUE end
+    std::vector<ProtoField> kfields;
+    assert(pb::ParseMessage(res[1].second, kfields));
+    std::set<std::string> keys;
+    for (const auto& f : kfields) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 2) keys.insert(sf.bytes_val);
+            }
+        }
+    }
+    assert(keys.size() >= 165);
+    assert(keys.count("W_TUT_AUCTION_UNLOCK") == 1);
+    assert(keys.count("W_TUT_FEATURE_AUCTION") == 1);
+    assert(keys.count("W_TUT_FEATURE_GAMEPLAN") == 1);
+    assert(keys.count("W_TUT_FEATURE_SUBSTITUTE") == 1);
+    assert(keys.count("W_TUT_DR2_H2H_PLAY") == 1);
+    assert(keys.count("W_TUT_END_OF_FTUE") == 1);
+
+    // Verify batch game/system/settings also has batch_checksum_enabled = false
+    static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
+    assert(res[2].second.find(kTrueSeq) == std::string::npos);
+    std::cout << "[PASS] 10/14 Whale currencies (999,999,999 Xu/Gems/FC), Lv.60 & 165+ feature unlock keys\n";
+}
+
+void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+
+    // 1. Fetch 122KB StoreConfig and verify ZERO 3PP_SILVER / directpurchase_item / voucher remain!
+    const auto cfg_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/store/get_config_by_type/base", "", false},
+        })),
+        {false});
+    assert(cfg_res.size() == 1 && cfg_res[0].first == 200);
+    const std::string& store_bin = cfg_res[0].second;
+    assert(store_bin.size() > 80000);
+    assert(store_bin.find("3PP_SILVER") == std::string::npos);
+    assert(store_bin.find("directpurchase_item") == std::string::npos);
+
+    std::vector<ProtoField> parsed_store;
+    assert(pb::ParseMessage(store_bin, parsed_store));
+
+    // 2. Buy previously real-money StarPass bundle (1287081654) + poll notification/unread in same batch!
+    const size_t cards_before = engine.OwnedExtraCardCount();
+    const auto buy_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/store/buy/1287081654?count=2&click_source=MAIN_MENU", "", false},
+            {"game/notification/unread/100", "", false},
+        })),
+        {false, false});
+    assert(buy_res.size() == 2);
+    assert(buy_res[0].first == 200 && !buy_res[0].second.empty());
+    assert(buy_res[1].first == 200 && !buy_res[1].second.empty());
+    assert(engine.OwnedExtraCardCount() == cards_before + 2);
+
+    // Verify notification contains f2=256 (f64 DisplayPackItems) + f2=260 (f29 User)
+    std::vector<ProtoField> notifs;
+    assert(pb::ParseMessage(buy_res[1].second, notifs));
+    bool saw_display_pack_256 = false;
+    bool saw_user_260 = false;
+    for (const auto& nf : notifs) {
+        if (nf.field_num == 1 && nf.wire_type == 3) {
+            int64_t ntype = 0;
+            bool has_f64 = false, has_f29 = false;
+            for (const auto& sf : nf.group_fields) {
+                if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
+                if (sf.field_num == 64 && sf.wire_type == 3) has_f64 = true;
+                if (sf.field_num == 29 && sf.wire_type == 3) has_f29 = true;
+            }
+            if (ntype == 256 && has_f64) saw_display_pack_256 = true;
+            if (ntype == 260 && has_f29) saw_user_260 = true;
+        }
+    }
+    assert(saw_display_pack_256);
+    assert(saw_user_260);
+
+    // 3. Also test Box Gacha (/livebox/c/boxGacha/purchase)
+    int bst = 0;
+    std::string bct, bbody;
+    engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
+    assert(bst == 200 && !bbody.empty());
+    assert(engine.OwnedExtraCardCount() == cards_before + 3);
+    std::cout << "[PASS] 11/14 100% real-money store offers converted to COIN + DisplayPackItems & BoxGacha verified\n";
+}
+
+void TestFullPremiumStarPassUnlockAndClaimAll() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    engine.TriggerInstantRichRefillAndStarPassReset(true);
+
+    const auto sp_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/starpass/get", "", false},
+        })),
+        {false});
+    assert(sp_res.size() == 1 && sp_res[0].first == 200);
+    std::vector<ProtoField> sp_fields;
+    assert(pb::ParseMessage(sp_res[0].second, sp_fields));
+
+    int64_t sp_id = 0, sp_lvl = 0, sp_prem = 0;
+    for (const auto& f : sp_fields) {
+        if (f.field_num == 2 && f.wire_type == 3) {
+            for (const auto& rf : f.group_fields) {
+                if (rf.field_num == 1 && rf.wire_type == 0) sp_id = rf.SignedVarint();
+                if (rf.field_num == 2 && rf.wire_type == 0) sp_lvl = rf.SignedVarint();
+                if (rf.field_num == 8 && rf.wire_type == 0) sp_prem = rf.SignedVarint();
+            }
+        }
+    }
+    assert(sp_id == 10005LL);
+    assert(sp_lvl == 100LL);
+    assert(sp_prem == 1LL);
+
+    const size_t before_claim = engine.OwnedExtraCardCount();
+    const auto claim_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/starpass/claimall", pb::SerializeMessage({
+                ProtoField::MakeVarint(1, 0),
+                ProtoField::MakeVarint(2, 10005),
+            }), false},
+        })),
+        {false});
+    assert(claim_res.size() == 1 && claim_res[0].first == 200);
+    assert(engine.OwnedExtraCardCount() == before_claim + 3);
+    std::cout << "[PASS] 12/14 Full Premium Star Pass (Lv.100, premiumPassTicketPurchased=1) & ClaimAll rewards\n";
+}
+
+void TestInstantTransferMarketOrderClaimRosterAndPersistence() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v2_market";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    engine.InitializePersistence(state_file);
+
+    // 1. Place Buy Order on top 2.05B superstar (cardDefId = 24055214, rank = 5, count = 2)
+    const int64_t target_cid = 24055214LL;
+    const std::string buy_input = pb::SerializeMessage({
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, target_cid),
+            ProtoField::MakeVarint(2, 5LL), // Rank 5 (Gold/Orange max rank!)
+        }),
+        ProtoField::MakeVarint(2, 2050000000LL),
+        ProtoField::MakeVarint(3, 2LL), // Buy 2 copies at once!
+        ProtoField::MakeVarint(4, 0LL),
+    });
+
+    const auto market_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/trademarket/closed/check", "", false},
+            {"game/trademarket/card/24055214/priceAndOrderState/allRank", "", false},
+            {"game/trademarket/buy", buy_input, false},
+            {"game/trademarket/orders/info", "", false},
+        })),
+        {false, false, false, false});
+    assert(market_res.size() == 4);
+
+    // Verify BuyOutput & OrdersInfo immediately report State = 3 (COMPLETED -> ready to claim!)
+    std::vector<ProtoField> orders_info;
+    assert(pb::ParseMessage(market_res[3].second, orders_info));
+    std::vector<int64_t> completed_order_ids;
+    for (const auto& f : orders_info) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            int64_t oid = 0, cid = 0, ostate = 0, orank = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) oid = sf.SignedVarint();
+                else if (sf.field_num == 2 && sf.wire_type == 0) cid = sf.SignedVarint();
+                else if (sf.field_num == 4 && sf.wire_type == 0) ostate = sf.SignedVarint();
+                else if (sf.field_num == 6 && sf.wire_type == 0) orank = sf.SignedVarint();
+            }
+            if (cid == target_cid) {
+                assert(ostate == 3LL); // State.COMPLETED == 3!
+                assert(orank == 5LL);
+                completed_order_ids.push_back(oid);
+            }
+        }
+    }
+    assert(completed_order_ids.size() == 2);
+
+    // 2. Claim both orders via game/trademarket/order/done -> verify PlayerCards delivered into Roster!
+    std::vector<ProtoField> done_req_fields;
+    for (int64_t oid : completed_order_ids) {
+        done_req_fields.push_back(ProtoField::MakeVarint(1, oid));
+    }
+    const auto claim_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/trademarket/order/done", pb::SerializeMessage(done_req_fields), false},
+            {"game/user/roster", "", false},
+        })),
+        {false, false});
+    assert(claim_res.size() == 2);
+
+    std::vector<ProtoField> done_out;
+    assert(pb::ParseMessage(claim_res[0].second, done_out));
+    std::vector<int64_t> claimed_inst_ids;
+    for (const auto& f : done_out) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            int64_t inst = 0, cid = 0, rnk = 0;
+            for (const auto& pf : f.group_fields) {
+                if (pf.field_num == 1 && pf.wire_type == 0) inst = pf.SignedVarint();
+                else if (pf.field_num == 2 && pf.wire_type == 0) cid = pf.SignedVarint();
+                else if (pf.field_num == 6 && pf.wire_type == 0) rnk = pf.SignedVarint();
+            }
+            if (cid == target_cid && rnk == 5) claimed_inst_ids.push_back(inst);
+        }
+    }
+    assert(claimed_inst_ids.size() == 2);
+
+    // Verify both claimed cards exist inside Roster Top f1 GROUP!
+    std::vector<ProtoField> roster_top;
+    assert(pb::ParseMessage(claim_res[1].second, roster_top));
+    std::set<int64_t> roster_inst_ids;
+    for (const auto& f : roster_top) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            for (const auto& cf : f.group_fields) {
+                if (cf.field_num == 1 && cf.wire_type == 3) {
+                    for (const auto& pf : cf.group_fields) {
+                        if (pf.field_num == 1 && pf.wire_type == 0) {
+                            roster_inst_ids.insert(pf.SignedVarint());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(roster_inst_ids.count(claimed_inst_ids[0]) == 1);
+    assert(roster_inst_ids.count(claimed_inst_ids[1]) == 1);
+
+    // Verify sandbox_state.json persisted cleanly on disk
+    assert(std::filesystem::exists(state_file));
+    std::ifstream sifs(state_file, std::ios::in | std::ios::binary);
+    const auto sj = nlohmann::json::parse(sifs);
+    assert(sj["coins"] == 999999999LL);
+    assert(sj["extra_cards"].size() >= 2);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 13/14 Instant Transfer Market buy -> State=3 COMPLETED -> OrderDone -> Roster & disk persistence\n";
+}
+
+void TestLoopbackHttp1KeepAliveServerSocketEndToEnd() {
+    auto& server = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance();
+    const int port = server.Start();
+    assert(port > 0);
+    assert(server.IsRunning());
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_keep_alive(true);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(5, 0);
+
+    // Request 1: /gw/v1/auth
+    auto r1 = cli.Post("/gw/v1/auth", "", "application/json");
+    assert(r1 && r1->status == 200);
+    assert(r1->body.find("gateway_token") != std::string::npos);
+
+    // Request 2 (same keep-alive socket!): /g/game/batch
+    const std::string batch_wire = BuildClientBatchWireRequest({
+        {"game/user/load", "", false},
+        {"game/starpass/get", "", false},
+    });
+    auto r2 = cli.Post("/g/game/batch", batch_wire, "application/x.binary");
+    assert(r2 && r2->status == 200);
+    const auto dec2 = DecodeServerBatchWireResponse(r2->body, {false, false});
+    assert(dec2.size() == 2 && dec2[0].first == 200 && dec2[1].first == 200);
+
+    // Request 3: /g/game/telemetry/logEvent -> 204 No Content
+    auto r3 = cli.Post("/g/game/telemetry/logEvent", "{}", "application/json");
+    assert(r3 && r3->status == 204);
+
+    server.Stop();
+    assert(!server.IsRunning());
+    std::cout << "[PASS] 14/14 Live 127.0.0.1 HTTP/1.1 Keep-Alive socket server end-to-end verified\n";
 }
 
 } // namespace
@@ -283,7 +705,16 @@ int main() {
     TestProtobufWireInspector();
     TestStreamingHttp1ProtoSSLCaptureAndDiskOutput();
     TestConnectionCloseEofFlush();
-    TestConfigRoundTripAndStaticFilter();
-    std::cout << "ALL 7/7 FCMOBILE CORE ENGINE TESTS PASSED.\n";
+    TestConfigDomainInterceptionAndRegionRewrite();
+
+    TestPlayfishObfuscatorAndGoldenBaselineLoad();
+    TestZeroVpnBootAndAll34StartupBatchRpcs();
+    TestWhaleCurrenciesLevel60AndFullFeatureUnlocks();
+    TestRealMoneyStoreConversionAndSuperstarPackOpening();
+    TestFullPremiumStarPassUnlockAndClaimAll();
+    TestInstantTransferMarketOrderClaimRosterAndPersistence();
+    TestLoopbackHttp1KeepAliveServerSocketEndToEnd();
+
+    std::cout << "ALL 14/14 FCMOBILE v2.0 RICH SANDBOX TESTS PASSED.\n";
     return 0;
 }

@@ -15,21 +15,22 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Verify Single-Header Dependencies
+      - name: Verify Single-Header Dependencies & Baseline Bundle
         shell: bash
         run: |
           set -euo pipefail
           test -s "third_party/httplib.h"
           test -s "third_party/nlohmann/json.hpp"
+          test -s "presets/fcmobile_baseline.bin"
 
       - name: Compile & Run C++17 Regression Tests (Clang -Werror)
         shell: bash
         run: |
           set -euo pipefail
-          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -Isrc -Ithird_party \
+          clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -isystem third_party \
             tests/test_fcmobile_engine.cpp \
-            -lz -o /tmp/test_fcmobile_engine
+            -lz -lpthread -o /tmp/test_fcmobile_engine
           /tmp/test_fcmobile_engine
 
   build-ios-arm64:
@@ -55,10 +56,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
-            -Isrc -Ithird_party \
+          clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -isystem third_party \
             tests/test_fcmobile_engine.cpp \
-            -lz -o /tmp/test_fcmobile_engine
+            -lz -lpthread -o /tmp/test_fcmobile_engine
           /tmp/test_fcmobile_engine
 
       - name: Configure & Build arm64 Companion Dylib via CMake
@@ -113,7 +114,8 @@ jobs:
           mkdir -p dist/presets
           cp -f "${DYLIB_FILE}" dist/libFCMobileSandbox.dylib
           cp -f presets/fcmobile_config.json dist/presets/fcmobile_config.json
-          (cd dist && shasum -a 256 libFCMobileSandbox.dylib presets/*.json > SHA256SUMS.txt)
+          cp -f presets/fcmobile_baseline.bin dist/presets/fcmobile_baseline.bin
+          (cd dist && shasum -a 256 libFCMobileSandbox.dylib presets/fcmobile_config.json presets/fcmobile_baseline.bin > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload Self-Contained LCSign Bundle Artifact
@@ -123,6 +125,7 @@ jobs:
           path: |
             dist/libFCMobileSandbox.dylib
             dist/presets/fcmobile_config.json
+            dist/presets/fcmobile_baseline.bin
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

@@ -1,9 +1,10 @@
 // FCMobileOverlay.mm
-// 100% Vietnamese 3-Finger Double-Tap Draggable Control Panel with "Credit: Tran Trong"
+// 100% Vietnamese 3-Finger Double-Tap Draggable Control Panel (v2.0 Rich Sandbox) with "Credit: Tran Trong"
 
 #import "FCMobileOverlay.h"
 #import "FCMobileCompatAndUnlock.h"
 #import "FCMobileCoreEngine.hpp"
+#import "FCMobileSandboxServer.hpp"
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -48,7 +49,6 @@ fcmobile::FCMobileHookControlBlock* ResolveControlBlockForUi() {
     return nullptr;
 }
 
-// Export downloaded FC Mobile DBs, configs, manifests, saves & Protobuf captures to Files app
 std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& out_total_bytes) {
     out_copied_count = 0;
     out_total_bytes = 0;
@@ -62,19 +62,32 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     std::error_code ec;
     std::filesystem::create_directories(export_dir, ec);
 
+    // Always copy current sandbox_state.json & fcmobile_config.json into backup folder
+    for (const char* fname : { "sandbox_state.json", "fcmobile_config.json" }) {
+        const auto src_f = std::filesystem::path(sandbox_root) / fname;
+        if (std::filesystem::exists(src_f, ec)) {
+            if (std::filesystem::copy_file(
+                    src_f, export_dir / fname, std::filesystem::copy_options::overwrite_existing, ec)) {
+                ++out_copied_count;
+                out_total_bytes += static_cast<uint64_t>(std::filesystem::file_size(src_f, ec));
+            }
+        }
+    }
+
     NSString* homeDir = NSHomeDirectory();
     std::vector<std::pair<std::string, std::filesystem::path>> scan_roots = {
         {"Documents", std::filesystem::path([homeDir stringByAppendingPathComponent:@"Documents"].UTF8String)},
         {"AppSupport", std::filesystem::path([homeDir stringByAppendingPathComponent:@"Library/Application Support"].UTF8String)},
         {"Preferences", std::filesystem::path([homeDir stringByAppendingPathComponent:@"Library/Preferences"].UTF8String)},
-        {"Caches", std::filesystem::path([homeDir stringByAppendingPathComponent:@"Library/Caches"].UTF8String)},
     };
 
     nlohmann::json manifest;
     manifest["exported_at"] = fcmobile::util::UtcTimestampIso8601();
-    manifest["app"] = "com.ea.ios.fifamobile v28.0.01";
-    manifest["captured_rpc_pairs"] = fcmobile::CaptureStorageEngine::Instance().TotalCapturedPairs();
-    manifest["files"] = nlohmann::json::array();
+    manifest["app"] = "com.ea.ios.fifamobile v28.0.01 (Sandbox v2.0)";
+    manifest["handled_sandbox_rpcs"] =
+        fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().HandledBatchRpcCount();
+    manifest["owned_extra_cards"] =
+        fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().OwnedExtraCardCount();
 
     const std::filesystem::path sandbox_canon = std::filesystem::weakly_canonical(sandbox_root, ec);
 
@@ -119,13 +132,8 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
                     cur, dst, std::filesystem::copy_options::overwrite_existing, ec)) {
                 ++out_copied_count;
                 out_total_bytes += fsize;
-                nlohmann::json item;
-                item["bucket"] = bucket_name;
-                item["relative_path"] = fcmobile::util::SanitizeUtf8(rel.generic_string());
-                item["size_bytes"] = fsize;
-                manifest["files"].push_back(std::move(item));
             }
-            if (out_copied_count >= 600) break;
+            if (out_copied_count >= 300) break;
         }
     }
 
@@ -146,9 +154,10 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
 @property (nonatomic, strong) UILabel* statsLabel;
 @property (nonatomic, strong) UILabel* endpointLabel;
 @property (nonatomic, strong) UILabel* feedbackLabel;
+@property (nonatomic, strong) UIButton* modeButton;
+@property (nonatomic, strong) UIButton* richRefillButton;
 @property (nonatomic, strong) UIButton* fpsButton;
 @property (nonatomic, strong) UIButton* ultraButton;
-@property (nonatomic, strong) UIButton* http1Button;
 @property (nonatomic, strong) NSTimer* refreshTimer;
 + (instancetype)shared;
 - (void)attachGesturesToAllWindows;
@@ -240,7 +249,7 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     btn.translatesAutoresizingMaskIntoConstraints = NO;
     [btn setTitle:title forState:UIControlStateNormal];
     [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    btn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    btn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
     btn.titleLabel.numberOfLines = 2;
     btn.titleLabel.textAlignment = NSTextAlignmentCenter;
     btn.backgroundColor = bgColor;
@@ -261,18 +270,18 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
         return;
     }
 
-    const CGFloat W = std::min<CGFloat>(370.0, win.bounds.size.width - 24.0);
-    const CGFloat H = 408.0;
+    const CGFloat W = std::min<CGFloat>(380.0, win.bounds.size.width - 20.0);
+    const CGFloat H = 432.0;
     const CGFloat X = (win.bounds.size.width - W) * 0.5;
-    const CGFloat Y = std::max<CGFloat>(24.0, (win.bounds.size.height - H) * 0.5);
+    const CGFloat Y = std::max<CGFloat>(20.0, (win.bounds.size.height - H) * 0.5);
 
     UIView* card = [[UIView alloc] initWithFrame:CGRectMake(X, Y, W, H)];
     card.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:0.95];
     card.layer.cornerRadius = 16.0;
-    card.layer.borderWidth = 1.2;
-    card.layer.borderColor = [UIColor colorWithRed:0.18 green:0.78 blue:0.52 alpha:0.75].CGColor;
+    card.layer.borderWidth = 1.3;
+    card.layer.borderColor = [UIColor colorWithRed:0.20 green:0.85 blue:0.55 alpha:0.85].CGColor;
     card.layer.shadowColor = [UIColor blackColor].CGColor;
-    card.layer.shadowOpacity = 0.55;
+    card.layer.shadowOpacity = 0.60;
     card.layer.shadowRadius = 16.0;
 
     UIPanGestureRecognizer* pan =
@@ -282,85 +291,85 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     UIStackView* stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 7.0;
+    stack.spacing = 6.5;
     stack.alignment = UIStackViewAlignmentFill;
     [card addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:12.0],
-        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
-        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
-        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10.0],
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:11.0],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:13.0],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-13.0],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-9.0],
     ]];
 
     UILabel* titleLbl = [[UILabel alloc] init];
-    titleLbl.text = @"FC Mobile Bảng Điều Khiển v1.0";
-    titleLbl.textColor = [UIColor colorWithRed:0.25 green:0.95 blue:0.65 alpha:1.0];
-    titleLbl.font = [UIFont boldSystemFontOfSize:16.0];
+    titleLbl.text = @"FC Mobile Sandbox v2.0 (Full Đại Gia)";
+    titleLbl.textColor = [UIColor colorWithRed:0.25 green:0.96 blue:0.65 alpha:1.0];
+    titleLbl.font = [UIFont boldSystemFontOfSize:15.5];
     titleLbl.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:titleLbl];
 
     self.statsLabel = [[UILabel alloc] init];
-    self.statsLabel.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
-    self.statsLabel.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    self.statsLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
+    self.statsLabel.font = [UIFont monospacedSystemFontOfSize:10.8 weight:UIFontWeightMedium];
     self.statsLabel.numberOfLines = 2;
     self.statsLabel.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:self.statsLabel];
 
     self.endpointLabel = [[UILabel alloc] init];
-    self.endpointLabel.textColor = [UIColor colorWithRed:0.62 green:0.82 blue:1.0 alpha:1.0];
-    self.endpointLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.endpointLabel.textColor = [UIColor colorWithRed:0.62 green:0.84 blue:1.0 alpha:1.0];
+    self.endpointLabel.font = [UIFont monospacedSystemFontOfSize:10.2 weight:UIFontWeightRegular];
     self.endpointLabel.numberOfLines = 2;
     self.endpointLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     self.endpointLabel.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:self.endpointLabel];
 
+    self.modeButton = [self buildActionButtonWithTitle:@"Chế Độ: [SANDBOX ĐẠI GIA - KHÔNG CẦN VPN]"
+                                               bgColor:[UIColor colorWithRed:0.10 green:0.52 blue:0.35 alpha:1.0]
+                                                action:@selector(onToggleModeTapped)];
+    [stack addArrangedSubview:self.modeButton];
+
+    self.richRefillButton = [self buildActionButtonWithTitle:@"Bơm 999.999.999 Xu/Gems/FC + Mở Lại Star Pass"
+                                                     bgColor:[UIColor colorWithRed:0.76 green:0.46 blue:0.08 alpha:1.0]
+                                                      action:@selector(onRichRefillTapped)];
+    [stack addArrangedSubview:self.richRefillButton];
+
     self.fpsButton = [self buildActionButtonWithTitle:@"Khung Hình: 120 FPS (Bấm Đổi 60 / 30 FPS)"
-                                              bgColor:[UIColor colorWithRed:0.10 green:0.50 blue:0.34 alpha:1.0]
+                                              bgColor:[UIColor colorWithRed:0.15 green:0.40 blue:0.72 alpha:1.0]
                                                action:@selector(onCycleFpsTapped)];
     [stack addArrangedSubview:self.fpsButton];
 
     self.ultraButton = [self buildActionButtonWithTitle:@"Mở Khóa Đồ Họa Ultra & Điểm GPU Tối Đa"
-                                                bgColor:[UIColor colorWithRed:0.16 green:0.38 blue:0.72 alpha:1.0]
+                                                bgColor:[UIColor colorWithRed:0.42 green:0.26 blue:0.68 alpha:1.0]
                                                  action:@selector(onUnlockUltraTapped)];
     [stack addArrangedSubview:self.ultraButton];
-
-    self.http1Button = [self buildActionButtonWithTitle:@"Ép HTTP/1.1 Ghi Mẫu Protobuf: [ĐANG BẬT]"
-                                                bgColor:[UIColor colorWithRed:0.42 green:0.26 blue:0.66 alpha:1.0]
-                                                 action:@selector(onToggleHttp1Tapped)];
-    [stack addArrangedSubview:self.http1Button];
-
-    UIButton* exportBtn = [self buildActionButtonWithTitle:@"Xuất Dữ Liệu Game & Mẫu Protobuf Ra Tệp"
-                                                   bgColor:[UIColor colorWithRed:0.72 green:0.42 blue:0.10 alpha:1.0]
-                                                    action:@selector(onExportDataTapped)];
-    [stack addArrangedSubview:exportBtn];
 
     UIStackView* bottomRow = [[UIStackView alloc] init];
     bottomRow.axis = UILayoutConstraintAxisHorizontal;
     bottomRow.spacing = 8.0;
     bottomRow.distribution = UIStackViewDistributionFillEqually;
 
-    UIButton* clearBtn = [self buildActionButtonWithTitle:@"Xóa Gói Tin Cũ"
-                                                  bgColor:[UIColor colorWithRed:0.55 green:0.18 blue:0.20 alpha:1.0]
-                                                   action:@selector(onClearCapturesTapped)];
+    UIButton* exportBtn = [self buildActionButtonWithTitle:@"Sao Lưu Hồ Sơ Ra Tệp"
+                                                   bgColor:[UIColor colorWithRed:0.18 green:0.46 blue:0.52 alpha:1.0]
+                                                    action:@selector(onExportDataTapped)];
     UIButton* closeBtn = [self buildActionButtonWithTitle:@"Đóng Menu"
                                                   bgColor:[UIColor colorWithWhite:0.24 alpha:1.0]
                                                    action:@selector(togglePanel)];
-    [bottomRow addArrangedSubview:clearBtn];
+    [bottomRow addArrangedSubview:exportBtn];
     [bottomRow addArrangedSubview:closeBtn];
     [stack addArrangedSubview:bottomRow];
 
     self.feedbackLabel = [[UILabel alloc] init];
-    self.feedbackLabel.text = @"Gõ đúp 3 ngón tay bất kỳ lúc nào để mở / ẩn menu.";
+    self.feedbackLabel.text = @"Đã mở khóa Lv.60, Full Tiền, Star Pass Cao Cấp & Mua Cầu Thủ Có Ngay!";
     self.feedbackLabel.textColor = [UIColor colorWithRed:0.95 green:0.84 blue:0.45 alpha:1.0];
-    self.feedbackLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+    self.feedbackLabel.font = [UIFont systemFontOfSize:10.8 weight:UIFontWeightMedium];
     self.feedbackLabel.numberOfLines = 2;
     self.feedbackLabel.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:self.feedbackLabel];
 
     UILabel* creditLbl = [[UILabel alloc] init];
     creditLbl.text = @"Credit: Tran Trong";
-    creditLbl.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    creditLbl.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
     creditLbl.font = [UIFont boldSystemFontOfSize:11.5];
     creditLbl.textAlignment = NSTextAlignmentCenter;
     [stack addArrangedSubview:creditLbl];
@@ -380,32 +389,36 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
 
 - (void)refreshStatusLabels {
     if (!self.panelView || self.panelView.isHidden) return;
-    auto& engine = fcmobile::CaptureStorageEngine::Instance();
-    const auto cfg = engine.GetConfig();
+    auto& storage = fcmobile::CaptureStorageEngine::Instance();
+    auto& sbx = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    const auto cfg = storage.GetConfig();
+    const bool is_sbx = cfg.IsLocalSandboxMode();
 
     self.statsLabel.text = [NSString stringWithFormat:
-        @"FPS: %d | Ultra: %@ | Quảng cáo: ĐÃ TẮT\nGói RPC đã ghi: %llu (ProtoSSL:%llu | NSURL:%llu | ST:%llu)",
+        @"999.999.999 Xu/Gems/FC | Lv.60 | FPS: %d | Ultra: %@\nRPC Sandbox: %llu | Siêu Sao Đã Mua/Mở: %zu | Port: %d",
         cfg.target_fps,
         cfg.ultra_graphics_unlock ? @"BẬT" : @"TẮT",
-        static_cast<unsigned long long>(engine.TotalCapturedPairs()),
-        static_cast<unsigned long long>(engine.ProtoSSLPairs()),
-        static_cast<unsigned long long>(engine.NSURLPairs()),
-        static_cast<unsigned long long>(engine.SecureTransportPairs())];
+        static_cast<unsigned long long>(sbx.HandledBatchRpcCount()),
+        sbx.OwnedExtraCardCount(),
+        fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Port()];
 
-    const std::string last_ep = engine.LastCapturedEndpoint();
     const std::string last_tr = fcmobile::BootTraceLogger::Instance().LastEvent();
     self.endpointLabel.text = [NSString stringWithFormat:
-        @"API: %@\nTrace#%llu: %@",
-        [NSString stringWithUTF8String:last_ep.c_str()] ?: @"-",
+        @"Vùng VN: ĐÃ MỞ KHÓA (Không Cần VPN) | Quảng cáo: TẮT\nTrace#%llu: %@",
         static_cast<unsigned long long>(fcmobile::BootTraceLogger::Instance().EventCount()),
         [NSString stringWithUTF8String:last_tr.c_str()] ?: @"-"];
+
+    [self.modeButton setTitle:is_sbx
+        ? @"Chế Độ: [SANDBOX ĐẠI GIA - KHÔNG CẦN VPN]"
+        : @"Chế Độ: [KẾT NỐI MÁY CHỦ GỐC (PASSTHROUGH)]"
+                     forState:UIControlStateNormal];
+    self.modeButton.backgroundColor = is_sbx
+        ? [UIColor colorWithRed:0.10 green:0.52 blue:0.35 alpha:1.0]
+        : [UIColor colorWithRed:0.52 green:0.25 blue:0.18 alpha:1.0];
 
     [self.fpsButton setTitle:[NSString stringWithFormat:@"Khung Hình: %d FPS (Bấm Đổi 120 / 60 / 30)",
                                                         cfg.target_fps]
                     forState:UIControlStateNormal];
-    [self.http1Button setTitle:[NSString stringWithFormat:@"Ép HTTP/1.1 Ghi Mẫu Protobuf: [%@]",
-                                                          cfg.force_http1_for_capture ? @"ĐANG BẬT" : @"ĐANG TẮT"]
-                      forState:UIControlStateNormal];
 }
 
 - (void)togglePanel {
@@ -433,6 +446,30 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     });
 }
 
+- (void)onToggleModeTapped {
+    auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
+    cfg.network_mode = cfg.IsLocalSandboxMode() ? "passthrough_capture" : "local_sandbox";
+    if (cfg.IsLocalSandboxMode()) {
+        cfg.force_http1_for_capture = true;
+    }
+    fcmobile::CaptureStorageEngine::Instance().UpdateConfig(cfg);
+    if (auto* cb = ResolveControlBlockForUi()) {
+        cb->force_http1_flag = (cfg.IsLocalSandboxMode() || cfg.force_http1_for_capture) ? 1ULL : 0ULL;
+    }
+    self.feedbackLabel.text = cfg.IsLocalSandboxMode()
+        ? @"Đã chuyển sang SANDBOX ĐẠI GIA (Full Tiền, Mở Khóa, Không Cần VPN)!"
+        : @"Đã chuyển sang kết nối máy chủ gốc (cần khởi động lại game để đổi phiên).";
+    [self refreshStatusLabels];
+}
+
+- (void)onRichRefillTapped {
+    fcmobile::sandbox::FCMobileRichSandboxEngine::Instance()
+        .TriggerInstantRichRefillAndStarPassReset(true);
+    self.feedbackLabel.text =
+        @"Đã bơm đầy 999.999.999 Xu/Gems/FC Points, Lv.60 & làm mới quà Star Pass Lv.100!";
+    [self refreshStatusLabels];
+}
+
 - (void)onCycleFpsTapped {
     auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
     int next_fps = 120;
@@ -454,21 +491,8 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     [self refreshStatusLabels];
 }
 
-- (void)onToggleHttp1Tapped {
-    auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
-    cfg.force_http1_for_capture = !cfg.force_http1_for_capture;
-    fcmobile::CaptureStorageEngine::Instance().UpdateConfig(cfg);
-    if (auto* cb = ResolveControlBlockForUi()) {
-        cb->force_http1_flag = cfg.force_http1_for_capture ? 1ULL : 0ULL;
-    }
-    self.feedbackLabel.text = cfg.force_http1_for_capture
-        ? @"Đã BẬT ép HTTP/1.1 để ghi đầy đủ mẫu Protobuf rõ ràng (khuyên dùng)."
-        : @"Đã TẮT ép HTTP/1.1 (dùng giao thức gốc cho kết nối mới).";
-    [self refreshStatusLabels];
-}
-
 - (void)onExportDataTapped {
-    self.feedbackLabel.text = @"Đang trích xuất dữ liệu tải về & cấu hình ra ứng dụng Tệp...";
+    self.feedbackLabel.text = @"Đang sao lưu hồ sơ cầu thủ & cấu hình Sandbox ra ứng dụng Tệp...";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         size_t count = 0;
         uint64_t bytes = 0;
@@ -476,18 +500,11 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
         const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.feedbackLabel.text = [NSString stringWithFormat:
-                @"Đã xuất %zu tệp (%.2f MB) vào Tệp -> FC Mobile -> LocalSandbox/GameDataExport/%s",
+                @"Đã sao lưu %zu tệp (%.2f MB) vào Tệp -> FC Mobile -> LocalSandbox/GameDataExport/%s",
                 count, mb, folder.c_str()];
             [self refreshStatusLabels];
         });
     });
-}
-
-- (void)onClearCapturesTapped {
-    const size_t removed = fcmobile::CaptureStorageEngine::Instance().ClearCapturedFiles();
-    self.feedbackLabel.text =
-        [NSString stringWithFormat:@"Đã xóa sạch %zu tệp mẫu cũ trong LocalSandbox/captures/.", removed];
-    [self refreshStatusLabels];
 }
 
 @end
@@ -514,7 +531,6 @@ void InstallOverlayGestureSystem() {
                         [[FCMobileSandboxOverlayController shared] attachGesturesToAllWindows];
                     }];
 
-        // Re-scan after Haxe/EAGL/Metal game window swaps in during boot
         for (double delay_s : {1.0, 3.0, 6.0}) {
             dispatch_after(
                 dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay_s * NSEC_PER_SEC)),
@@ -522,7 +538,7 @@ void InstallOverlayGestureSystem() {
                     [[FCMobileSandboxOverlayController shared] attachGesturesToAllWindows];
                 });
         }
-        BootTraceLogger::Instance().Log("UI", "3-finger double-tap Vietnamese overlay armed");
+        BootTraceLogger::Instance().Log("UI", "3-finger double-tap Vietnamese v2.0 overlay armed");
     });
 }
 

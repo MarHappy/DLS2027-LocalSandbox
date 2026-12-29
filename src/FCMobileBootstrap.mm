@@ -1,13 +1,15 @@
 // FCMobileBootstrap.mm
-// Companion Dylib Entry Point (__attribute__((constructor))):
-//   1. Initializes Documents/LocalSandbox/{logs,captures,GameDataExport,Restore} & fcmobile_config.json
-//   2. Populates W^X-safe __DATA Hook Control Block (0x10c043f40) for DirtySDK ProtoSSL & HTTP/1.1 & FPS trampolines
-//   3. Installs <Security/SecureTransport.h> & NSURLSession transparent passthrough capture
-//   4. Arms Stage-1 Keychain compat & Stage-2 DeclaredAgeRange + 120FPS/Ultra + Vietnamese 3-finger console
+// Companion Dylib Entry Point (__attribute__((constructor))) for FC Mobile v28.0.01 LocalSandbox v2.0:
+//   1. Initializes Documents/LocalSandbox/{logs,captures,GameDataExport,Restore}, fcmobile_config.json & sandbox_state.json
+//   2. Loads bundled fcmobile_baseline.bin and boots local 127.0.0.1 HTTP/1.1 Rich Sandbox Server (Zero-VPN VN unlock!)
+//   3. Populates W^X-safe __DATA Hook Control Block (0x10c043f40) redirecting fcm23.prod.eacn.ea.com ProtoSSL to 127.0.0.1
+//      while allowing Akamai live CDNs (eafcmassets.akamaized.net / eaassets-a.akamaihd.net) straight through
+//   4. Arms LCSign Keychain compat, iOS 26 DeclaredAgeRange bypass, 120FPS/Ultra, AdBlock & Vietnamese 3-finger console
 
 #import "FCMobileCompatAndUnlock.h"
 #import "FCMobileCoreEngine.hpp"
 #import "FCMobileOverlay.h"
+#import "FCMobileSandboxServer.hpp"
 #import "MachORebind.hpp"
 
 #import <Foundation/Foundation.h>
@@ -24,7 +26,7 @@
 #include <mutex>
 
 // ============================================================================
-// Transparent Passthrough NSURLProtocol (Captures Nimble / EADP / Config JSON & Protobuf)
+// Transparent Passthrough & Local Sandbox NSURLProtocol
 // ============================================================================
 static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled";
 
@@ -58,7 +60,6 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
         return NO;
     }
 
-    // Never buffer range requests or large binary asset bundles (.viv/.zip/.pak/.bundle) in NSURLProtocol
     if ([request valueForHTTPHeaderField:@"Range"] != nil) {
         return NO;
     }
@@ -72,6 +73,9 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
 
     NSString* host = (url.host ?: @"").lowercaseString;
     const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
+    if (cfg.ShouldInterceptForLocalSandbox(host.UTF8String)) {
+        return YES;
+    }
     for (const auto& dom : cfg.capture_domains) {
         NSString* nsDom = [NSString stringWithUTF8String:dom.c_str()].lowercaseString;
         if (nsDom.length > 0 && [host hasSuffix:nsDom]) {
@@ -86,12 +90,52 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
 }
 
 - (void)startLoading {
+    const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
+    NSString* hostNs = (self.request.URL.host ?: @"");
+    const std::string hostCpp = hostNs.UTF8String;
+
+    // In local_sandbox mode, serve intercepted business domain requests directly in-memory!
+    if (cfg.IsLocalSandboxMode() && cfg.ShouldInterceptForLocalSandbox(hostCpp)) {
+        const std::string methodCpp = (self.request.HTTPMethod ?: @"GET").UTF8String;
+        NSString* pathAndQuery = self.request.URL.path.length > 0 ? self.request.URL.path : @"/";
+        if (self.request.URL.query.length > 0) {
+            pathAndQuery = [NSString stringWithFormat:@"%@?%@", pathAndQuery, self.request.URL.query];
+        }
+        std::string reqBody;
+        if (self.request.HTTPBody.length > 0) {
+            reqBody.assign(static_cast<const char*>(self.request.HTTPBody.bytes),
+                           self.request.HTTPBody.length);
+        }
+
+        int statusCode = 200;
+        std::string contentType = "application/x.binary";
+        std::string respBody;
+        fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().DispatchHttpRequest(
+            methodCpp, pathAndQuery.UTF8String, reqBody, statusCode, contentType, respBody);
+
+        NSDictionary<NSString*, NSString*>* respHeaders = @{
+            @"Content-Type": [NSString stringWithUTF8String:contentType.c_str()] ?: @"application/octet-stream",
+            @"Content-Length": [NSString stringWithFormat:@"%zu", respBody.size()],
+        };
+        NSHTTPURLResponse* httpResp = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL
+                                                                  statusCode:statusCode
+                                                                 HTTPVersion:@"HTTP/1.1"
+                                                                headerFields:respHeaders];
+        [self.client URLProtocol:self
+              didReceiveResponse:httpResp
+              cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+        if (!respBody.empty()) {
+            NSData* nsData = [NSData dataWithBytes:respBody.data() length:respBody.size()];
+            [self.client URLProtocol:self didLoadData:nsData];
+        }
+        [self.client URLProtocolDidFinishLoading:self];
+        return;
+    }
+
     NSMutableURLRequest* mutableReq = [self.request mutableCopy];
     [NSURLProtocol setProperty:@YES forKey:kFCMobileHandledKey inRequest:mutableReq];
     self.capturedBody = [NSMutableData data];
 
-    // Rewrite outbound VN region query/header tokens when bypass_region_lock is enabled
-    const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
     if (cfg.bypass_region_lock && mutableReq.URL != nil) {
         const std::string origUrl = (mutableReq.URL.absoluteString ?: @"").UTF8String;
         const std::string rewrittenUrl =
@@ -131,8 +175,7 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
               }
               [strongSelf.client URLProtocolDidFinishLoading:strongSelf];
 
-              // Record captured NSURLSession pair
-              if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+              if (cfg.log_all_requests && [response isKindOfClass:[NSHTTPURLResponse class]]) {
                   NSHTTPURLResponse* httpResp = (NSHTTPURLResponse*)response;
                   fcmobile::CapturedHttpExchange ex;
                   ex.channel = "NSURLSession";
@@ -211,17 +254,36 @@ int32_t Hook_ProtoSSLConnect(void* pState,
                              uint32_t uAddr,
                              int32_t iPort) {
     const std::string host = (pAddr != nullptr) ? std::string(pAddr) : "";
-    g_protossl_assembler.OnConnect(pState, host, iPort);
+    const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
+
+    if (cfg.IsLocalSandboxMode() && cfg.ShouldInterceptForLocalSandbox(host)) {
+        const int local_port = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Start();
+        if (local_port > 0) {
+            if (cfg.log_all_requests) {
+                g_protossl_assembler.OnConnect(pState, host, local_port);
+            }
+            fcmobile::BootTraceLogger::Instance().Log(
+                "Sandbox",
+                "Redirected ProtoSSL " + host + " -> 127.0.0.1:" + std::to_string(local_port) + " (iSecure=0)");
+            // DirtySDK ProtoSSLConnect natively supports iSecure == 0 plaintext TCP (verified @ 0x101b71d5c)!
+            return g_orig_ProtoSSLConnect(pState, 0, "127.0.0.1", 0x7F000001U, local_port);
+        }
+    }
+
+    if (cfg.log_all_requests) {
+        g_protossl_assembler.OnConnect(pState, host, iPort);
+    }
     fcmobile::BootTraceLogger::Instance().Log(
         "ProtoSSL",
-        "Connect host=" + (host.empty() ? "<ip>" : host) +
+        "Passthrough host=" + (host.empty() ? "<ip>" : host) +
             " port=" + std::to_string(iPort) + " secure=" + std::to_string(iSecure));
     return g_orig_ProtoSSLConnect(pState, iSecure, pAddr, uAddr, iPort);
 }
 
 int32_t Hook_ProtoSSLSend(void* pState, const char* pBuffer, int32_t iLength) {
     const int32_t sent = g_orig_ProtoSSLSend(pState, pBuffer, iLength);
-    if (sent > 0 && pBuffer != nullptr) {
+    if (sent > 0 && pBuffer != nullptr &&
+        fcmobile::CaptureStorageEngine::Instance().GetConfig().log_all_requests) {
         g_protossl_assembler.FeedClientBytes(pState, pBuffer, static_cast<size_t>(sent));
     }
     return sent;
@@ -229,11 +291,12 @@ int32_t Hook_ProtoSSLSend(void* pState, const char* pBuffer, int32_t iLength) {
 
 int32_t Hook_ProtoSSLRecv(void* pState, char* pBuffer, int32_t iLength) {
     const int32_t recvd = g_orig_ProtoSSLRecv(pState, pBuffer, iLength);
-    if (recvd > 0 && pBuffer != nullptr) {
-        g_protossl_assembler.FeedServerBytes(pState, pBuffer, static_cast<size_t>(recvd));
-    } else if (recvd < 0) {
-        // Negative return in DirtySDK ProtoSSLRecv indicates remote EOF / SOCKERR_CLOSED
-        g_protossl_assembler.OnClose(pState);
+    if (fcmobile::CaptureStorageEngine::Instance().GetConfig().log_all_requests) {
+        if (recvd > 0 && pBuffer != nullptr) {
+            g_protossl_assembler.FeedServerBytes(pState, pBuffer, static_cast<size_t>(recvd));
+        } else if (recvd < 0) {
+            g_protossl_assembler.OnClose(pState);
+        }
     }
     return recvd;
 }
@@ -244,7 +307,6 @@ void BindDirtySdkControlBlock(const fcmobile::RuntimeConfig& cfg) {
     const uintptr_t send_va    = static_cast<uintptr_t>(slide) + fcmobile::offsets::kProtoSSLSendVa;
     const uintptr_t recv_va    = static_cast<uintptr_t>(slide) + fcmobile::offsets::kProtoSSLRecvVa;
 
-    // Fingerprint verify prologue of ProtoSSLSend (`stp x22, x21, [sp, #-0x30]!` == 0xA9BD57F6)
     if (*reinterpret_cast<const uint32_t*>(send_va) != 0xA9BD57F6U) {
         fcmobile::BootTraceLogger::Instance().Log(
             "ProtoSSL", "Skipped control block bind (binary fingerprint mismatch)");
@@ -255,7 +317,6 @@ void BindDirtySdkControlBlock(const fcmobile::RuntimeConfig& cfg) {
     g_orig_ProtoSSLSend    = reinterpret_cast<ProtoSSLSendFn>(send_va);
     g_orig_ProtoSSLRecv    = reinterpret_cast<ProtoSSLRecvFn>(recv_va);
 
-    // Verify __DATA segment covers kDataHookControlBlockVa before writing
     bool data_range_ok = false;
     const uint32_t img_count = _dyld_image_count();
     for (uint32_t i = 0; i < img_count; ++i) {
@@ -285,12 +346,15 @@ void BindDirtySdkControlBlock(const fcmobile::RuntimeConfig& cfg) {
         return;
     }
 
+    // Always force HTTP/1.1 framing when local_sandbox is active so cpp-httplib serves keep-alive cleanly!
+    const bool need_http1 = cfg.IsLocalSandboxMode() || cfg.force_http1_for_capture;
+
     auto* cb = reinterpret_cast<fcmobile::FCMobileHookControlBlock*>(
         static_cast<uintptr_t>(slide) + fcmobile::offsets::kDataHookControlBlockVa);
     cb->on_protossl_connect = reinterpret_cast<void*>(&Hook_ProtoSSLConnect);
     cb->on_protossl_send    = reinterpret_cast<void*>(&Hook_ProtoSSLSend);
     cb->on_protossl_recv    = reinterpret_cast<void*>(&Hook_ProtoSSLRecv);
-    cb->force_http1_flag    = cfg.force_http1_for_capture ? 1ULL : 0ULL;
+    cb->force_http1_flag    = need_http1 ? 1ULL : 0ULL;
     cb->forced_fps_mode     = fcmobile::TargetFpsToEngineMode(cfg.target_fps);
     cb->ultra_unlock_flag   = cfg.ultra_graphics_unlock ? 1ULL : 0ULL;
     cb->reserved_slot       = 0ULL;
@@ -299,13 +363,13 @@ void BindDirtySdkControlBlock(const fcmobile::RuntimeConfig& cfg) {
 
     fcmobile::BootTraceLogger::Instance().Log(
         "ProtoSSL",
-        std::string("ControlBlock bound @ __DATA+0x10c043f40 (HTTP/1.1=") +
-            (cfg.force_http1_for_capture ? "ON" : "OFF") +
+        std::string("ControlBlock v2.0 bound (mode=") + cfg.network_mode +
+            ", HTTP/1.1=" + (need_http1 ? "ON" : "OFF") +
             ", FPS=" + std::to_string(cfg.target_fps) + ")");
 }
 
 // ============================================================================
-// 2. Apple <Security/SecureTransport.h> Transparent Stream Capture
+// 2. Apple <Security/SecureTransport.h> & NSURLSession Hooks
 // ============================================================================
 using SSLSetPeerDomainNameFn = OSStatus (*)(SSLContextRef, const char*, size_t);
 using SSLWriteFn             = OSStatus (*)(SSLContextRef, const void*, size_t, size_t*);
@@ -318,7 +382,8 @@ SSLReadFn              g_orig_SSLRead              = nullptr;
 SSLCloseFn             g_orig_SSLClose             = nullptr;
 
 OSStatus Hook_SSLSetPeerDomainName(SSLContextRef ctx, const char* peerName, size_t peerNameLen) {
-    if (ctx != nullptr && peerName != nullptr && peerNameLen > 0) {
+    if (ctx != nullptr && peerName != nullptr && peerNameLen > 0 &&
+        fcmobile::CaptureStorageEngine::Instance().GetConfig().log_all_requests) {
         g_securetransport_assembler.OnConnect(ctx, std::string(peerName, peerNameLen), 443);
     }
     auto fn = g_orig_SSLSetPeerDomainName
@@ -335,7 +400,8 @@ OSStatus Hook_SSLWrite(SSLContextRef ctx, const void* data, size_t dataLength, s
     size_t local_proc = 0;
     size_t* out_proc = processed ? processed : &local_proc;
     const OSStatus st = fn(ctx, data, dataLength, out_proc);
-    if ((st == errSecSuccess || st == errSSLWouldBlock) && *out_proc > 0 && data != nullptr) {
+    if ((st == errSecSuccess || st == errSSLWouldBlock) && *out_proc > 0 && data != nullptr &&
+        fcmobile::CaptureStorageEngine::Instance().GetConfig().log_all_requests) {
         g_securetransport_assembler.FeedClientBytes(
             ctx, static_cast<const char*>(data), *out_proc);
     }
@@ -350,13 +416,15 @@ OSStatus Hook_SSLRead(SSLContextRef ctx, void* data, size_t dataLength, size_t* 
     size_t local_proc = 0;
     size_t* out_proc = processed ? processed : &local_proc;
     const OSStatus st = fn(ctx, data, dataLength, out_proc);
-    if ((st == errSecSuccess || st == errSSLWouldBlock || st == errSSLClosedGraceful) &&
-        *out_proc > 0 && data != nullptr) {
-        g_securetransport_assembler.FeedServerBytes(
-            ctx, static_cast<const char*>(data), *out_proc);
-    }
-    if (st == errSSLClosedGraceful || st == errSSLClosedAbort) {
-        g_securetransport_assembler.OnClose(ctx);
+    if (fcmobile::CaptureStorageEngine::Instance().GetConfig().log_all_requests) {
+        if ((st == errSecSuccess || st == errSSLWouldBlock || st == errSSLClosedGraceful) &&
+            *out_proc > 0 && data != nullptr) {
+            g_securetransport_assembler.FeedServerBytes(
+                ctx, static_cast<const char*>(data), *out_proc);
+        }
+        if (st == errSSLClosedGraceful || st == errSSLClosedAbort) {
+            g_securetransport_assembler.OnClose(ctx);
+        }
     }
     return st;
 }
@@ -392,7 +460,6 @@ void InstallSecureTransportAndNSURLHooks() {
         IMP newImp = imp_implementationWithBlock(^NSArray<Class>*(id _self) {
             NSArray<Class>* orig = orig_protoClasses ? orig_protoClasses(_self, @selector(protocolClasses)) : @[];
             if (orig != nil && orig.count == 0) {
-                // Respect explicit empty protocolClasses (@[]) used by our own passthroughSession!
                 return orig;
             }
             NSMutableArray<Class>* arr = [NSMutableArray arrayWithObject:[FCMobileCaptureURLProtocol class]];
@@ -407,11 +474,11 @@ void InstallSecureTransportAndNSURLHooks() {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "SecureTransport + NSURLSession passthrough capture active");
+        "Network", "SecureTransport + NSURLSession v2.0 router active");
 }
 
 // ============================================================================
-// 3. Uncaught Exception & Fatal Signal Diagnostic Logger
+// 3. Uncaught Exception Diagnostic Logger
 // ============================================================================
 NSUncaughtExceptionHandler* g_prev_exception_handler = nullptr;
 
@@ -443,17 +510,24 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "logs" / "boot_trace.log").string();
         fcmobile::BootTraceLogger::Instance().Initialize(boot_log_path);
         fcmobile::BootTraceLogger::Instance().Log(
-            "BOOT", "FCMobileLocalSandbox v1.0 constructor initialized (com.ea.ios.fifamobile v28.0.01)");
+            "BOOT", "FCMobileLocalSandbox v2.0 constructor initialized (com.ea.ios.fifamobile v28.0.01)");
 
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // Load or seed fcmobile_config.json (Documents/LocalSandbox/fcmobile_config.json, fallback to bundle preset)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades v1.0 config to v2.0 local_sandbox!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
+            if (cfg.schema_version != "2.0.0") {
+                cfg.schema_version = "2.0.0";
+                cfg.network_mode = "local_sandbox";
+                cfg.force_http1_for_capture = true;
+                cfg.bypass_region_lock = true;
+                cfg.SaveToFile(user_cfg_path);
+            }
         } else {
             NSString* bundledCfg = [[NSBundle mainBundle] pathForResource:@"fcmobile_config" ofType:@"json"];
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
@@ -464,12 +538,38 @@ static void FCMobileSandboxConstructor() {
 
         fcmobile::CaptureStorageEngine::Instance().Initialize(sandbox_root_cpp, cfg);
 
-        // Stage 1: Early C/Mach-O hooks safe during dyld constructor time
+        // 2. Load bundled golden baseline (fcmobile_baseline.bin) & persistent rich sandbox state
+        auto& sbx_engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+        NSString* bundledBaseline = [[NSBundle mainBundle] pathForResource:@"fcmobile_baseline" ofType:@"bin"];
+        const std::string user_baseline_override =
+            (std::filesystem::path(sandbox_root_cpp) / "fcmobile_baseline.bin").string();
+        bool loaded_bl = false;
+        if (std::filesystem::exists(user_baseline_override)) {
+            loaded_bl = sbx_engine.LoadBaselineFromFile(user_baseline_override);
+        }
+        if (!loaded_bl && bundledBaseline.length > 0 &&
+            [[NSFileManager defaultManager] fileExistsAtPath:bundledBaseline]) {
+            loaded_bl = sbx_engine.LoadBaselineFromFile(bundledBaseline.UTF8String);
+        }
+
+        const std::string state_json_path =
+            (std::filesystem::path(sandbox_root_cpp) / "sandbox_state.json").string();
+        sbx_engine.InitializePersistence(state_json_path);
+
+        const int local_port = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Start();
+        fcmobile::BootTraceLogger::Instance().Log(
+            "Sandbox",
+            std::string("RichSandboxEngine v2.0 ready (baseline=") +
+                (loaded_bl ? "OK" : "FALLBACK") +
+                ", loopback=127.0.0.1:" + std::to_string(local_port) +
+                ", mode=" + cfg.network_mode + ")");
+
+        // 3. Stage 1: Early C/Mach-O hooks safe during dyld constructor time
         fcmobile::compat::InstallEarlyKeychainCompatHooks();
         BindDirtySdkControlBlock(cfg);
         InstallSecureTransportAndNSURLHooks();
 
-        // Stage 2: Post-main UIKit, Swift AgeRange, 120FPS/Ultra, AdBlock, and 3-finger Vietnamese overlay
+        // 4. Stage 2: Post-main UIKit, Swift AgeRange, 120FPS/Ultra, AdBlock, and Vietnamese 3-finger console
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil
@@ -481,7 +581,6 @@ static void FCMobileSandboxConstructor() {
                         fcmobile::ui::InstallOverlayGestureSystem();
                     }];
 
-        // Fallback dispatch on main queue in case dylib loads after DidFinishLaunching
         dispatch_async(dispatch_get_main_queue(), ^{
             fcmobile::compat::InstallRuntimeObjCAndSwiftHooks();
             fcmobile::ui::InstallOverlayGestureSystem();

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 package_fcmobile_ipa.py
-Builds LCSign-ready EA SPORTS FC Mobile v28.0.01 LocalSandbox IPA (v1.0):
+Builds LCSign-ready EA SPORTS FC Mobile v28.0.01 LocalSandbox IPA (v2.0):
   1. Strips App Store FairPlay SC_Info/* (.sinf/.supp/.supf/.supx) across main app & all embedded frameworks,
      plus old _CodeSignature/* so LCSign re-signs cleanly without installd / amfid errors.
   2. Patches Info.plist (UIFileSharingEnabled, LSSupportsOpeningDocumentsInPlace, CADisableMinimumFrameDurationOnPhone).
@@ -270,13 +270,15 @@ def make_unix_zipinfo(filename: str, is_exec: bool = False) -> zipfile.ZipInfo:
     return zi
 
 
-def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) -> None:
+def package_ipa(base_ipa: str, dylib_path: str, config_path: str, baseline_path: str, out_ipa: str) -> None:
     if not os.path.isfile(base_ipa):
         raise FileNotFoundError(f"Base IPA not found: {base_ipa}")
     if not os.path.isfile(dylib_path):
         raise FileNotFoundError(f"Compiled arm64 dylib not found: {dylib_path}")
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"Config JSON not found: {config_path}")
+    if not os.path.isfile(baseline_path):
+        raise FileNotFoundError(f"Golden baseline bundle not found: {baseline_path}")
 
     with open(dylib_path, "rb") as f:
         dylib_bytes = f.read()
@@ -287,6 +289,9 @@ def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) 
     with open(config_path, "rb") as f:
         config_bytes = f.read()
     json.loads(config_bytes.decode("utf-8"))  # Validate JSON
+    with open(baseline_path, "rb") as f:
+        baseline_bytes = f.read()
+    assert len(baseline_bytes) > 1000, "fcmobile_baseline.bin is unexpectedly small!"
 
     os.makedirs(os.path.dirname(os.path.abspath(out_ipa)), exist_ok=True)
     tmp_out = out_ipa + ".tmp"
@@ -310,6 +315,7 @@ def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) 
             if name in (
                 "Payload/FIFAMobile.app/Frameworks/libFCMobileSandbox.dylib",
                 "Payload/FIFAMobile.app/fcmobile_config.json",
+                "Payload/FIFAMobile.app/fcmobile_baseline.bin",
             ):
                 continue
 
@@ -352,6 +358,10 @@ def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) 
             make_unix_zipinfo("Payload/FIFAMobile.app/fcmobile_config.json", is_exec=False),
             config_bytes,
         )
+        zout.writestr(
+            make_unix_zipinfo("Payload/FIFAMobile.app/fcmobile_baseline.bin", is_exec=False),
+            baseline_bytes,
+        )
 
     if os.path.exists(out_ipa):
         os.remove(out_ipa)
@@ -364,6 +374,7 @@ def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) 
             raise RuntimeError(f"ZIP CRC verification failed on entry: {bad}")
         assert "Payload/FIFAMobile.app/Frameworks/libFCMobileSandbox.dylib" in zver.namelist()
         assert "Payload/FIFAMobile.app/fcmobile_config.json" in zver.namelist()
+        assert "Payload/FIFAMobile.app/fcmobile_baseline.bin" in zver.namelist()
         for n in zver.namelist():
             assert "/SC_Info/" not in n and "/_CodeSignature/" not in n, f"Residual signature/DRM entry: {n}"
 
@@ -388,11 +399,12 @@ def package_ipa(base_ipa: str, dylib_path: str, config_path: str, out_ipa: str) 
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Package FC Mobile v28.0.01 LocalSandbox IPA (v1.0)")
+    ap = argparse.ArgumentParser(description="Package FC Mobile v28.0.01 LocalSandbox IPA (v2.0)")
     ap.add_argument("--base-ipa", default=r"e:\com.ea.ios.fifamobile_28.0.01_und3fined.ipa")
     ap.add_argument("--dylib", default=r"E:\FCMobile-LocalSandbox\dist\libFCMobileSandbox.dylib")
     ap.add_argument("--config", default=r"E:\FCMobile-LocalSandbox\presets\fcmobile_config.json")
-    ap.add_argument("--out-ipa", default=r"E:\FCMobile_v28.0.01_LocalSandbox_v1.0.ipa")
+    ap.add_argument("--baseline", default=r"E:\FCMobile-LocalSandbox\presets\fcmobile_baseline.bin")
+    ap.add_argument("--out-ipa", default=r"E:\FCMobile_v28.0.01_LocalSandbox_v2.0.ipa")
     ap.add_argument("--dry-run-binary-test", action="store_true", help="Test ARM64 binary patching in memory only")
     args = ap.parse_args()
 
@@ -405,7 +417,7 @@ def main() -> int:
         print(json.dumps(report, indent=2))
         return 0
 
-    package_ipa(args.base_ipa, args.dylib, args.config, args.out_ipa)
+    package_ipa(args.base_ipa, args.dylib, args.config, args.baseline, args.out_ipa)
     return 0
 
 
