@@ -490,6 +490,10 @@ struct RuntimeConfig {
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30
     bool ultra_graphics_unlock = true;
+    bool bypass_region_lock = true;
+    std::string spoof_country_iso2 = "US";
+    std::string spoof_country_iso3 = "USA";
+    std::string spoof_mcc = "310";
     bool block_ads = true;
     bool log_all_requests = true;
     size_t max_capture_body_bytes = 4 * 1024 * 1024;
@@ -511,6 +515,10 @@ struct RuntimeConfig {
             cfg.force_http1_for_capture = j.value("force_http1_for_capture", cfg.force_http1_for_capture);
             cfg.target_fps = j.value("target_fps", cfg.target_fps);
             cfg.ultra_graphics_unlock = j.value("ultra_graphics_unlock", cfg.ultra_graphics_unlock);
+            cfg.bypass_region_lock = j.value("bypass_region_lock", cfg.bypass_region_lock);
+            cfg.spoof_country_iso2 = j.value("spoof_country_iso2", cfg.spoof_country_iso2);
+            cfg.spoof_country_iso3 = j.value("spoof_country_iso3", cfg.spoof_country_iso3);
+            cfg.spoof_mcc = j.value("spoof_mcc", cfg.spoof_mcc);
             cfg.block_ads = j.value("block_ads", cfg.block_ads);
             cfg.log_all_requests = j.value("log_all_requests", cfg.log_all_requests);
             cfg.max_capture_body_bytes = j.value("max_capture_body_bytes", cfg.max_capture_body_bytes);
@@ -545,6 +553,10 @@ struct RuntimeConfig {
             j["force_http1_for_capture"] = force_http1_for_capture;
             j["target_fps"] = target_fps;
             j["ultra_graphics_unlock"] = ultra_graphics_unlock;
+            j["bypass_region_lock"] = bypass_region_lock;
+            j["spoof_country_iso2"] = spoof_country_iso2;
+            j["spoof_country_iso3"] = spoof_country_iso3;
+            j["spoof_mcc"] = spoof_mcc;
             j["block_ads"] = block_ads;
             j["log_all_requests"] = log_all_requests;
             j["max_capture_body_bytes"] = max_capture_body_bytes;
@@ -574,6 +586,47 @@ struct RuntimeConfig {
             }
         }
         return false;
+    }
+
+    static bool IsBlockedRegionToken(const std::string& code) {
+        const std::string up = util::ToLowerAscii(util::TrimAscii(code));
+        return (up == "vn" || up == "vnm" || up == "452");
+    }
+
+    static std::string RewriteBlockedRegionQuery(const std::string& uri,
+                                                 const std::string& replacement_iso2 = "US") {
+        const size_t qpos = uri.find('?');
+        if (qpos == std::string::npos) return uri;
+        std::string out = uri.substr(0, qpos + 1);
+        const std::string qs = uri.substr(qpos + 1);
+        size_t pos = 0;
+        bool first = true;
+        while (pos <= qs.size()) {
+            size_t amp = qs.find('&', pos);
+            if (amp == std::string::npos) amp = qs.size();
+            const std::string pair = qs.substr(pos, amp - pos);
+            if (!first) out.push_back('&');
+            first = false;
+
+            const size_t eq = pair.find('=');
+            if (eq != std::string::npos) {
+                const std::string k = pair.substr(0, eq);
+                const std::string kl = util::ToLowerAscii(k);
+                const std::string v = pair.substr(eq + 1);
+                if ((kl == "country" || kl == "countrycode" || kl == "country_code" ||
+                     kl == "region" || kl == "clientcountry") &&
+                    IsBlockedRegionToken(v)) {
+                    out += k + "=" + replacement_iso2;
+                } else {
+                    out += pair;
+                }
+            } else {
+                out += pair;
+            }
+            if (amp == qs.size()) break;
+            pos = amp + 1;
+        }
+        return out;
     }
 };
 

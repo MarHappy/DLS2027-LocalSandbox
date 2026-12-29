@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 
 namespace fcmobile::compat {
 
@@ -146,6 +147,156 @@ OSStatus Hook_SecItemDelete(CFDictionaryRef query) {
     OSStatus st = fn(clean ? clean : query);
     if (clean) CFRelease(clean);
     return st;
+}
+
+// ============================================================================
+// 1B. Vietnam / Garena Region-Lock Bypass (NSLocale + CTCarrier + SKStorefront)
+// ============================================================================
+bool IsVietnamRegionString(NSString* val) {
+    if (!val || ![val isKindOfClass:[NSString class]] || val.length == 0) return false;
+    NSString* upper = [val uppercaseString];
+    return [upper isEqualToString:@"VN"] ||
+           [upper isEqualToString:@"VNM"] ||
+           [upper isEqualToString:@"452"];
+}
+
+void SwizzleLocaleClusterClass(Class cls, std::unordered_set<Method>& patched_methods) {
+    if (!cls) return;
+
+    // 1. -[NSLocale objectForKey:]
+    if (Method m = class_getInstanceMethod(cls, @selector(objectForKey:))) {
+        if (patched_methods.insert(m).second) {
+            using ObjForKeyFn = id (*)(id, SEL, id);
+            ObjForKeyFn origFn = reinterpret_cast<ObjForKeyFn>(method_getImplementation(m));
+            IMP newImp = imp_implementationWithBlock(^id(id _self, id key) {
+                id origVal = origFn ? origFn(_self, @selector(objectForKey:), key) : nil;
+                if ([key isKindOfClass:[NSString class]]) {
+                    if ([(NSString*)key isEqualToString:NSLocaleCountryCode] &&
+                        IsVietnamRegionString(origVal)) {
+                        return @"US";
+                    }
+                    if ([(NSString*)key isEqualToString:NSLocaleIdentifier] &&
+                        [origVal isKindOfClass:[NSString class]] &&
+                        ([(NSString*)origVal hasSuffix:@"_VN"] || [(NSString*)origVal hasSuffix:@"-VN"])) {
+                        return @"en_US";
+                    }
+                }
+                return origVal;
+            });
+            method_setImplementation(m, newImp);
+        }
+    }
+
+    // 2. -[NSLocale countryCode] & -[NSLocale regionCode]
+    for (NSString* selName in @[ @"countryCode", @"regionCode" ]) {
+        SEL sel = NSSelectorFromString(selName);
+        if (Method m = class_getInstanceMethod(cls, sel)) {
+            if (patched_methods.insert(m).second) {
+                using StrGetterFn = NSString* (*)(id, SEL);
+                StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
+                IMP newImp = imp_implementationWithBlock(^NSString*(id _self) {
+                    NSString* origVal = origFn ? origFn(_self, sel) : nil;
+                    if (IsVietnamRegionString(origVal)) {
+                        return @"US";
+                    }
+                    return origVal;
+                });
+                method_setImplementation(m, newImp);
+            }
+        }
+    }
+
+    // 3. -[NSLocale localeIdentifier]
+    if (Method m = class_getInstanceMethod(cls, @selector(localeIdentifier))) {
+        if (patched_methods.insert(m).second) {
+            using StrGetterFn = NSString* (*)(id, SEL);
+            StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
+            IMP newImp = imp_implementationWithBlock(^NSString*(id _self) {
+                NSString* origVal = origFn ? origFn(_self, @selector(localeIdentifier)) : nil;
+                if ([origVal isKindOfClass:[NSString class]] &&
+                    ([origVal hasSuffix:@"_VN"] || [origVal hasSuffix:@"-VN"] ||
+                     [origVal isEqualToString:@"vi"])) {
+                    return @"en_US";
+                }
+                return origVal;
+            });
+            method_setImplementation(m, newImp);
+        }
+    }
+}
+
+void InstallRegionLockBypassHooks() {
+    if (!CaptureStorageEngine::Instance().GetConfig().bypass_region_lock) return;
+
+    static std::atomic<bool> s_region_hooked{false};
+    if (s_region_hooked.exchange(true)) return;
+
+    std::unordered_set<Method> patched_methods;
+    SwizzleLocaleClusterClass([NSLocale class], patched_methods);
+    if (NSLocale* cur = [NSLocale currentLocale]) {
+        SwizzleLocaleClusterClass(object_getClass(cur), patched_methods);
+    }
+    if (NSLocale* sys = [NSLocale systemLocale]) {
+        SwizzleLocaleClusterClass(object_getClass(sys), patched_methods);
+    }
+    if (NSLocale* autoLoc = [NSLocale autoupdatingCurrentLocale]) {
+        SwizzleLocaleClusterClass(object_getClass(autoLoc), patched_methods);
+    }
+
+    // +[NSLocale preferredLanguages]: replace vi-VN / en-VN country suffix with en-US
+    if (Method m = class_getClassMethod([NSLocale class], @selector(preferredLanguages))) {
+        using PrefLangsFn = NSArray<NSString*>* (*)(id, SEL);
+        PrefLangsFn origFn = reinterpret_cast<PrefLangsFn>(method_getImplementation(m));
+        IMP newImp = imp_implementationWithBlock(^NSArray<NSString*>*(id _self) {
+            NSArray<NSString*>* orig = origFn ? origFn(_self, @selector(preferredLanguages)) : @[ @"en-US" ];
+            NSMutableArray<NSString*>* out = [NSMutableArray arrayWithCapacity:orig.count + 1];
+            for (NSString* lang in orig) {
+                NSString* upper = [lang uppercaseString];
+                if ([upper hasSuffix:@"-VN"] || [upper hasSuffix:@"_VN"] || [upper isEqualToString:@"VI"]) {
+                    [out addObject:@"en-US"];
+                } else {
+                    [out addObject:lang];
+                }
+            }
+            return out.count > 0 ? out : @[ @"en-US" ];
+        });
+        method_setImplementation(m, newImp);
+    }
+
+    // CoreTelephony CTCarrier (Vietnam SIM MCC 452 / ISO "vn" -> "310" / "us")
+    if (Class carrierCls = NSClassFromString(@"CTCarrier")) {
+        if (Method m = class_getInstanceMethod(carrierCls, NSSelectorFromString(@"isoCountryCode"))) {
+            using StrGetterFn = NSString* (*)(id, SEL);
+            StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
+            method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
+                NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"isoCountryCode")) : nil;
+                return IsVietnamRegionString(v) ? @"us" : v;
+            }));
+        }
+        if (Method m = class_getInstanceMethod(carrierCls, NSSelectorFromString(@"mobileCountryCode"))) {
+            using StrGetterFn = NSString* (*)(id, SEL);
+            StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
+            method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
+                NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"mobileCountryCode")) : nil;
+                return IsVietnamRegionString(v) ? @"310" : v;
+            }));
+        }
+    }
+
+    // StoreKit SKStorefront (Vietnam App Store "VNM" -> "USA")
+    if (Class sfCls = NSClassFromString(@"SKStorefront")) {
+        if (Method m = class_getInstanceMethod(sfCls, NSSelectorFromString(@"countryCode"))) {
+            using StrGetterFn = NSString* (*)(id, SEL);
+            StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
+            method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
+                NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"countryCode")) : nil;
+                return IsVietnamRegionString(v) ? @"USA" : v;
+            }));
+        }
+    }
+
+    BootTraceLogger::Instance().Log(
+        "RegionBypass", "Spoofed NSLocale/CTCarrier/SKStorefront VN/VNM/452 -> US/USA/310");
 }
 
 // ============================================================================
@@ -482,6 +633,7 @@ void InstallEarlyKeychainCompatHooks() {
     };
     sandbox::hook::InstallRebindings(entries);
     BootTraceLogger::Instance().Log("Compat", "Keychain SecItem* kSecAttrAccessGroup stripper active");
+    InstallRegionLockBypassHooks();
 }
 
 void InstallRuntimeObjCAndSwiftHooks() {

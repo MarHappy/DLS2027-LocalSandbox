@@ -90,6 +90,27 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
     [NSURLProtocol setProperty:@YES forKey:kFCMobileHandledKey inRequest:mutableReq];
     self.capturedBody = [NSMutableData data];
 
+    // Rewrite outbound VN region query/header tokens when bypass_region_lock is enabled
+    const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
+    if (cfg.bypass_region_lock && mutableReq.URL != nil) {
+        const std::string origUrl = (mutableReq.URL.absoluteString ?: @"").UTF8String;
+        const std::string rewrittenUrl =
+            fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(origUrl, cfg.spoof_country_iso2);
+        if (rewrittenUrl != origUrl) {
+            NSURL* newNsUrl = [NSURL URLWithString:[NSString stringWithUTF8String:rewrittenUrl.c_str()]];
+            if (newNsUrl != nil) mutableReq.URL = newNsUrl;
+        }
+        NSDictionary<NSString*, NSString*>* hdrs = [mutableReq.allHTTPHeaderFields copy];
+        for (NSString* hk in hdrs) {
+            NSString* lowK = hk.lowercaseString;
+            if ([lowK containsString:@"country"] &&
+                fcmobile::RuntimeConfig::IsBlockedRegionToken((hdrs[hk] ?: @"").UTF8String)) {
+                [mutableReq setValue:[NSString stringWithUTF8String:cfg.spoof_country_iso2.c_str()]
+                  forHTTPHeaderField:hk];
+            }
+        }
+    }
+
     __weak FCMobileCaptureURLProtocol* weakSelf = self;
     self.forwardTask = [[FCMobileCaptureURLProtocol passthroughSession]
         dataTaskWithRequest:mutableReq

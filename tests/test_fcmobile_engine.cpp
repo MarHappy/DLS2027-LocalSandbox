@@ -261,7 +261,17 @@ void TestConfigRoundTripAndStaticFilter() {
 
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
-    std::cout << "[PASS] 7/7 RuntimeConfig JSON persistence & static asset extension filter\n";
+
+    // Region-lock query rewrite verification (VN/VNM/452 -> US)
+    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("VN") == true);
+    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("vnm") == true);
+    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("452") == true);
+    assert(fcmobile::RuntimeConfig::IsBlockedRegionToken("US") == false);
+    const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
+        "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm", "US");
+    assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=US&lang=en&countryCode=US");
+
+    std::cout << "[PASS] 7/7 RuntimeConfig JSON persistence, static filter & VN region-lock bypass\n";
 }
 
 } // namespace
