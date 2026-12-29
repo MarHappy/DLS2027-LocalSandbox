@@ -306,8 +306,8 @@ inline void RemoveField(std::vector<ProtoField>& fields, uint32_t fn) {
 // ============================================================================
 namespace obfuscator {
 
-// Request URI: plain ASCII pre-session, or UTF-8 encoded Latin-1 codepoints of (byte * 175) & 0xFF.
-// Inverse of 175 mod 256 is 103 ((175 * 103) % 256 == 1).
+// Request URI: plain ASCII pre-session, or UTF-8 encoded Latin-1 codepoints of (byte * 87) & 0xFF.
+// Inverse of 87 mod 256 is 103 ((87 * 103) % 256 == 1).
 inline bool DecodeBatchUri(const std::string& wire_uri, std::string& out_plain_uri, bool& out_is_plain) {
     bool all_printable_ascii = !wire_uri.empty();
     for (unsigned char c : wire_uri) {
@@ -352,12 +352,12 @@ inline bool DecodeBatchUri(const std::string& wire_uri, std::string& out_plain_u
     return true;
 }
 
-// Helper for unit tests: encode URI with * 175 + UTF-8 Latin-1
+// Helper for unit tests: encode URI with * 87 + UTF-8 Latin-1
 inline std::string EncodeSessionUriForTest(const std::string& plain_uri) {
     std::string out;
     out.reserve(plain_uri.size() * 2);
     for (unsigned char c : plain_uri) {
-        const uint8_t obf = static_cast<uint8_t>((static_cast<uint32_t>(c) * 175U) & 0xFFU);
+        const uint8_t obf = static_cast<uint8_t>((static_cast<uint32_t>(c) * 87U) & 0xFFU);
         if (obf < 0x80U) {
             out.push_back(static_cast<char>(obf));
         } else {
@@ -376,17 +376,17 @@ inline std::string MultiplyBytesMod256(const std::string& in, uint8_t factor) {
     return out;
 }
 
-// Request body: * 103 when session obfuscated, untouched when pre-session plain
+// Request body: client encodes with * 87, so server decodes with * 103 ((87*103)%256 == 1)
 inline std::string DecodeRequestBytes(const std::string& raw, bool is_plain_uri) {
     return is_plain_uri ? raw : MultiplyBytesMod256(raw, 103U);
 }
 
 // Response body:
-//   - Pre-session (is_plain_uri == true): client multiplies by 245, so server multiplies by 93 ((93*245)%256 == 1)
-//   - In-session (is_plain_uri == false): client multiplies by 87, so server multiplies by 115 ((115*87)%256 == 1)
+//   - Pre-session (is_plain_uri == true): client decodes with * 245, so server encodes with * 93 ((93*245)%256 == 1)
+//   - In-session (is_plain_uri == false): client decodes with * 87, so server encodes with * 103 ((103*87)%256 == 1)
 inline std::string EncodeResponseBytes(const std::string& plain_resp, bool is_plain_uri) {
     if (plain_resp.empty()) return {};
-    return MultiplyBytesMod256(plain_resp, is_plain_uri ? 93U : 115U);
+    return MultiplyBytesMod256(plain_resp, is_plain_uri ? 93U : 103U);
 }
 
 inline std::string DecodeResponseBytesForTest(const std::string& wire_resp, bool is_plain_uri) {

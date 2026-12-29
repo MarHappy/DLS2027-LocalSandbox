@@ -92,7 +92,7 @@ std::string BuildClientBatchWireRequest(
         const std::string req_with_footer = plain_req + kFakeFooter11;
         const std::string wire_req = is_plain_uri
             ? req_with_footer
-            : obf::MultiplyBytesMod256(req_with_footer, 175U);
+            : obf::MultiplyBytesMod256(req_with_footer, 87U);
 
         batch.push_back(ProtoField::MakeGroup(1, {
             ProtoField::MakeString(1, wire_uri),
@@ -303,9 +303,8 @@ std::string ResolveBaselinePath() {
 
 void TestPlayfishObfuscatorAndGoldenBaselineLoad() {
     // Verify multiplicative inverses mod 256
-    assert(((175U * 103U) & 0xFFU) == 1U);
-    assert(((115U * 87U)  & 0xFFU) == 1U);
-    assert(((93U  * 245U) & 0xFFU) == 1U);
+    assert(((87U * 103U) & 0xFFU) == 1U);
+    assert(((93U * 245U) & 0xFFU) == 1U);
 
     const std::string orig_uri = "game/trademarket/card/24055214/priceAndOrderState/allRank?rank=5";
     const std::string enc_uri = obf::EncodeSessionUriForTest(orig_uri);
