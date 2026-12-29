@@ -2,9 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 build_fcmobile_baseline.py
-Extracts verified golden Protobuf & HTTP responses, verified high-value cardDefIds,
-and clean W_TUT_* / UNLOCK_* feature keys from real iPhone capture archive (LocalSandbox.zip)
-into a compact gzip-compressed binary bundle: presets/fcmobile_baseline.bin (magic "FCMBL002").
+Extracts verified golden Protobuf & HTTP responses (including gzip-compressed batches),
+verified high-value cardDefIds, and complete clean W_TUT_* / FEATURE_* / SYSTEM_* / UNLOCK_*
+feature & tutorial-completion keys from real iPhone capture archive (LocalSandbox.zip)
+into presets/fcmobile_baseline.bin (magic "FCMBL002").
 """
 
 import gzip
@@ -13,6 +14,21 @@ import os
 import struct
 import sys
 import zipfile
+import zlib
+
+
+def maybe_decompress(buf: bytes) -> bytes:
+    if len(buf) >= 2 and buf[0] == 0x1F and buf[1] == 0x8B:
+        try:
+            return gzip.decompress(buf)
+        except Exception:
+            pass
+    if len(buf) >= 2 and buf[0] == 0x78 and buf[1] in (0x01, 0x5E, 0x9C, 0xDA):
+        try:
+            return zlib.decompress(buf)
+        except Exception:
+            pass
+    return buf
 
 
 def read_varint(buf: bytes, pos: int):
@@ -39,6 +55,18 @@ def decode_batch_uri(raw_bytes: bytes):
     latin1 = raw_bytes.decode("utf-8").encode("latin1")
     dec = bytes((b * 103) & 0xFF for b in latin1)
     return dec.decode("utf-8", "replace"), False
+
+
+def is_forbidden_reverse_lock_key(key_name: str) -> bool:
+    if not key_name:
+        return True
+    up = key_name.upper()
+    # Never grant reverse lock keys (such as S8_FTUE_OBJECTIVE_Achievements_LOCK / DailyQuest_LOCK)
+    if up.endswith("_LOCK") and not up.endswith("_UNLOCK"):
+        return True
+    if up in ("S11_BARCLAY_CHALLENGE_FINISH", "FEATURE_DISABLED", "FEATURE_INFO", "FEATURE_KILL_SWITCH"):
+        return True
+    return False
 
 
 def extract_clean_protobuf_unlock_strings(buf: bytes, out_keys: set):
@@ -78,20 +106,53 @@ def extract_clean_protobuf_unlock_strings(buf: bytes, out_keys: set):
             if 5 <= ln <= 96:
                 try:
                     s = chunk.decode("ascii")
-                    if (s.startswith("W_TUT_") or s.startswith("UNLOCK_")) and all(
-                        ("A" <= c <= "Z") or ("a" <= c <= "z") or ("0" <= c <= "9") or c == "_" for c in s
+                    if (
+                        (s.startswith("W_TUT_") or s.startswith("UNLOCK_") or s.startswith("KEY_S"))
+                        and all(("A" <= c <= "Z") or ("a" <= c <= "z") or ("0" <= c <= "9") or c == "_" for c in s)
+                        and not is_forbidden_reverse_lock_key(s)
                     ):
                         out_keys.add(s)
                         continue
                 except Exception:
                     pass
-        elif wt == 3:
-            # Enter group; tags inside are parsed naturally until END_GROUP (wt == 4)
-            continue
-        elif wt == 4:
+        elif wt in (3, 4):
             continue
         else:
             break
+
+
+def parse_pb_dom(buf: bytes, pos: int = 0, end_fn: int = 0):
+    n = len(buf)
+    out = []
+    while pos < n:
+        try:
+            t, pos = read_varint(buf, pos)
+        except Exception:
+            break
+        fn, wt = t >> 3, t & 7
+        if wt == 4:
+            if fn == end_fn:
+                return out, pos
+            break
+        if wt == 0:
+            v, pos = read_varint(buf, pos)
+            out.append((fn, 0, v))
+        elif wt == 1:
+            out.append((fn, 1, buf[pos : pos + 8]))
+            pos += 8
+        elif wt == 5:
+            out.append((fn, 5, buf[pos : pos + 4]))
+            pos += 4
+        elif wt == 2:
+            ln, pos = read_varint(buf, pos)
+            out.append((fn, 2, buf[pos : pos + ln]))
+            pos += ln
+        elif wt == 3:
+            sub, pos = parse_pb_dom(buf, pos, fn)
+            out.append((fn, 3, sub))
+        else:
+            break
+    return out, pos
 
 
 def build_baseline(zip_path: str, out_path: str) -> None:
@@ -103,7 +164,7 @@ def build_baseline(zip_path: str, out_path: str) -> None:
     card_prices = {}     # cardDefId (int) -> price (int)
     unlock_keys = set()
 
-    # Core mandatory feature & mode unlock keys (guaranteed even if not encountered in one session)
+    # Complete verified feature, HubConfig, and FTUE-skip keys (both W_TUT_*, FEATURE_*, SYSTEM_*, UNLOCK_*)
     mandatory_keys = [
         "W_TUT_ROSTER_UPDATE_COMPLETED_SEASON_5",
         "W_TUT_TEAM_CREST_SELECTED",
@@ -113,6 +174,16 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         "W_TUT_S11_FTUE_UNLOCK_ONMAINMENU",
         "W_TUT_FTUE_SEASON11_KO_TUTORIALEND_14",
         "W_TUT_SYSTEM_IS_INTRO_FLOW_COMPLETED_KEY",
+        "W_TUT_SYSTEM_IS_ALERTS_ENABLED_KEY",
+        "SYSTEM_IS_INTRO_FLOW_COMPLETED_KEY",
+        "SYSTEM_IS_ALERTS_ENABLED_KEY",
+        "SYSTEM_IS_NOTIFICATION_ENABLED_KEY",
+        "FEATURE_LIVEEVENT_KEY",
+        "FEATURE_OFFERWALL_KEY",
+        "FEATURE_LOGINREWARD_KEY",
+        "FEATURE_NEWS_ALERT_KEY_GR2",
+        "FEATURE_PLAYER_ROLE_SETTING",
+        "FEATURE_UNLOCK_TEAMSKILLMOVE",
         "W_TUT_AUCTION_UNLOCK",
         "W_TUT_FEATURE_AUCTION",
         "W_TUT_FEATURE_TRADEMARKET_KEY",
@@ -120,15 +191,20 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         "W_TUT_FEATURE_GAMEPLAN",
         "W_TUT_GAMEPLAN_UNLOCK",
         "W_TUT_FEATURE_SUBSTITUTE",
+        "W_TUT_FEATURE_CHEMISTRY",
         "W_TUT_FEATURE_STAR_PASS",
         "W_TUT_FEATURE_STARGATE_KEY",
         "W_TUT_FEATURE_ACTIVITY_KEY",
         "W_TUT_ACTIVITY_UNLOCK",
         "W_TUT_FEATURE_LIVEEVENT_KEY",
         "W_TUT_FEATURE_LOGINREWARD_KEY",
+        "W_TUT_FEATURE_NEWS_ALERT_KEY_GR2",
+        "W_TUT_FEATURE_POPUP",
         "W_TUT_FEATURE_OBJECTIVES",
         "W_TUT_FEATURE_PLAYER_ROLE_SETTING",
         "W_TUT_FEATURE_TEAMBADGE",
+        "W_TUT_TEAMBADGE_INTRO_BADGEGROUP",
+        "W_TUT_FEATURE_TOURNAMENTS",
         "W_TUT_FEATURE_ITEM_EXCHANGE",
         "W_TUT_PLAYER_EXCHANGE",
         "W_TUT_FEATUREINFO_SEASON11_EXCHANGE_HOME",
@@ -137,9 +213,11 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         "W_TUT_OPTIONALGUIDE_SEASON11_LOCKERROOM_COMPLETE",
         "W_TUT_FEATUREINFO_SEASON11_STARSIGNING_HOME",
         "W_TUT_FEATURE_LEAGUE_KEY",
+        "W_TUT_FEATURE_RTSAS_KEY",
         "W_TUT_FEATURE_MANAGER_PVP_KEY",
         "W_TUT_FEATURE_SKILL_BOOST",
         "W_TUT_FOOTBALL_CENTRE_KEY",
+        "W_TUT_VSA_TUT_COMPLETE_KEY",
         "W_TUT_DR2_VSA_NEWSEASON",
         "W_TUT_DR2_H2H_NEWSEASON",
         "W_TUT_DR2_H2H_ENTRANCE_COMPLETE",
@@ -152,6 +230,19 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         "W_TUT_UNLOCK_PLAYCENTER",
         "W_TUT_UNLOCK_STORE",
         "W_TUT_UNLOCK_SAS",
+        "W_TUT_HOMETEAM_REWARD",
+        "W_TUT_S11_HOMETEAM_REWARD_CLAIMED",
+        "W_TUT_S11_CREST_SELECT",
+        "W_TUT_S11_Crest_select",
+        "W_TUT_S11_CREST_SELECT_BACK",
+        "W_TUT_S11_CREST_SELECT_BACK_COM",
+        "W_TUT_S11_CAMPAIGN_FTUE_CREATE_NAME",
+        "W_TUT_S11_Campaign_FTUE_Create_Name",
+        "W_TUT_S11_Campaign_FTUE_Claim_Team_Reward",
+        "W_TUT_S11_Campaign_FTUE_C1_SKILLGAME_DONE",
+        "W_TUT_S11_Campaign_FTUE_Claim_Player",
+        "W_TUT_S11_Campaign_FTUE_Draft_Intro",
+        "W_TUT_S9_Campaign_FTUE_UNLOCK_C2",
         "UNLOCK_KICKOFF_LOGIN",
         "UNLOCK_KICKOFF_LOGIN_0924",
     ]
@@ -172,8 +263,9 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         lines = z.read("LocalSandbox/logs/traffic_capture.jsonl").splitlines()
 
         for line in lines:
+            if not line.strip():
+                continue
             rec = json.loads(line)
-            host = rec.get("host", "")
             uri = rec.get("uri", "")
             path_only = uri.split("?", 1)[0]
             st = rec.get("status_code", 0)
@@ -181,7 +273,7 @@ def build_baseline(zip_path: str, out_path: str) -> None:
             pf = rec.get("response_file", "")
 
             if st == 200 and path_only in raw_http_keep and pf and (cap_prefix + pf) in names:
-                body = z.read(cap_prefix + pf)
+                body = maybe_decompress(z.read(cap_prefix + pf))
                 if len(body) >= len(http_templates.get(path_only, b"")):
                     http_templates[path_only] = body
 
@@ -190,14 +282,17 @@ def build_baseline(zip_path: str, out_path: str) -> None:
             if not rf or not pf or (cap_prefix + rf) not in names or (cap_prefix + pf) not in names:
                 continue
 
-            rbin = z.read(cap_prefix + rf)
-            pbin = z.read(cap_prefix + pf)
+            rbin = maybe_decompress(z.read(cap_prefix + rf))
+            pbin = maybe_decompress(z.read(cap_prefix + pf))
 
             # Parse batch request calls
             p = 0
             calls = []
             while p < len(rbin):
-                t, p = read_varint(rbin, p)
+                try:
+                    t, p = read_varint(rbin, p)
+                except Exception:
+                    break
                 fn, wt = t >> 3, t & 7
                 if fn == 1 and wt == 3:
                     u = ""
@@ -224,7 +319,10 @@ def build_baseline(zip_path: str, out_path: str) -> None:
             p = 0
             idx = 0
             while p < len(pbin) and idx < len(calls):
-                t, p = read_varint(pbin, p)
+                try:
+                    t, p = read_varint(pbin, p)
+                except Exception:
+                    break
                 if (t >> 3) == 1 and (t & 7) == 3:
                     rst = 0
                     rf2 = b""
@@ -245,7 +343,7 @@ def build_baseline(zip_path: str, out_path: str) -> None:
 
                     if u.startswith("game/unlockkey/") and "/grant/" in u:
                         kname = u.split("/grant/", 1)[1].split("?", 1)[0]
-                        if kname:
+                        if kname and not is_forbidden_reverse_lock_key(kname):
                             unlock_keys.add(kname)
 
                     if rst != 200:
@@ -272,7 +370,6 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                                 ql, qp = read_varint(dec, qp)
                                 qp += ql
 
-                    # Skip transient per-cursor notification polling & empty mark/grant spam
                     if u.startswith("game/notification/unread/") or u.startswith("game/notification/mark/"):
                         continue
                     if u.startswith("game/unlockkey/") and "/grant/" in u:
@@ -280,7 +377,6 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                     if u.startswith("game/telemetry/"):
                         continue
 
-                    # Keep latest/richest response for each route (and also store path-without-query alias!)
                     rpc_templates[u] = dec
                     u_no_q = u.split("?", 1)[0]
                     if u_no_q not in rpc_templates or len(dec) >= len(rpc_templates[u_no_q]):
@@ -289,6 +385,38 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                     _, p = read_varint(pbin, p)
                 else:
                     break
+
+    # Extract ALL 392 Tutorial._completedKey (f3) from game/tutorial/get_data (both exact-case & upper-case!)
+    if "game/tutorial/get_data" in rpc_templates:
+        tdom, _ = parse_pb_dom(rpc_templates["game/tutorial/get_data"])
+        for fn, wt, val in tdom:
+            if fn == 1 and wt == 3:
+                for sfn, swt, sval in val:
+                    if sfn == 3 and swt == 2 and sval:
+                        ck = sval.decode("utf-8", "replace").strip()
+                        if ck:
+                            k_exact = ck if ck.startswith("W_TUT_") else ("W_TUT_" + ck)
+                            k_upper = k_exact.upper()
+                            if not is_forbidden_reverse_lock_key(k_exact):
+                                unlock_keys.add(k_exact)
+                            if not is_forbidden_reverse_lock_key(k_upper):
+                                unlock_keys.add(k_upper)
+
+    # Extract ALL positive CondType 10 keys from game/hubconfig/getUserHubConfig
+    if "game/hubconfig/getUserHubConfig" in rpc_templates:
+        hdom, _ = parse_pb_dom(rpc_templates["game/hubconfig/getUserHubConfig"])
+        for fn, wt, val in hdom:
+            if fn == 1 and wt == 3:
+                for k, t, v in val:
+                    if k == 9 and t == 3:
+                        cd = {ck: cv for ck, ct, cv in v if ct != 3}
+                        if cd.get(1) == 10 and cd.get(14, 0) != 1 and isinstance(cd.get(6), bytes):
+                            hk = cd[6].decode("utf-8", "replace").strip()
+                            if hk and not is_forbidden_reverse_lock_key(hk):
+                                unlock_keys.add(hk)
+
+    # Final safety sweep: guarantee zero reverse *_LOCK keys
+    unlock_keys = {k for k in unlock_keys if not is_forbidden_reverse_lock_key(k)}
 
     # Patch both HTTP /g/game/system/settings and batch RPC game/system/settings so batch_checksum_enabled is "false"
     target_seq = b"\x0b\n\x16batch_checksum_enabled\x12\x04true\x0c"
@@ -300,6 +428,9 @@ def build_baseline(zip_path: str, out_path: str) -> None:
     for rk in list(rpc_templates.keys()):
         if "system/settings" in rk and target_seq in rpc_templates[rk]:
             rpc_templates[rk] = rpc_templates[rk].replace(target_seq, repl_seq)
+
+    # Replace oversized 678KB tutorial/get_data in baseline with empty bytes (0 forced tutorial scripts!)
+    rpc_templates["game/tutorial/get_data"] = b""
 
     # Assemble binary entries
     entries = []

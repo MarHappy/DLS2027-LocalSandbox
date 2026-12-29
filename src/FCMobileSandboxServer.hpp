@@ -53,6 +53,7 @@ constexpr int64_t kCurrencyFifaVoucher = -1689191408LL;  // FIFAVOUCHER (FC Poin
 constexpr int64_t kCurrencyRankToken   = -2125520411LL;  // Rank-Up / Event Token
 constexpr int64_t kCurrencyTransferTok = 39574129LL;     // Training Transfer Token
 constexpr int64_t kCurrencyGachaToken  = -1754040991LL;  // Box / Star Token
+constexpr int64_t kCurrencyUserLevel   = -1179361713LL;  // User Account Level Currency Group
 
 // ============================================================================
 // 1. Lossless Google Protobuf Wire-Format DOM (Supports Groups WT=3 / WT=4)
@@ -487,7 +488,9 @@ public:
                 } catch (...) {
                 }
             } else if (kind == 4) {
-                if (!key.empty()) unlocked_keys_.insert(key);
+                if (!key.empty() && !IsForbiddenReverseLockKey(key)) {
+                    unlocked_keys_.insert(key);
+                }
             }
         }
 
@@ -691,6 +694,32 @@ private:
         EnsureMandatoryUnlockKeysLocked();
     }
 
+    static int64_t ComputeJavaStringHashCode(const std::string& s) {
+        uint32_t h = 0;
+        for (unsigned char c : s) {
+            h = h * 31U + static_cast<uint32_t>(c);
+        }
+        return static_cast<int64_t>(static_cast<int32_t>(h));
+    }
+
+    static bool IsForbiddenReverseLockKey(const std::string& key_name) {
+        if (key_name.empty()) return true;
+        std::string up = key_name;
+        for (char& c : up) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        const bool ends_lock = up.size() >= 5 && up.compare(up.size() - 5, 5, "_LOCK") == 0;
+        const bool ends_unlock = up.size() >= 7 && up.compare(up.size() - 7, 7, "_UNLOCK") == 0;
+        if (ends_lock && !ends_unlock) return true;
+        if (up == "S11_BARCLAY_CHALLENGE_FINISH" ||
+            up == "FEATURE_DISABLED" ||
+            up == "FEATURE_INFO" ||
+            up == "FEATURE_KILL_SWITCH") {
+            return true;
+        }
+        return false;
+    }
+
     static std::string StripBatchChecksumTrueFlag(std::string raw) {
         static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
         static const std::string kFalseSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x05" "false\x0c", 32);
@@ -698,6 +727,32 @@ private:
         while ((pos = raw.find(kTrueSeq, pos)) != std::string::npos) {
             raw.replace(pos, kTrueSeq.size(), kFalseSeq);
             pos += kFalseSeq.size();
+        }
+        if (!raw.empty()) {
+            // Ensure all HubConfig CondType 92 feature switches are explicitly enabled
+            static const char* const kRequiredTrueFlags[] = {
+                "team_badge_enabled",
+                "mmpvp_division_rival",
+                "locker_room_enabled",
+                "player_exchange_enabled",
+                "trade_market_enabled",
+                "store_enabled",
+                "objectives_enabled",
+                "rtpvp_division_rival",
+                "sas_division_rival",
+            };
+            std::vector<ProtoField> extra;
+            for (const char* flag_name : kRequiredTrueFlags) {
+                if (raw.find(flag_name) == std::string::npos) {
+                    extra.push_back(ProtoField::MakeGroup(1, {
+                        ProtoField::MakeString(1, flag_name),
+                        ProtoField::MakeString(2, "true"),
+                    }));
+                }
+            }
+            if (!extra.empty()) {
+                raw.append(pb::SerializeMessage(extra));
+            }
         }
         return raw;
     }
@@ -774,29 +829,76 @@ private:
             return {};
         }
         if (path == "game/user/team/set") {
+            const size_t tpos = query.find("teamId=");
+            if (tpos != std::string::npos) {
+                try {
+                    const int64_t tid = std::stoll(query.substr(tpos + 7));
+                    if (tid > 0) {
+                        team_id_ = tid;
+                        SaveStateToDiskLocked();
+                    }
+                } catch (...) {
+                }
+            }
             QueueUserSnapshotNotificationLocked();
             return {};
         }
+        if (path.rfind("game/user/uniform/set/", 0) == 0) {
+            return pb::SerializeMessage({
+                ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, 1),
+                    ProtoField::MakeVarint(2, team_id_),
+                    ProtoField::MakeVarint(3, 0),
+                }),
+                ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, 2),
+                    ProtoField::MakeVarint(2, team_id_),
+                    ProtoField::MakeVarint(3, 1),
+                }),
+            });
+        }
 
-        // 5. Full Feature Unlocks & FTUE Skip (Zero Grinding)
+        // 5. Full Feature Unlocks & 100% FTUE Skip (Zero Grinding, Zero Forced Tutorial)
         if (path == "game/unlockkey/getallkeys") {
             return BuildAllUnlockKeysResponseLocked();
         }
         if (path.rfind("game/unlockkey/", 0) == 0 && path.find("/grant/") != std::string::npos) {
             const size_t gpos = path.find("/grant/");
             const std::string kname = path.substr(gpos + 7);
-            if (!kname.empty()) {
+            if (!kname.empty() && !IsForbiddenReverseLockKey(kname)) {
                 unlocked_keys_.insert(kname);
                 SaveStateToDiskLocked();
+            }
+            if (path.rfind("game/unlockkey/v2/grant/", 0) == 0 && !kname.empty()) {
+                return pb::SerializeMessage({
+                    ProtoField::MakeGroup(1, {
+                        ProtoField::MakeString(1, kname),
+                        ProtoField::MakeVarint(9, static_cast<int64_t>(NowEpochMs())),
+                        ProtoField::MakeVarint(10, ComputeJavaStringHashCode(kname)),
+                    }),
+                    ProtoField::MakeVarint(5, kDefaultUserId),
+                });
             }
             return {};
         }
         if (path == "game/tutorial/get") {
+            // UserTutorial: f4=_forcedFlowTutorialVersion(1), f5=_completedForcedFlowTutorial(1 = COMPLETED!)
             return pb::SerializeMessage({
-                ProtoField::MakeVarint(4, 1), // tutorial completed
-                ProtoField::MakeVarint(5, 0),
+                ProtoField::MakeVarint(4, 1),
+                ProtoField::MakeVarint(5, 1),
                 ProtoField::MakeVarint(7, kDefaultUserId),
             });
+        }
+        if (path == "game/tutorial/get_data" ||
+            path.rfind("game/tutorial/complete", 0) == 0 ||
+            path.rfind("game/tutorial/step", 0) == 0) {
+            return {};
+        }
+        if (path == "game/hubconfig/getUserHubConfig") {
+            return BuildUnlockedHubConfigLocked();
+        }
+        if (path == "game/campaign/get") {
+            return BuildUnlockedCampaignsLocked();
         }
         if (path == "game/featureban/list") {
             return pb::SerializeMessage({ProtoField::MakeVarint(5, kDefaultUserId)});
@@ -804,14 +906,29 @@ private:
 
         // 6. Store Config (100% Real-Money MTX / StarPass / Boxes converted to 100 Coins / 10 Gems)
         if (path.rfind("game/store/get_config", 0) == 0) {
-            const std::string raw_cfg = FindTemplateLocked(full_uri, path);
+            std::string raw_cfg;
+            auto exact_it = rpc_templates_.find(full_uri);
+            if (exact_it != rpc_templates_.end()) {
+                raw_cfg = exact_it->second;
+            } else {
+                auto path_it = rpc_templates_.find(path);
+                if (path_it != rpc_templates_.end()) {
+                    raw_cfg = path_it->second;
+                } else {
+                    auto base_it = rpc_templates_.find("game/store/get_config_by_type/base");
+                    if (base_it != rpc_templates_.end()) raw_cfg = base_it->second;
+                }
+            }
             return ConvertStoreConfigToInGameCurrencyLocked(raw_cfg);
         }
 
-        // 7. Store Purchases & Pack Opening (Instant Superstar + Currency Rewards)
+        // 7. Store Purchases, Gacha Pools, Selectable Packs & Objectives Claim
         if (path.rfind("game/store/buy/", 0) == 0 ||
             path.rfind("game/store/buy_with_wildcard/", 0) == 0) {
             return HandleStoreBuyLocked(path, query);
+        }
+        if (path == "game/playerItemPool/purchase") {
+            return HandlePlayerItemPoolPurchaseLocked(plain_req);
         }
         if (path.rfind("game/card/pack/open2/", 0) == 0) {
             return HandleCardPackOpen2Locked(path);
@@ -820,10 +937,12 @@ private:
             return HandleCardPackOpenMultipleLocked();
         }
         if (path.rfind("game/card/pack/applySelectablePack/", 0) == 0) {
-            const int64_t star_cid = NextSuperstarCardDefIdLocked();
-            const OwnedPlayerCard added = AddCardToRosterLocked(star_cid, 4);
-            SaveStateToDiskLocked();
-            return BuildPackItemViewListResponseLocked({added}, 0, {});
+            return HandleApplySelectablePackLocked(path, query);
+        }
+        if (path.rfind("game/objectives/claim", 0) == 0 ||
+            path.rfind("game/loginbonus/claim", 0) == 0 ||
+            path.rfind("game/dailyActivities/claim", 0) == 0) {
+            return HandleQuestOrBonusClaimLocked();
         }
 
         // 8. Full Premium Star Pass (StarPass10005: Lv.100, Premium Unlocked, All Rewards Claimable)
@@ -920,7 +1039,12 @@ private:
 
         // 11. Notification Queue (Delivers Pack Opening animations, User currency refreshes & Order alerts)
         if (path.rfind("game/notification/unread/", 0) == 0) {
-            return DrainPendingNotificationsLocked();
+            int64_t cursor = 0;
+            try {
+                cursor = std::stoll(path.substr(std::strlen("game/notification/unread/")));
+            } catch (...) {
+            }
+            return DrainPendingNotificationsLocked(cursor);
         }
         if (path.rfind("game/notification/mark/", 0) == 0 || path == "game/notification/limits") {
             return {};
@@ -970,17 +1094,82 @@ private:
         it = rpc_templates_.find(path_only);
         if (it != rpc_templates_.end()) return it->second;
 
-        // Prefix match for parameterized routes (e.g., divisionrivalmode/getInfo, leaderboard/overall-rank, cupmode/getInfoPreview/*)
+        // Prefix match for parameterized routes: deterministically select the richest captured template
         const size_t last_slash = path_only.rfind('/');
         if (last_slash != std::string::npos && last_slash > 5) {
             const std::string parent_prefix = path_only.substr(0, last_slash + 1);
+            const std::string* best_tpl = nullptr;
+            std::string best_key;
             for (const auto& kv : rpc_templates_) {
                 if (kv.first.rfind(parent_prefix, 0) == 0) {
-                    return kv.second;
+                    if (best_tpl == nullptr ||
+                        kv.second.size() > best_tpl->size() ||
+                        (kv.second.size() == best_tpl->size() && kv.first < best_key)) {
+                        best_tpl = &kv.second;
+                        best_key = kv.first;
+                    }
+                }
+            }
+            if (best_tpl != nullptr) return *best_tpl;
+        }
+        return {};
+    }
+
+    std::string BuildUnlockedHubConfigLocked() const {
+        const std::string tpl = FindTemplateLocked("game/hubconfig/getUserHubConfig", "game/hubconfig/getUserHubConfig");
+        std::vector<ProtoField> top;
+        if (tpl.empty() || !pb::ParseMessage(tpl, top)) return tpl;
+
+        for (auto& f : top) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                // Extend tile end timestamp (f3) if expiring before 2030 so active event tiles never vanish
+                for (auto& tf : f.group_fields) {
+                    if (tf.field_num == 3 && tf.wire_type == 0 &&
+                        tf.SignedVarint() > 1700000000LL && tf.SignedVarint() < 1924991999LL) {
+                        tf.varint_val = static_cast<uint64_t>(1924991999LL);
+                    }
+                }
+                // Strip all positive lock conditions (CondType 1 device lock, CondType 10 unlockkey lock, CondType 92 killswitch)
+                // while preserving negated (f14 == 1) hide conditions
+                f.group_fields.erase(
+                    std::remove_if(f.group_fields.begin(), f.group_fields.end(),
+                                   [](const ProtoField& tf) {
+                                       if (tf.field_num != 9 || tf.wire_type != 3) return false;
+                                       for (const auto& cf : tf.group_fields) {
+                                           if (cf.field_num == 14 && cf.wire_type == 0 && cf.SignedVarint() == 1) {
+                                               return false; // Keep negate==1 banner hide condition
+                                           }
+                                       }
+                                       return true; // Remove lock condition -> 100% unlocked on Main Hub!
+                                   }),
+                    f.group_fields.end());
+            }
+        }
+        return pb::SerializeMessage(top);
+    }
+
+    std::string BuildUnlockedCampaignsLocked() const {
+        const std::string tpl = FindTemplateLocked("game/campaign/get", "game/campaign/get");
+        std::vector<ProtoField> top;
+        if (tpl.empty() || !pb::ParseMessage(tpl, top)) return tpl;
+
+        for (auto& f : top) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                pb::UpsertVarint(f.group_fields, 7, 1LL); // _isUnlocked = true (unlocks ChallengeMode, ScoutingCamp, etc.)
+                pb::RemoveField(f.group_fields, 9);       // Clear locked reason text
+                for (auto& cf : f.group_fields) {
+                    if (cf.field_num == 10 && cf.wire_type == 3) {
+                        for (auto& tf : cf.group_fields) {
+                            if (tf.field_num == 3 && tf.wire_type == 0 &&
+                                tf.SignedVarint() > 1700000000LL && tf.SignedVarint() < 1924991999LL) {
+                                tf.varint_val = static_cast<uint64_t>(1924991999LL);
+                            }
+                        }
+                    }
                 }
             }
         }
-        return {};
+        return pb::SerializeMessage(top);
     }
 
     // ------------------------------------------------------------------------
@@ -988,23 +1177,30 @@ private:
     // ------------------------------------------------------------------------
     void PatchUserFieldsLocked(std::vector<ProtoField>& user_fields) const {
         pb::UpsertVarint(user_fields, 1, kDefaultUserId);
-        if (!club_name_.empty()) {
-            pb::UpsertString(user_fields, 10, club_name_);
-        }
+        pb::UpsertString(user_fields, 10, club_name_.empty() ? "TranTrong FC" : club_name_);
+        pb::UpsertVarint(user_fields, 20, team_id_);        // Real Club Crest (243 Real Madrid instead of FTUE placeholder 113296!)
         pb::UpsertVarint(user_fields, 50, coins_);          // COIN
         pb::UpsertVarint(user_fields, 51, gems_);           // CASH (Gems)
         pb::UpsertVarint(user_fields, 55, 100000LL);        // levelMaxXp
         pb::UpsertVarint(user_fields, 56, account_level_);  // Account Level 60
         pb::UpsertVarint(user_fields, 57, 88888LL);         // currentXp
+        pb::UpsertVarint(user_fields, 60, 4LL);             // Post-FTUE account stage
+        pb::UpsertVarint(user_fields, 299, 5LL);            // 5 lineup tactic slots unlocked
 
-        // Ensure User.f7 region is "US" (never "VN")
+        // Ensure User.f7 region is "US", f25 kits use selected team_id_, and f91 store offer chain locks are cleared
         for (auto& f : user_fields) {
             if (f.field_num == 7 && f.wire_type == 3) {
                 pb::UpsertString(f.group_fields, 4, "US");
+            } else if (f.field_num == 25 && f.wire_type == 3) {
+                pb::UpsertVarint(f.group_fields, 2, team_id_);
+            } else if (f.field_num == 91 && f.wire_type == 3) {
+                pb::UpsertVarint(f.group_fields, 2, 0LL); // buyCount = 0 (unlimited purchases)
+                pb::UpsertVarint(f.group_fields, 5, 0LL); // isLocked = 0 (all chain packs unlocked!)
+                pb::UpsertString(f.group_fields, 6, "");
             }
         }
 
-        // Rebuild User.f59 GenericCurrency groups cleanly with capped rich balances
+        // Rebuild User.f59 GenericCurrency groups cleanly with capped rich balances + synced Level 60 currency group
         const std::vector<std::pair<int64_t, int64_t>> rich_currencies = {
             {kCurrencyFifaVoucher, fc_points_},
             {kCurrencyCashGems,    gems_},
@@ -1014,7 +1210,7 @@ private:
             {kCurrencyGachaToken,  kRichTokenCap},
         };
 
-        std::set<int64_t> overridden_ids;
+        std::set<int64_t> overridden_ids = {kCurrencyUserLevel};
         for (const auto& kv : rich_currencies) overridden_ids.insert(kv.first);
 
         std::vector<ProtoField> kept_other_currencies;
@@ -1037,6 +1233,15 @@ private:
                 ProtoField::MakeVarint(2, amt),
             }));
         }
+        user_fields.push_back(ProtoField::MakeGroup(59, {
+            ProtoField::MakeVarint(1, kCurrencyUserLevel),
+            ProtoField::MakeVarint(2, account_level_),
+            ProtoField::MakeGroup(3, {
+                ProtoField::MakeVarint(1, account_level_),
+                ProtoField::MakeVarint(2, 100000LL),
+                ProtoField::MakeVarint(3, 1LL),
+            }),
+        }));
         for (auto& other : kept_other_currencies) {
             user_fields.push_back(std::move(other));
         }
@@ -1065,6 +1270,16 @@ private:
             "W_TUT_S11_FTUE_UNLOCK_ONMAINMENU",
             "W_TUT_FTUE_SEASON11_KO_TUTORIALEND_14",
             "W_TUT_SYSTEM_IS_INTRO_FLOW_COMPLETED_KEY",
+            "W_TUT_SYSTEM_IS_ALERTS_ENABLED_KEY",
+            "SYSTEM_IS_INTRO_FLOW_COMPLETED_KEY",
+            "SYSTEM_IS_ALERTS_ENABLED_KEY",
+            "SYSTEM_IS_NOTIFICATION_ENABLED_KEY",
+            "FEATURE_LIVEEVENT_KEY",
+            "FEATURE_OFFERWALL_KEY",
+            "FEATURE_LOGINREWARD_KEY",
+            "FEATURE_NEWS_ALERT_KEY_GR2",
+            "FEATURE_PLAYER_ROLE_SETTING",
+            "FEATURE_UNLOCK_TEAMSKILLMOVE",
             "W_TUT_AUCTION_UNLOCK",
             "W_TUT_FEATURE_AUCTION",
             "W_TUT_FEATURE_TRADEMARKET_KEY",
@@ -1072,15 +1287,20 @@ private:
             "W_TUT_FEATURE_GAMEPLAN",
             "W_TUT_GAMEPLAN_UNLOCK",
             "W_TUT_FEATURE_SUBSTITUTE",
+            "W_TUT_FEATURE_CHEMISTRY",
             "W_TUT_FEATURE_STAR_PASS",
             "W_TUT_FEATURE_STARGATE_KEY",
             "W_TUT_FEATURE_ACTIVITY_KEY",
             "W_TUT_ACTIVITY_UNLOCK",
             "W_TUT_FEATURE_LIVEEVENT_KEY",
             "W_TUT_FEATURE_LOGINREWARD_KEY",
+            "W_TUT_FEATURE_NEWS_ALERT_KEY_GR2",
+            "W_TUT_FEATURE_POPUP",
             "W_TUT_FEATURE_OBJECTIVES",
             "W_TUT_FEATURE_PLAYER_ROLE_SETTING",
             "W_TUT_FEATURE_TEAMBADGE",
+            "W_TUT_TEAMBADGE_INTRO_BADGEGROUP",
+            "W_TUT_FEATURE_TOURNAMENTS",
             "W_TUT_FEATURE_ITEM_EXCHANGE",
             "W_TUT_PLAYER_EXCHANGE",
             "W_TUT_FEATUREINFO_SEASON11_EXCHANGE_HOME",
@@ -1089,9 +1309,11 @@ private:
             "W_TUT_OPTIONALGUIDE_SEASON11_LOCKERROOM_COMPLETE",
             "W_TUT_FEATUREINFO_SEASON11_STARSIGNING_HOME",
             "W_TUT_FEATURE_LEAGUE_KEY",
+            "W_TUT_FEATURE_RTSAS_KEY",
             "W_TUT_FEATURE_MANAGER_PVP_KEY",
             "W_TUT_FEATURE_SKILL_BOOST",
             "W_TUT_FOOTBALL_CENTRE_KEY",
+            "W_TUT_VSA_TUT_COMPLETE_KEY",
             "W_TUT_DR2_VSA_NEWSEASON",
             "W_TUT_DR2_H2H_NEWSEASON",
             "W_TUT_DR2_H2H_ENTRANCE_COMPLETE",
@@ -1104,6 +1326,19 @@ private:
             "W_TUT_UNLOCK_PLAYCENTER",
             "W_TUT_UNLOCK_STORE",
             "W_TUT_UNLOCK_SAS",
+            "W_TUT_HOMETEAM_REWARD",
+            "W_TUT_S11_HOMETEAM_REWARD_CLAIMED",
+            "W_TUT_S11_CREST_SELECT",
+            "W_TUT_S11_Crest_select",
+            "W_TUT_S11_CREST_SELECT_BACK",
+            "W_TUT_S11_CREST_SELECT_BACK_COM",
+            "W_TUT_S11_CAMPAIGN_FTUE_CREATE_NAME",
+            "W_TUT_S11_Campaign_FTUE_Create_Name",
+            "W_TUT_S11_Campaign_FTUE_Claim_Team_Reward",
+            "W_TUT_S11_Campaign_FTUE_C1_SKILLGAME_DONE",
+            "W_TUT_S11_Campaign_FTUE_Claim_Player",
+            "W_TUT_S11_Campaign_FTUE_Draft_Intro",
+            "W_TUT_S9_Campaign_FTUE_UNLOCK_C2",
             "UNLOCK_KICKOFF_LOGIN",
             "UNLOCK_KICKOFF_LOGIN_0924",
         };
@@ -1116,12 +1351,13 @@ private:
         std::vector<ProtoField> out;
         out.reserve(unlocked_keys_.size() + 1);
         const int64_t ts_ms = static_cast<int64_t>(NowEpochMs());
-        int64_t seq_id = 745023400LL;
         for (const auto& k : unlocked_keys_) {
+            if (IsForbiddenReverseLockKey(k)) continue;
+            // CRITICAL: UnlockKey.f10 (_hashedId) MUST equal Java String.hashCode(k)!
             out.push_back(ProtoField::MakeGroup(1, {
                 ProtoField::MakeString(1, k),
                 ProtoField::MakeVarint(9, ts_ms),
-                ProtoField::MakeVarint(10, seq_id++),
+                ProtoField::MakeVarint(10, ComputeJavaStringHashCode(k)),
             }));
         }
         out.push_back(ProtoField::MakeVarint(5, kDefaultUserId));
@@ -1274,6 +1510,7 @@ private:
             ProtoField::MakeVarint(4, 0),
             ProtoField::MakeVarint(5, c.level),
             ProtoField::MakeVarint(6, c.rank),
+            ProtoField::MakeVarint(7, 1),  // _isNew / active card flag matching golden captures
             ProtoField::MakeVarint(10, 1), // tradeable = true
         };
         if (include_lineup_chem) {
@@ -1307,10 +1544,10 @@ private:
                                                               int64_t pack_id,
                                                               const std::vector<std::string>& unlock_keys_in_pack) const {
         std::vector<ProtoField> out;
-        // Player card items (PackItemView._type = 1, _playerCard = f2 GROUP)
+        // CRITICAL: Verified from golden captures (seq=2168, 3566, 3932): PackItemView._type == 2 for _playerCard (f2 GROUP)!
         for (const auto& c : cards) {
             out.push_back(ProtoField::MakeGroup(1, {
-                ProtoField::MakeVarint(1, 1),
+                ProtoField::MakeVarint(1, 2),
                 ProtoField::MakeGroup(2, BuildPlayerCardFields(c, false)),
             }));
         }
@@ -1331,6 +1568,7 @@ private:
         }));
         // Preserve any quest/story unlock keys (PackItemView._type = 8, _unlockKey = f12)
         for (const auto& uk : unlock_keys_in_pack) {
+            if (IsForbiddenReverseLockKey(uk)) continue;
             out.push_back(ProtoField::MakeGroup(1, {
                 ProtoField::MakeVarint(1, 8),
                 ProtoField::MakeString(12, uk),
@@ -1352,20 +1590,60 @@ private:
         return pb::SerializeMessage(BuildPackItemViewListFieldsLocked(cards, pack_id, unlock_keys_in_pack));
     }
 
-    void QueuePackRewardNotificationLocked(int64_t pack_id, const std::vector<OwnedPlayerCard>& cards) {
+    // Verified from golden captures (seq=2168, 3383, 3566, 3632):
+    //   f64 (DisplayPackItems) wraps PackItemViewList inside outer f1 GROUP -> inner f1 GROUP,
+    //   plus f2 GROUP (_currencyDelta) and f3 GROUP (_addedPlayerCards -> syncs client RosterService immediately!)
+    void QueuePackRewardNotificationLocked(int64_t pack_id,
+                                           const std::vector<OwnedPlayerCard>& cards,
+                                           int64_t notif_type = 256LL) {
         const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
         std::vector<ProtoField> display_pack_items;
-        display_pack_items.push_back(
-            ProtoField::MakeGroup(1, BuildPackItemViewListFieldsLocked(cards, pack_id, {})));
+        display_pack_items.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeGroup(1, BuildPackItemViewListFieldsLocked(cards, pack_id, {})),
+        }));
         display_pack_items.push_back(ProtoField::MakeGroup(2, {
             ProtoField::MakeVarint(1, kCurrencyCashGems),
             ProtoField::MakeVarint(2, gems_),
             ProtoField::MakeVarint(3, gems_),
         }));
+        if (!cards.empty()) {
+            std::vector<ProtoField> added_cards_grp;
+            added_cards_grp.reserve(cards.size());
+            for (const auto& c : cards) {
+                added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
+            }
+            display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_cards_grp)));
+        }
 
         pending_notifications_.push_back(ProtoField::MakeGroup(1, {
             ProtoField::MakeVarint(1, next_notification_id_++),
-            ProtoField::MakeVarint(2, 256), // NotificationType 256 = DisplayPackItems
+            ProtoField::MakeVarint(2, notif_type),
+            ProtoField::MakeVarint(5, kDefaultUserId),
+            ProtoField::MakeVarint(6, now_sec),
+            ProtoField::MakeGroup(64, std::move(display_pack_items)),
+        }));
+    }
+
+    // Syncs newly obtained PlayerCards into client RosterService without playing a duplicate pack animation
+    void QueueCardsAddedOnlyNotificationLocked(const std::vector<OwnedPlayerCard>& cards) {
+        if (cards.empty()) return;
+        const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+        std::vector<ProtoField> added_cards_grp;
+        added_cards_grp.reserve(cards.size());
+        for (const auto& c : cards) {
+            added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
+        }
+        std::vector<ProtoField> display_pack_items = {
+            ProtoField::MakeGroup(2, {
+                ProtoField::MakeVarint(1, kCurrencyCoin),
+                ProtoField::MakeVarint(2, coins_),
+                ProtoField::MakeVarint(3, coins_),
+            }),
+            ProtoField::MakeGroup(3, std::move(added_cards_grp)),
+        };
+        pending_notifications_.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, next_notification_id_++),
+            ProtoField::MakeVarint(2, 256LL),
             ProtoField::MakeVarint(5, kDefaultUserId),
             ProtoField::MakeVarint(6, now_sec),
             ProtoField::MakeGroup(64, std::move(display_pack_items)),
@@ -1391,13 +1669,13 @@ private:
         }));
     }
 
-    std::string DrainPendingNotificationsLocked() {
+    std::string DrainPendingNotificationsLocked(int64_t client_cursor = 0) {
         if (pending_notifications_.empty()) {
-            return pb::SerializeMessage({ProtoField::MakeVarint(2, 0)});
+            return pb::SerializeMessage({ProtoField::MakeVarint(2, client_cursor)});
         }
         std::vector<ProtoField> out = std::move(pending_notifications_);
         pending_notifications_.clear();
-        out.push_back(ProtoField::MakeVarint(2, 0));
+        out.push_back(ProtoField::MakeVarint(2, client_cursor));
         return pb::SerializeMessage(out);
     }
 
@@ -1490,6 +1768,7 @@ private:
         }
 
         const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 2);
+        QueueCardsAddedOnlyNotificationLocked({star});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return BuildPackItemViewListResponseLocked({star}, pack_id, pack_unlocks);
@@ -1498,9 +1777,104 @@ private:
     std::string HandleCardPackOpenMultipleLocked() {
         const OwnedPlayerCard star1 = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
         const OwnedPlayerCard star2 = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
+        QueueCardsAddedOnlyNotificationLocked({star1, star2});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return BuildPackItemViewListResponseLocked({star1, star2}, 0, {});
+    }
+
+    std::string HandleApplySelectablePackLocked(const std::string& path, const std::string& query) {
+        // Format: game/card/pack/applySelectablePack/<notifId>?index=<idx>
+        int64_t sel_id = 0;
+        try {
+            sel_id = std::stoll(path.substr(std::strlen("game/card/pack/applySelectablePack/")));
+        } catch (...) {
+        }
+        size_t chosen_idx = 0;
+        const size_t ipos = query.find("index=");
+        if (ipos != std::string::npos) {
+            try {
+                const int raw_idx = std::stoi(query.substr(ipos + 6));
+                if (raw_idx >= 0) chosen_idx = static_cast<size_t>(raw_idx);
+            } catch (...) {
+            }
+        }
+        int64_t chosen_cid = 0;
+        auto pit = pending_selectable_packs_.find(sel_id);
+        if (pit != pending_selectable_packs_.end() && !pit->second.empty()) {
+            chosen_cid = pit->second[chosen_idx % pit->second.size()];
+            pending_selectable_packs_.erase(pit);
+        } else if (!top_superstar_pool_.empty()) {
+            chosen_cid = top_superstar_pool_[(superstar_cursor_ + chosen_idx) % top_superstar_pool_.size()];
+            ++superstar_cursor_;
+        } else {
+            chosen_cid = 24055214LL;
+        }
+
+        const OwnedPlayerCard added = AddCardToRosterLocked(chosen_cid, 4);
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        QueueCardsAddedOnlyNotificationLocked({added});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return BuildPackItemViewListResponseLocked({added}, 0, {});
+    }
+
+    std::string HandlePlayerItemPoolPurchaseLocked(const std::string& plain_req) {
+        // Verified from golden captures (seq=2168, 3566, 3830):
+        // Request has poolId (f1) and drawCount (f2 or f3). Delivers Superstar cards via Notification 13003 + 256!
+        int64_t pool_id = 1116976264LL;
+        int32_t draw_count = 1;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() != 0) {
+                pool_id = f.SignedVarint();
+            } else if ((f.field_num == 2 || f.field_num == 3) && f.wire_type == 0 &&
+                       f.SignedVarint() >= 1 && f.SignedVarint() <= 20) {
+                draw_count = static_cast<int32_t>(f.SignedVarint());
+            }
+        }
+        const int32_t new_total = (pool_draw_counts_[pool_id] += draw_count);
+        std::vector<OwnedPlayerCard> awarded;
+        awarded.reserve(static_cast<size_t>(draw_count));
+        for (int32_t i = 0; i < draw_count; ++i) {
+            awarded.push_back(AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3));
+        }
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        fc_points_ = kRichCurrencyCap;
+        QueuePackRewardNotificationLocked(pool_id, awarded, 13003LL);
+        QueueCardsAddedOnlyNotificationLocked(awarded);
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+
+        std::vector<ProtoField> resp = {
+            ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, pool_id),
+                ProtoField::MakeVarint(2, new_total),
+            }),
+            ProtoField::MakeGroup(2, {
+                ProtoField::MakeVarint(1, 270298059LL),
+                ProtoField::MakeVarint(2, new_total),
+                ProtoField::MakeVarint(3, new_total),
+                ProtoField::MakeVarint(3, 0LL),
+                ProtoField::MakeVarint(3, 0LL),
+            }),
+        };
+        for (int32_t i = 0; i < draw_count; ++i) {
+            resp.push_back(ProtoField::MakeVarint(3, (i % 3 == 0) ? 1LL : 2LL));
+        }
+        return pb::SerializeMessage(resp);
+    }
+
+    std::string HandleQuestOrBonusClaimLocked() {
+        const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        fc_points_ = kRichCurrencyCap;
+        QueuePackRewardNotificationLocked(9900001LL, {star});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return {};
     }
 
     // ------------------------------------------------------------------------
@@ -2374,6 +2748,7 @@ private:
         }
 
         std::vector<ProtoField> out_fields;
+        std::vector<OwnedPlayerCard> newly_claimed_cards;
         int64_t total_sell_coins = 0;
 
         for (auto& ord : market_orders_) {
@@ -2390,6 +2765,7 @@ private:
                 card.level = 0;
                 card.obtained_ms = static_cast<int64_t>(NowEpochMs());
                 extra_cards_.push_back(card);
+                newly_claimed_cards.push_back(card);
 
                 out_fields.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(card, false)));
             } else if (ord.type == 2) {
@@ -2404,6 +2780,9 @@ private:
         out_fields.push_back(ProtoField::MakeVarint(6, 0LL));              // _vipDiscount
         out_fields.push_back(ProtoField::MakeVarint(7, total_sell_coins)); // _finalCurrency
 
+        if (!newly_claimed_cards.empty()) {
+            QueueCardsAddedOnlyNotificationLocked(newly_claimed_cards);
+        }
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return pb::SerializeMessage(out_fields);
@@ -2440,6 +2819,8 @@ private:
             if (j.is_discarded() || !j.is_object()) return;
 
             club_name_ = j.value("club_name", club_name_);
+            team_id_ = j.value("team_id", team_id_);
+            if (team_id_ <= 0 || team_id_ == 113296LL) team_id_ = 243LL;
             coins_ = std::clamp<int64_t>(j.value("coins", kRichCurrencyCap), 1000000LL, kRichCurrencyCap);
             gems_ = std::clamp<int64_t>(j.value("gems", kRichCurrencyCap), 1000000LL, kRichCurrencyCap);
             fc_points_ = std::clamp<int64_t>(j.value("fc_points", kRichCurrencyCap), 1000000LL, kRichCurrencyCap);
@@ -2492,8 +2873,16 @@ private:
 
             if (j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
-                    if (uk.is_string()) unlocked_keys_.insert(uk.get<std::string>());
+                    if (uk.is_string()) {
+                        const std::string ks = uk.get<std::string>();
+                        if (!IsForbiddenReverseLockKey(ks)) unlocked_keys_.insert(ks);
+                    }
                 }
+            }
+            // Purge any stale reverse *_LOCK keys from older sessions
+            for (auto it = unlocked_keys_.begin(); it != unlocked_keys_.end();) {
+                if (IsForbiddenReverseLockKey(*it)) it = unlocked_keys_.erase(it);
+                else ++it;
             }
 
             if (j.contains("lineup_overrides") && j["lineup_overrides"].is_object()) {
@@ -2554,8 +2943,9 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.1";
-            j["club_name"] = util::SanitizeUtf8(club_name_);
+            j["schema_version"] = "2.0.2";
+            j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
+            j["team_id"] = team_id_;
             j["coins"] = coins_;
             j["gems"] = gems_;
             j["fc_points"] = fc_points_;
@@ -2646,7 +3036,8 @@ private:
     std::set<int64_t> starpass_offer_ids_;
     std::set<std::string> unlocked_keys_;
 
-    std::string club_name_;
+    std::string club_name_{"TranTrong FC"};
+    int64_t team_id_{243LL};
     int64_t coins_{kRichCurrencyCap};
     int64_t gems_{kRichCurrencyCap};
     int64_t fc_points_{kRichCurrencyCap};
@@ -2671,6 +3062,8 @@ private:
     std::set<int64_t> template_roster_ids_;
     std::set<int64_t> template_starter_ids_;
     std::unordered_map<int64_t, int64_t> template_starter_slots_;
+    std::unordered_map<int64_t, std::vector<int64_t>> pending_selectable_packs_;
+    std::unordered_map<int64_t, int32_t> pool_draw_counts_;
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};

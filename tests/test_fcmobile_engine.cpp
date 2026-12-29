@@ -266,7 +266,7 @@ void TestConnectionCloseEofFlush() {
 void TestConfigDomainInterceptionAndRegionRewrite() {
     const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    assert(cfg.schema_version == "2.0.1");
+    assert(cfg.schema_version == "2.0.2");
     assert(cfg.IsLocalSandboxMode() == true);
     assert(cfg.log_all_requests == false);
     assert(cfg.ShouldInterceptForLocalSandbox("fcm23.prod.eacn.ea.com") == true);
@@ -278,7 +278,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
 
     assert(cfg.SaveToFile(temp_file.string()));
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.schema_version == "2.0.1");
+    assert(loaded.schema_version == "2.0.2");
     assert(loaded.IsLocalSandboxMode() == true);
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
@@ -286,7 +286,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
         "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm", "US");
     assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=US&lang=en&countryCode=US");
-    std::cout << "[PASS]  7/16 RuntimeConfig v2.0.1 domain routing (intercept business, passthrough CDN)\n";
+    std::cout << "[PASS]  7/17 RuntimeConfig v2.0.2 domain routing (intercept business, passthrough CDN)\n";
 }
 
 // ============================================================================
@@ -378,8 +378,31 @@ void TestZeroVpnBootAndAll34StartupBatchRpcs() {
             std::vector<ProtoField> parsed;
             assert(pb::ParseMessage(res34[i].second, parsed));
         }
+        // Verify game/tutorial/get (index 9) reports f5 (_completedForcedFlowTutorial) == 1!
+        if (boot34[i] == "game/tutorial/get") {
+            std::vector<ProtoField> tut;
+            assert(pb::ParseMessage(res34[i].second, tut));
+            int64_t f4_ver = 0, f5_completed = 0;
+            for (const auto& tf : tut) {
+                if (tf.field_num == 4 && tf.wire_type == 0) f4_ver = tf.SignedVarint();
+                if (tf.field_num == 5 && tf.wire_type == 0) f5_completed = tf.SignedVarint();
+            }
+            assert(f4_ver == 1LL && f5_completed == 1LL);
+        }
+        // Verify game/tutorial/get_data (index 28) is empty so zero forced FTUE overlays ever block Main Hub!
+        if (boot34[i] == "game/tutorial/get_data") {
+            assert(res34[i].second.empty());
+        }
     }
-    std::cout << "[PASS]  9/14 Zero-VPN boot & all 34 startup batch RPCs produce valid st=200 Protobuf\n";
+    std::cout << "[PASS]  9/17 Zero-VPN boot, FTUE skip (_completedForcedFlowTutorial=1) & all 34 startup RPCs\n";
+}
+
+int64_t ClientJavaHashCode(const std::string& s) {
+    uint32_t h = 0;
+    for (unsigned char c : s) {
+        h = h * 31U + static_cast<uint32_t>(c);
+    }
+    return static_cast<int64_t>(static_cast<int32_t>(h));
 }
 
 void TestWhaleCurrenciesLevel60AndFullFeatureUnlocks() {
@@ -389,20 +412,31 @@ void TestWhaleCurrenciesLevel60AndFullFeatureUnlocks() {
             {"game/user/load", "", false},
             {"game/unlockkey/getallkeys", "", false},
             {"game/system/settings", "", false},
+            {"game/hubconfig/getUserHubConfig", "", false},
+            {"game/campaign/get", "", false},
+            {"game/unlockkey/v2/grant/W_TUT_CUSTOM_RUNTIME_CHECK", "", false},
         })),
-        {false, false, false});
-    assert(res.size() == 3);
+        {false, false, false, false, false, false});
+    assert(res.size() == 6);
 
-    // Verify User profile: COIN=999,999,999, Gems=999,999,999, FC Points=999,999,999, Level=60
+    // 1. Verify User profile: real crest (243 != 113296), club name, COIN/Gems/FC=999,999,999, Level=60, zero locked chain packs
     std::vector<ProtoField> ufields;
     assert(pb::ParseMessage(res[0].second, ufields));
-    int64_t f50_coin = 0, f51_gems = 0, f56_lvl = 0;
-    int64_t cur_coin = 0, cur_gems = 0, cur_fc = 0;
+    std::string f10_name;
+    int64_t f20_team = 0, f50_coin = 0, f51_gems = 0, f56_lvl = 0, f60_stage = 0;
+    int64_t cur_coin = 0, cur_gems = 0, cur_fc = 0, cur_lvl = 0;
     for (const auto& f : ufields) {
-        if (f.field_num == 50 && f.wire_type == 0) f50_coin = f.SignedVarint();
+        if (f.field_num == 10 && f.wire_type == 2) f10_name = f.bytes_val;
+        else if (f.field_num == 20 && f.wire_type == 0) f20_team = f.SignedVarint();
+        else if (f.field_num == 50 && f.wire_type == 0) f50_coin = f.SignedVarint();
         else if (f.field_num == 51 && f.wire_type == 0) f51_gems = f.SignedVarint();
         else if (f.field_num == 56 && f.wire_type == 0) f56_lvl = f.SignedVarint();
-        else if (f.field_num == 59 && f.wire_type == 3) {
+        else if (f.field_num == 60 && f.wire_type == 0) f60_stage = f.SignedVarint();
+        else if (f.field_num == 91 && f.wire_type == 3) {
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 5 && sf.wire_type == 0) assert(sf.SignedVarint() == 0LL);
+            }
+        } else if (f.field_num == 59 && f.wire_type == 3) {
             int64_t cid = 0, amt = 0;
             for (const auto& sf : f.group_fields) {
                 if (sf.field_num == 1 && sf.wire_type == 0) cid = sf.SignedVarint();
@@ -411,44 +445,115 @@ void TestWhaleCurrenciesLevel60AndFullFeatureUnlocks() {
             if (cid == fcmobile::sandbox::kCurrencyCoin) cur_coin = amt;
             else if (cid == fcmobile::sandbox::kCurrencyCashGems) cur_gems = amt;
             else if (cid == fcmobile::sandbox::kCurrencyFifaVoucher) cur_fc = amt;
+            else if (cid == fcmobile::sandbox::kCurrencyUserLevel) cur_lvl = amt;
         }
     }
-    assert(f50_coin == 999999999LL);
-    assert(f51_gems == 999999999LL);
-    assert(f56_lvl == 60LL);
-    assert(cur_coin == 999999999LL);
-    assert(cur_gems == 999999999LL);
-    assert(cur_fc == 999999999LL);
+    assert(!f10_name.empty());
+    assert(f20_team == 243LL);
+    assert(f50_coin == 999999999LL && f51_gems == 999999999LL);
+    assert(f56_lvl == 60LL && cur_lvl == 60LL && f60_stage == 4LL);
+    assert(cur_coin == 999999999LL && cur_gems == 999999999LL && cur_fc == 999999999LL);
 
-    // Verify 165+ clean unlock keys covering Market, Division Rivals, GamePlan, LockerRoom, Exchange, FTUE end
+    // 2. Verify ALL 790+ UnlockKeys have EXACT Java String.hashCode() in f10 (_hashedId) and ZERO reverse *_LOCK keys!
     std::vector<ProtoField> kfields;
     assert(pb::ParseMessage(res[1].second, kfields));
     std::set<std::string> keys;
     for (const auto& f : kfields) {
         if (f.field_num == 1 && f.wire_type == 3) {
+            std::string kstr;
+            int64_t khash = 0;
+            bool saw_hash = false;
             for (const auto& sf : f.group_fields) {
-                if (sf.field_num == 1 && sf.wire_type == 2) keys.insert(sf.bytes_val);
+                if (sf.field_num == 1 && sf.wire_type == 2) kstr = sf.bytes_val;
+                else if (sf.field_num == 10 && sf.wire_type == 0) {
+                    khash = sf.SignedVarint();
+                    saw_hash = true;
+                }
+            }
+            assert(!kstr.empty() && saw_hash);
+            assert(khash == ClientJavaHashCode(kstr));
+            // Must never end with reverse _LOCK!
+            if (kstr.size() >= 5 && kstr.compare(kstr.size() - 5, 5, "_LOCK") == 0) {
+                assert(kstr.size() >= 7 && kstr.compare(kstr.size() - 7, 7, "_UNLOCK") == 0);
+            }
+            keys.insert(kstr);
+        }
+    }
+    assert(keys.size() >= 750);
+    assert(keys.count("W_TUT_ROSTER_UPDATE_COMPLETED_SEASON_5") == 1);
+    assert(ClientJavaHashCode("W_TUT_ROSTER_UPDATE_COMPLETED_SEASON_5") == 745023395LL);
+    assert(keys.count("W_TUT_END_OF_FTUE") == 1);
+    assert(keys.count("W_TUT_S11_FTUE_END") == 1);
+    assert(keys.count("W_TUT_S11_Campaign_FTUE_Claim_Team_Reward") == 1);
+    assert(keys.count("FEATURE_LIVEEVENT_KEY") == 1);
+    assert(keys.count("FEATURE_OFFERWALL_KEY") == 1);
+    assert(keys.count("W_TUT_FEATURE_RTSAS_KEY") == 1);
+    assert(keys.count("W_TUT_FEATURE_TRADEMARKET_KEY") == 1);
+    assert(keys.count("W_TUT_UNLOCK_MYTEAM") == 1);
+    assert(keys.count("W_TUT_UNLOCK_STORE") == 1);
+
+    // 3. Verify system/settings has checksum disabled AND team_badge_enabled / mmpvp_division_rival enabled
+    static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
+    assert(res[2].second.find(kTrueSeq) == std::string::npos);
+    assert(res[2].second.find("team_badge_enabled") != std::string::npos);
+    assert(res[2].second.find("mmpvp_division_rival") != std::string::npos);
+
+    // 4. Verify HubConfig (203 tiles) has ZERO positive lock conditions remaining!
+    std::vector<ProtoField> hfields;
+    assert(pb::ParseMessage(res[3].second, hfields));
+    size_t tile_cnt = 0;
+    for (const auto& f : hfields) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            ++tile_cnt;
+            for (const auto& tf : f.group_fields) {
+                if (tf.field_num == 9 && tf.wire_type == 3) {
+                    int64_t neg = 0;
+                    for (const auto& cf : tf.group_fields) {
+                        if (cf.field_num == 14 && cf.wire_type == 0) neg = cf.SignedVarint();
+                    }
+                    assert(neg == 1LL); // Only negate==1 banner hide rules allowed!
+                }
             }
         }
     }
-    assert(keys.size() >= 165);
-    assert(keys.count("W_TUT_AUCTION_UNLOCK") == 1);
-    assert(keys.count("W_TUT_FEATURE_AUCTION") == 1);
-    assert(keys.count("W_TUT_FEATURE_GAMEPLAN") == 1);
-    assert(keys.count("W_TUT_FEATURE_SUBSTITUTE") == 1);
-    assert(keys.count("W_TUT_DR2_H2H_PLAY") == 1);
-    assert(keys.count("W_TUT_END_OF_FTUE") == 1);
+    assert(tile_cnt >= 200);
 
-    // Verify batch game/system/settings also has batch_checksum_enabled = false
-    static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
-    assert(res[2].second.find(kTrueSeq) == std::string::npos);
-    std::cout << "[PASS] 10/14 Whale currencies (999,999,999 Xu/Gems/FC), Lv.60 & 165+ feature unlock keys\n";
+    // 5. Verify ALL 27 Campaigns (including ChallengeMode & ScoutingCamp) have f7 (_isUnlocked) == 1!
+    std::vector<ProtoField> cfields;
+    assert(pb::ParseMessage(res[4].second, cfields));
+    size_t camp_cnt = 0;
+    for (const auto& f : cfields) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            ++camp_cnt;
+            int64_t unlocked = 0;
+            for (const auto& cf : f.group_fields) {
+                if (cf.field_num == 7 && cf.wire_type == 0) unlocked = cf.SignedVarint();
+                assert(cf.field_num != 9); // lockText removed!
+            }
+            assert(unlocked == 1LL);
+        }
+    }
+    assert(camp_cnt == 27);
+
+    // 6. Verify unlockkey/v2/grant/<KEY> returns non-empty UnlockKeyList with exact JavaHashCode
+    std::vector<ProtoField> gfields;
+    assert(!res[5].second.empty() && pb::ParseMessage(res[5].second, gfields));
+    int64_t ghash = 0;
+    for (const auto& f : gfields) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 10 && sf.wire_type == 0) ghash = sf.SignedVarint();
+            }
+        }
+    }
+    assert(ghash == ClientJavaHashCode("W_TUT_CUSTOM_RUNTIME_CHECK"));
+    std::cout << "[PASS] 10/17 Whale profile, 796 JavaHashCode unlock keys, HubConfig 203/203 & Campaign 27/27 unlocked\n";
 }
 
 void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
 
-    // 1. Fetch 122KB StoreConfig and verify ZERO 3PP_SILVER / directpurchase_item / voucher remain!
+    // 1. Fetch 122KB StoreConfig and verify ZERO 3PP_SILVER / directpurchase_item / MTX remain!
     const auto cfg_res = DecodeServerBatchWireResponse(
         engine.HandleBatchRequest(BuildClientBatchWireRequest({
             {"game/store/get_config_by_type/base", "", false},
@@ -463,12 +568,12 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     std::vector<ProtoField> parsed_store;
     assert(pb::ParseMessage(store_bin, parsed_store));
 
-    // 2. Buy previously real-money StarPass bundle (1287081654) + poll notification/unread in same batch!
+    // 2. Buy previously real-money StarPass bundle (1287081654) + poll notification/unread/777 in same batch!
     const size_t cards_before = engine.OwnedExtraCardCount();
     const auto buy_res = DecodeServerBatchWireResponse(
         engine.HandleBatchRequest(BuildClientBatchWireRequest({
             {"game/store/buy/1287081654?count=2&click_source=MAIN_MENU", "", false},
-            {"game/notification/unread/100", "", false},
+            {"game/notification/unread/777", "", false},
         })),
         {false, false});
     assert(buy_res.size() == 2);
@@ -476,26 +581,56 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     assert(buy_res[1].first == 200 && !buy_res[1].second.empty());
     assert(engine.OwnedExtraCardCount() == cards_before + 2);
 
-    // Verify notification contains f2=256 (f64 DisplayPackItems) + f2=260 (f29 User)
+    // Verify notification contains exact 2-level f64.f1.f1 PackItemViewList with PackItemView._type == 2 + f64.f3 _addedPlayerCards!
     std::vector<ProtoField> notifs;
     assert(pb::ParseMessage(buy_res[1].second, notifs));
     bool saw_display_pack_256 = false;
+    bool saw_player_item_type_2 = false;
+    bool saw_f64_f3_added_cards = false;
     bool saw_user_260 = false;
+    int64_t top_cursor_f2 = -1;
     for (const auto& nf : notifs) {
+        if (nf.field_num == 2 && nf.wire_type == 0) top_cursor_f2 = nf.SignedVarint();
         if (nf.field_num == 1 && nf.wire_type == 3) {
             int64_t ntype = 0;
             bool has_f64 = false, has_f29 = false;
             for (const auto& sf : nf.group_fields) {
                 if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
-                if (sf.field_num == 64 && sf.wire_type == 3) has_f64 = true;
+                if (sf.field_num == 64 && sf.wire_type == 3) {
+                    has_f64 = true;
+                    for (const auto& df : sf.group_fields) {
+                        if (df.field_num == 1 && df.wire_type == 3) {
+                            for (const auto& pl : df.group_fields) {
+                                if (pl.field_num == 1 && pl.wire_type == 3) {
+                                    for (const auto& piv : pl.group_fields) {
+                                        if (piv.field_num == 1 && piv.wire_type == 3) {
+                                            int64_t itype = 0;
+                                            bool has_pcard = false;
+                                            for (const auto& ivf : piv.group_fields) {
+                                                if (ivf.field_num == 1 && ivf.wire_type == 0) itype = ivf.SignedVarint();
+                                                if (ivf.field_num == 2 && ivf.wire_type == 3) has_pcard = true;
+                                            }
+                                            if (has_pcard) {
+                                                assert(itype == 2LL); // MUST be 2, never 1!
+                                                saw_player_item_type_2 = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (df.field_num == 3 && df.wire_type == 3 && !df.group_fields.empty()) {
+                            saw_f64_f3_added_cards = true;
+                        }
+                    }
+                }
                 if (sf.field_num == 29 && sf.wire_type == 3) has_f29 = true;
             }
             if (ntype == 256 && has_f64) saw_display_pack_256 = true;
             if (ntype == 260 && has_f29) saw_user_260 = true;
         }
     }
-    assert(saw_display_pack_256);
-    assert(saw_user_260);
+    assert(top_cursor_f2 == 777LL);
+    assert(saw_display_pack_256 && saw_player_item_type_2 && saw_f64_f3_added_cards && saw_user_260);
 
     // 3. Also test Box Gacha (/livebox/c/boxGacha/purchase)
     int bst = 0;
@@ -503,7 +638,7 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
     assert(bst == 200 && !bbody.empty());
     assert(engine.OwnedExtraCardCount() == cards_before + 3);
-    std::cout << "[PASS] 11/14 100% real-money store offers converted to COIN + DisplayPackItems & BoxGacha verified\n";
+    std::cout << "[PASS] 11/17 Store 100-Coin offers, 2-level f64 DisplayPackItems (_type=2 + f64.f3) & BoxGacha verified\n";
 }
 
 void TestFullPremiumStarPassUnlockAndClaimAll() {
@@ -906,7 +1041,85 @@ void TestLineupSlotF6ReplacementPlayerTrainingRankUpAndExchange() {
     assert(reload_res.size() == 1 && reload_res[0].first == 200);
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 16/16 Lineup slot f6 replacement, PlayerExchange, Train Lv.+6, RankUp Lv.5 & disk persistence\n";
+    std::cout << "[PASS] 16/17 Lineup slot f6 replacement, PlayerExchange, Train Lv.+6, RankUp Lv.5 & disk persistence\n";
+}
+
+void TestSelectTeamSelectablePackPlayerItemPool10DrawAndQuestClaim() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    const size_t before_cards = engine.OwnedExtraCardCount();
+
+    // 1. Select Club Team (FC Barcelona = 241), open unknown Store tab, do 10x Gacha Pool draw, select card, claim Quest!
+    const std::string pool_10x_req = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, 1116976264LL),
+        ProtoField::MakeVarint(2, 10LL),
+    });
+
+    const auto flow_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/user/team/set?teamId=241&teamSource=1", "", false},
+            {"game/user/uniform/set/1/0/0", "", false},
+            {"game/user/load", "", false},
+            {"game/store/get_config_by_type/ww27_event_tab", "", false},
+            {"game/playerItemPool/purchase", pool_10x_req, false},
+            {"game/card/pack/applySelectablePack/1190231049223655424?index=2", "", false},
+            {"game/objectives/claim/879607038", "", false},
+            {"game/notification/unread/1190230030682644480", "", false},
+        })),
+        {false, false, false, false, false, false, false, false});
+    assert(flow_res.size() == 8);
+    for (const auto& r : flow_res) assert(r.first == 200);
+
+    // Verify uniform & user/load switched to teamId=241
+    std::vector<ProtoField> uload;
+    assert(pb::ParseMessage(flow_res[2].second, uload));
+    int64_t team_after = 0;
+    for (const auto& f : uload) {
+        if (f.field_num == 20 && f.wire_type == 0) team_after = f.SignedVarint();
+    }
+    assert(team_after == 241LL);
+
+    // Verify unknown store tab fell back to full >80KB 100-Coin converted catalog (not tiny 103B playstyle!)
+    assert(flow_res[3].second.size() > 80000);
+    assert(flow_res[3].second.find("3PP_SILVER") == std::string::npos);
+
+    // Verify 10x pool draw + 1 selectable pack + 1 quest claim added 12 Superstar cards total!
+    assert(engine.OwnedExtraCardCount() == before_cards + 12);
+
+    // Verify applySelectablePack returned PackItemView._type == 2
+    std::vector<ProtoField> sel_out;
+    assert(pb::ParseMessage(flow_res[5].second, sel_out));
+    bool sel_has_type2 = false;
+    for (const auto& f : sel_out) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            int64_t itype = 0;
+            bool has_card = false;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) itype = sf.SignedVarint();
+                if (sf.field_num == 2 && sf.wire_type == 3) has_card = true;
+            }
+            if (has_card && itype == 2LL) sel_has_type2 = true;
+        }
+    }
+    assert(sel_has_type2);
+
+    // Verify notification batch delivered pool 13003 + quest 256 + cursor 1190230030682644480
+    std::vector<ProtoField> nlist;
+    assert(pb::ParseMessage(flow_res[7].second, nlist));
+    bool saw_13003 = false, saw_256 = false;
+    int64_t cursor_echo = 0;
+    for (const auto& nf : nlist) {
+        if (nf.field_num == 2 && nf.wire_type == 0) cursor_echo = nf.SignedVarint();
+        if (nf.field_num == 1 && nf.wire_type == 3) {
+            for (const auto& sf : nf.group_fields) {
+                if (sf.field_num == 2 && sf.wire_type == 0) {
+                    if (sf.SignedVarint() == 13003LL) saw_13003 = true;
+                    if (sf.SignedVarint() == 256LL) saw_256 = true;
+                }
+            }
+        }
+    }
+    assert(saw_13003 && saw_256 && cursor_echo == 1190230030682644480LL);
+    std::cout << "[PASS] 17/17 Team selection, Store tabs, 10x Gacha Pool, SelectablePack (_type=2) & Quest Claim verified\n";
 }
 
 } // namespace
@@ -929,7 +1142,8 @@ int main() {
     TestLoopbackHttp1KeepAliveServerSocketEndToEnd();
     TestLiveHttpServerGzipSessionCreateAndVnRegionAllowlist();
     TestLineupSlotF6ReplacementPlayerTrainingRankUpAndExchange();
+    TestSelectTeamSelectablePackPlayerItemPool10DrawAndQuestClaim();
 
-    std::cout << "ALL 16/16 FCMOBILE v2.0.1 RICH SANDBOX TESTS PASSED.\n";
+    std::cout << "ALL 17/17 FCMOBILE v2.0.2 RICH SANDBOX END-TO-END TESTS PASSED.\n";
     return 0;
 }
