@@ -442,9 +442,11 @@ public:
     }
 
     // Verified against DLS v27.040 ARM64 reflections & purchase dispatchers:
-    //   1) `Common.kmi4p3fo.n4bum3oi[*].espdzpv7[*]` (Curated Drop Special Players @ 0x10063fb28..0x10063fbc4):
-    //      `"jrz4lihe": ""` + `"77xyq2au": -2500` (client executes `neg w8, w8` -> +2,500 Coins -> `TX 13: BUYPLAYER`)!
-    //   2) `Common.yjx7i5sv.n4bum3oi[*]` (Spotlight/Event Special Players @ 0x10063fa60):
+    //   1) `Common.kmi4p3fo.n4bum3oi[*].espdzpv7[*]` (Curated Drop Special Players @ 0x100032318 & 0x10063fb28..0x10063fbc4):
+    //      `"jrz4lihe": ""` + `"77xyq2au": 250` (+250 Gems: UI @ 0x100032324 reads positive int32 directly with Gems icon w22=2,
+    //      and purchase dispatcher @ 0x10063fbc4 executes `neg w8, w8` -> -250 internal Gems cost -> `TX 13: BUYPLAYER`)!
+    //   2) `Common.yjx7i5sv.n4bum3oi[*]` (Spotlight/Event Special Players @ 0x1008c7334 & 0x10063fa60):
+    //      `"m2fnr6sn": 0`, `"fgb4j4ij": "01/01/2025"`, `"shf2e4t5": "31/12/2030"`, `"5zrq4boh": 0`, `"qobkhgb3": 0`,
     //      `"2cgfph6q": false` + `"ibpss2mq": ""` + `"kv5gh6iz": 2500` (+2,500 Coins -> `TX 13: BUYPLAYER`)!
     //   3) `Common.t6yzznzf.ymu6w2oo[*]` (Unique Stadiums @ 0x1009eec50 & 0x1006684e0):
     //      `"ibpss2mq": ""` + `"kv5gh6iz": 2500` (if 0 -> +2,500 Coins -> `TX 18: STADIUMEDIT` with `USui`)!
@@ -471,34 +473,82 @@ public:
                 common["kmi4p3fo"].contains("n4bum3oi") && common["kmi4p3fo"]["n4bum3oi"].is_array() &&
                 !common["kmi4p3fo"]["n4bum3oi"].empty()) {
                 auto& drops = common["kmi4p3fo"]["n4bum3oi"];
-                for (auto& drop : drops) {
+                for (size_t di = 0; di < drops.size(); ++di) {
+                    auto& drop = drops[di];
                     if (!drop.is_object()) continue;
+                    drop["m2fnr6sn"] = 0;
+                    drop["ptooebh3"] = true;
+                    drop["hddt3t7i"] = true;
+                    if (di + 1 < drops.size()) {
+                        // Keep earlier drops expired so active drop selector @ 0x1008c8854
+                        // unambiguously selects `drops.back()` (up to 5 cards @ 0x1009f86b4).
+                        drop["fgb4j4ij"] = "01/01/2024";
+                        drop["shf2e4t5"] = "02/01/2024";
+                    } else {
+                        drop["fgb4j4ij"] = "01/01/2025";
+                        drop["shf2e4t5"] = "31/12/2030";
+                    }
                     if (drop.contains("espdzpv7") && drop["espdzpv7"].is_array()) {
                         for (auto& entry : drop["espdzpv7"]) {
                             if (!entry.is_object()) continue;
                             entry["jrz4lihe"] = "";
-                            entry["77xyq2au"] = -2500; // Negated @ 0x10063fbc4 -> +2,500 Coins
+                            entry["77xyq2au"] = 250; // Positive +250 Gems (UI @ 0x100032324, negated @ 0x10063fbc4)
                             entry["cauwmwmb"] = 0;
                             mutated = true;
                         }
                     }
-                }
-                if (drops.back().is_object()) {
-                    drops.back()["shf2e4t5"] = "31/12/2030";
                     mutated = true;
+                }
+                // Top up `drops.back()["espdzpv7"]` up to the native 5-card maximum (`cmp x22, #4` @ 0x1009f86b4)
+                if (drops.size() > 1 && drops.back().is_object()) {
+                    auto& active_drop = drops.back();
+                    if (!active_drop.contains("espdzpv7") || !active_drop["espdzpv7"].is_array()) {
+                        active_drop["espdzpv7"] = json::array();
+                    }
+                    auto& active_cards = active_drop["espdzpv7"];
+                    std::set<int32_t> active_pids;
+                    for (const auto& c : active_cards) {
+                        int32_t cpid = JsonInt32(c, "5onxnaf2", 0);
+                        if (cpid > 0) active_pids.insert(cpid);
+                    }
+                    for (size_t di = 0; di + 1 < drops.size() && active_cards.size() < 5; ++di) {
+                        if (!drops[di].is_object() || !drops[di].contains("espdzpv7") ||
+                            !drops[di]["espdzpv7"].is_array()) {
+                            continue;
+                        }
+                        for (const auto& cand : drops[di]["espdzpv7"]) {
+                            if (active_cards.size() >= 5) break;
+                            int32_t cpid = JsonInt32(cand, "5onxnaf2", 0);
+                            if (cpid > 0 && active_pids.insert(cpid).second) {
+                                json cloned = cand;
+                                cloned["jrz4lihe"] = "";
+                                cloned["77xyq2au"] = 250;
+                                cloned["cauwmwmb"] = 0;
+                                active_cards.push_back(std::move(cloned));
+                            }
+                        }
+                    }
                 }
             }
 
-            // 2. Spotlight / Event Special Players (`yjx7i5sv`)
-            if (common.contains("yjx7i5sv") && common["yjx7i5sv"].is_object() &&
-                common["yjx7i5sv"].contains("n4bum3oi") && common["yjx7i5sv"]["n4bum3oi"].is_array()) {
-                for (auto& item : common["yjx7i5sv"]["n4bum3oi"]) {
-                    if (!item.is_object()) continue;
-                    item["2cgfph6q"] = false;
-                    item["ibpss2mq"] = "";
-                    item["cauwmwmb"] = 0;
-                    item["kv5gh6iz"] = 2500; // +2,500 Coins
-                    mutated = true;
+            // 2. Spotlight / Event Special Players (`yjx7i5sv` — all 32 items active 2025..2030, unlimited stock, +2,500 Coins)
+            if (common.contains("yjx7i5sv") && common["yjx7i5sv"].is_object()) {
+                common["yjx7i5sv"]["m2fnr6sn"] = 0;
+                if (common["yjx7i5sv"].contains("n4bum3oi") && common["yjx7i5sv"]["n4bum3oi"].is_array()) {
+                    for (auto& item : common["yjx7i5sv"]["n4bum3oi"]) {
+                        if (!item.is_object()) continue;
+                        item["m2fnr6sn"] = 0;
+                        item["h2ncx2ob"] = "01/01/2025";
+                        item["fgb4j4ij"] = "01/01/2025";
+                        item["shf2e4t5"] = "31/12/2030";
+                        item["5zrq4boh"] = 0;
+                        item["qobkhgb3"] = 0;
+                        item["2cgfph6q"] = false;
+                        item["ibpss2mq"] = "";
+                        item["cauwmwmb"] = 0;
+                        item["kv5gh6iz"] = 2500; // +2,500 Coins (@ 0x10063fa80)
+                        mutated = true;
+                    }
                 }
             }
 
@@ -625,8 +675,9 @@ public:
         device_unique_tks_.clear();
         has_prd_state_        = false;
         prd_state_            = json::object();
-        pushed_v48_config_this_session_ = false;
+        pushed_v51_config_this_session_ = false;
         special_player_boosts_.clear();
+        spotlight_event_catalog_.clear();
         EnsurePerDeviceUniqueUidReadyLocked();
 
         LoadCachedConfigLocked();
@@ -642,6 +693,7 @@ public:
                     EnsureAllFeaturesUnlockedLocked(prd_state_);
                     SanitizeSquadAndMarketStateLocked(false);
                     EnsureStarMarketPopulatedLocked(false);
+                    EnsureSpotlightSpecialPlayersOfferedLocked(false);
                 }
                 SavePrdStateToDiskLocked();
             }
@@ -653,6 +705,7 @@ public:
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
+                EnsureSpotlightSpecialPlayersOfferedLocked(false);
                 SavePrdStateToDiskLocked();
             }
         }
@@ -694,6 +747,7 @@ public:
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
+                EnsureSpotlightSpecialPlayersOfferedLocked(false);
                 SavePrdStateToDiskLocked();
                 return false;
             }
@@ -788,6 +842,13 @@ public:
                                       (IsCareerInitializedLocked() || (tx_type == "CAREERINIT"));
             if (!career_ready) {
                 SavePrdStateToDiskLocked();
+                // Deliver transformed `Config` (Special Players Coins/Gems + No-Ads) even on cold-boot `NEWUSER`
+                // while keeping `outer_resp["b&z"]` & `outer_resp["el"]` (`PrD` + `Extra`) 100% untouched!
+                if (has_cached_config_ && outer_resp.contains("Config") && outer_resp["Config"].is_object()) {
+                    outer_resp["Config"] = cached_config_block_;
+                    out_mutated_resp_body = outer_resp.dump(-1, ' ', false, json::error_handler_t::replace);
+                    return BootstrapInterceptAction::kDeliverMutatedSuccess;
+                }
                 return BootstrapInterceptAction::kForwardOriginalSuccess;
             }
 
@@ -796,6 +857,7 @@ public:
             EnsureAllFeaturesUnlockedLocked(prd_state_);
             SanitizeSquadAndMarketStateLocked(true);
             EnsureStarMarketPopulatedLocked(false);
+            EnsureSpotlightSpecialPlayersOfferedLocked(false);
             if (!inner_resp.contains("PrD") || !inner_resp["PrD"].is_object()) {
                 inner_resp["PrD"] = json::object();
             }
@@ -817,6 +879,7 @@ public:
             // keep `SPa` deferred on `CAREERINIT` while delivering all feature-unlock blocks live.
             if (tx_type != "CAREERINIT") {
                 resp_prf["SPa"]   = prd_state_["Prf"]["SPa"];
+                resp_prf["SpP"]   = prd_state_["Prf"]["SpP"];
                 resp_prf["PrPs"]  = prd_state_["Prf"]["PrPs"];
                 resp_prf["DSPls"] = prd_state_["Prf"]["DSPls"];
                 resp_prf["TrMP"]  = prd_state_["Prf"]["TrMP"];
@@ -835,9 +898,9 @@ public:
             SavePrdStateToDiskLocked();
 
             const json* cfg_ptr = nullptr;
-            if (has_cached_config_ && (outer_resp.contains("Config") || !pushed_v48_config_this_session_)) {
+            if (has_cached_config_ && (outer_resp.contains("Config") || !pushed_v51_config_this_session_)) {
                 cfg_ptr = &cached_config_block_;
-                pushed_v48_config_this_session_ = true;
+                pushed_v51_config_this_session_ = true;
             } else if (outer_resp.contains("Config") && outer_resp["Config"].is_object()) {
                 cfg_ptr = &outer_resp["Config"];
             }
@@ -930,6 +993,7 @@ public:
             if (pending_qa_star_market_) {
                 HealFullSquadLocked();
                 EnsureStarMarketPopulatedLocked(true);
+                EnsureSpotlightSpecialPlayersOfferedLocked(true);
                 pending_qa_star_market_ = false;
                 force_qa_full_sync      = true;
             }
@@ -968,6 +1032,7 @@ public:
                     EnsureAllFeaturesUnlockedLocked(prd_state_);
                     SanitizeSquadAndMarketStateLocked(true);
                     EnsureStarMarketPopulatedLocked(false);
+                    EnsureSpotlightSpecialPlayersOfferedLocked(false);
                     first_client_sync_pending_ = false;
                 }
                 attach_full_prd = true;
@@ -989,6 +1054,7 @@ public:
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 EnsureStarMarketPopulatedLocked(true);
                 SanitizeSquadAndMarketStateLocked(true);
+                EnsureSpotlightSpecialPlayersOfferedLocked(false);
 
                 // Match authentic official `CAREERINIT` (`TC3 Row #1`) incremental `MdA = 1` schema
                 // whenever client already holds a valid `NEWUSER` profile (`UId > 0`); send full `PrD`
@@ -1005,9 +1071,10 @@ public:
                     prd_delta["Prf"]["DSPls"] = prd_state_["Prf"]["DSPls"];
                     prd_delta["Prf"]["TrMP"]  = prd_state_["Prf"]["TrMP"];
                 }
+                const int32_t cap_pid = JsonInt32(values, "PID", 18169);
                 extra = {
-                    {"PlayerID", JsonInt32(values, "PID", 18169)},
-                    {"TeamID", 58},
+                    {"PlayerID", cap_pid},
+                    {"TeamID", ResolveSafeTeamIdForPlayer(cap_pid)},
                     {"SecretPlayer", false},
                     {"PercentDiscount", 0},
                     {"PlayerCostCoins", 0},
@@ -1033,8 +1100,10 @@ public:
                 prd_delta["Prf"]["PrEM"] = prd_state_["Prf"]["PrEM"];
             } else if (tx_type == "TRANSFERMARKETFREFRESH" || tx_type == "SPECIALPLAYERS_REFRESH" || tx_type == "DEVELOPEDPLAYERSREFRESH") {
                 EnsureStarMarketPopulatedLocked(true);
+                EnsureSpotlightSpecialPlayersOfferedLocked(tx_type == "SPECIALPLAYERS_REFRESH");
                 prd_delta["Prf"]["PrPs"] = prd_state_["Prf"]["PrPs"];
                 prd_delta["Prf"]["TrMP"] = prd_state_["Prf"]["TrMP"];
+                prd_delta["Prf"]["SpP"]  = prd_state_["Prf"]["SpP"];
             } else if (tx_type == "LOCKTRANSFERMARKETPLAYER") {
                 HandleLockMarketPlayerLocked(values, prd_delta);
             } else if (tx_type == "USEPHYSIO" || tx_type == "VIDEOWATCHED_ENERGY" || tx_type == "TEAMRECOVERY") {
@@ -1153,6 +1222,7 @@ public:
                             prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
                             prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
                             prd_delta["Prf"]["PrEM"]       = prd_state_["Prf"]["PrEM"];
+                            prd_delta["Prf"]["SpP"]        = prd_state_["Prf"]["SpP"];
                             prd_delta["Prf"]["DrT"]["Man"] = prd_state_["Prf"]["DrT"]["Man"];
                             first_client_sync_pending_     = false;
                         }
@@ -1182,11 +1252,11 @@ public:
                 if (JsonInt64(values, "CDBv", 270100LL) == 0 || tx_type == "NEWUSER") {
                     cfg_ptr = &cached_config_block_;
                     if (career_initialized && tx_type != "NEWUSER") {
-                        pushed_v48_config_this_session_ = true;
+                        pushed_v51_config_this_session_ = true;
                     }
-                } else if (career_initialized && !pushed_v48_config_this_session_) {
+                } else if (career_initialized && !pushed_v51_config_this_session_) {
                     cfg_ptr = &cached_config_block_;
-                    pushed_v48_config_this_session_ = true;
+                    pushed_v51_config_this_session_ = true;
                 }
             }
 
@@ -1314,6 +1384,7 @@ public:
         EnsureStateReadyLocked();
         HealFullSquadLocked();
         EnsureStarMarketPopulatedLocked(true);
+        EnsureSpotlightSpecialPlayersOfferedLocked(true);
         pending_qa_star_market_ = true;
         pending_full_prd_sync_  = true;
         SavePrdStateToDiskLocked();
@@ -1353,8 +1424,8 @@ public:
                     MergePrDIncremental(dst[k], v, k);
                 }
             } else if (v.is_array()) {
-                // `TrMPI` and `ScPl` represent active market/scout lists and must replace directly
-                if (k == "TrMPI" || k == "ScPl" || !dst.contains(k) || !dst[k].is_array()) {
+                // `TrMPI`, `ScPl`, and fixed-8 `SpP` represent active market/scout/spotlight lists and replace directly
+                if (k == "TrMPI" || k == "ScPl" || k == "SpP" || !dst.contains(k) || !dst[k].is_array()) {
                     dst[k] = v;
                     continue;
                 }
@@ -1795,8 +1866,22 @@ private:
 
         if (common.contains("yjx7i5sv") && common["yjx7i5sv"].is_object() &&
             common["yjx7i5sv"].contains("n4bum3oi") && common["yjx7i5sv"]["n4bum3oi"].is_array()) {
-            for (const auto& item : common["yjx7i5sv"]["n4bum3oi"]) {
+            const auto& yjx_arr = common["yjx7i5sv"]["n4bum3oi"];
+            std::vector<std::pair<int32_t, int32_t>> extracted_events;
+            extracted_events.reserve(yjx_arr.size());
+            for (size_t idx = yjx_arr.size(); idx > 0; --idx) {
+                const auto& item = yjx_arr[idx - 1];
                 ingest_entry(item);
+                if (item.is_object()) {
+                    const int32_t ev_id = JsonInt32(item, "cd4la7ax", 0);
+                    const int32_t sp_pid = JsonInt32(item, "5onxnaf2", 0);
+                    if (ev_id > 0 && sp_pid > 0) {
+                        extracted_events.emplace_back(ev_id, sp_pid);
+                    }
+                }
+            }
+            if (!extracted_events.empty()) {
+                spotlight_event_catalog_ = std::move(extracted_events);
             }
         }
         if (common.contains("kmi4p3fo") && common["kmi4p3fo"].is_object() &&
@@ -1809,6 +1894,97 @@ private:
                 }
             }
         }
+    }
+
+    // Populates and rotates `Prf.SpP[0..7]` (`CRemoteProfile + 0xbaf0` @ `0x1008ad650` & `0x1008c7334`):
+    //   Fixed 8-slot array `[{"SMB": true, "ID": <cd4la7ax>, "RTi": <end_ts>}, ...]` matching active
+    //   `Common.yjx7i5sv.n4bum3oi[*]` Spotlight Special Players so up to 8 unowned Special Players are
+    //   always purchasable with Coins in the Transfer Market & Shop, automatically rotating when bought!
+    bool EnsureSpotlightSpecialPlayersOfferedLocked(bool force_rotate) {
+        if (!prd_state_.is_object() || !prd_state_.contains("Prf") || !prd_state_["Prf"].is_object()) {
+            return false;
+        }
+        // Complete 32-entry authentic `dbv=270100` `Common.yjx7i5sv.n4bum3oi` `(cd4la7ax, 5onxnaf2)` fallback table
+        static constexpr std::pair<int32_t, int32_t> kDefaultSpotlightEvents[32] = {
+            {130, 26836}, {129, 25099}, {128, 27202}, {127, 26842}, {126, 26843}, {125, 27204},
+            {124, 27095}, {123, 26837}, {122, 27136}, {121, 26839}, {120, 27137}, {119, 27199},
+            {118, 27094}, {117, 26840}, {116, 27201}, {115, 24598}, {114, 25089}, {113, 25092},
+            {112, 25094}, {111, 25842}, {110, 24597}, {109, 25095}, {108, 25841}, {107, 24596},
+            {106, 25099}, {105, 25097}, {104, 25098}, {103, 24595}, {102, 25096}, {101, 25100},
+            {100, 25090}, {1,   25096}
+        };
+
+        std::vector<std::pair<int32_t, int32_t>> catalog = spotlight_event_catalog_;
+        if (catalog.empty()) {
+            catalog.assign(std::begin(kDefaultSpotlightEvents), std::end(kDefaultSpotlightEvents));
+        }
+
+        std::map<int32_t, int32_t> id_to_pid;
+        for (const auto& kv : catalog) {
+            if (kv.first > 0 && kv.second > 0) {
+                id_to_pid[kv.first] = kv.second;
+            }
+        }
+
+        auto& prf = prd_state_["Prf"];
+        std::set<int32_t> excluded_pids = GetSquadPidSetLocked();
+        if (prf.contains("RcPls") && prf["RcPls"].is_object() &&
+            prf["RcPls"].contains("RcPl") && prf["RcPls"]["RcPl"].is_array()) {
+            for (const auto& r : prf["RcPls"]["RcPl"]) {
+                int32_t rpid = JsonInt32(r, "PID", 0);
+                if (rpid > 0) excluded_pids.insert(rpid);
+            }
+        }
+
+        const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+        const int64_t target_rti = now_sec + 31536000LL;
+        json next_spp = json::array();
+        std::set<int32_t> chosen_pids;
+
+        if (!force_rotate && prf.contains("SpP") && prf["SpP"].is_array()) {
+            for (const auto& elem : prf["SpP"]) {
+                if (next_spp.size() >= 8 || !elem.is_object()) continue;
+                const int32_t ev_id = JsonInt32(elem, "ID", 0);
+                auto it = id_to_pid.find(ev_id);
+                if (ev_id <= 0 || it == id_to_pid.end()) continue;
+                const int32_t sp_pid = it->second;
+                if (excluded_pids.count(sp_pid) > 0 || !chosen_pids.insert(sp_pid).second) continue;
+                const int64_t cur_rti = JsonInt64(elem, "RTi", 0LL);
+                next_spp.push_back({
+                    {"SMB", true},
+                    {"ID", ev_id},
+                    {"RTi", (cur_rti > now_sec + 86400LL) ? cur_rti : target_rti}
+                });
+            }
+        }
+
+        if (force_rotate && catalog.size() > 1) {
+            std::shuffle(catalog.begin(), catalog.end(), rng_);
+        }
+        for (const auto& kv : catalog) {
+            if (next_spp.size() >= 8) break;
+            if (kv.first <= 0 || kv.second <= 0) continue;
+            if (excluded_pids.count(kv.second) > 0 || !chosen_pids.insert(kv.second).second) continue;
+            next_spp.push_back({
+                {"SMB", true},
+                {"ID", kv.first},
+                {"RTi", target_rti}
+            });
+        }
+
+        while (next_spp.size() < 8) {
+            next_spp.push_back({
+                {"SMB", false},
+                {"ID", 0},
+                {"RTi", 0}
+            });
+        }
+
+        const bool changed = (!prf.contains("SpP") || !prf["SpP"].is_array() || prf["SpP"] != next_spp);
+        if (changed) {
+            prf["SpP"] = std::move(next_spp);
+        }
+        return changed;
     }
 
     // Applies `oz7yct7s[10]` Special Player stat boosts idempotently relative to `players.dat` base stats,
@@ -1974,6 +2150,30 @@ private:
             }
         }
         return nullptr;
+    }
+
+    static bool IsSpecialCatalogPlayer(int32_t pid) noexcept {
+        for (size_t i = 0; i < kSeasonPassSpecialCatalogCount; ++i) {
+            if (kSeasonPassSpecialCatalog[i].pid == pid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Verified @ 0x100a3c7d8 (`GetTeamById`) & 0x100a3d69c (`GetClubTeamIdForPlayerId`):
+    //   - Valid club-linked players resolve to their exact `teamplayerlinks.dat` `club_tid >= 0`.
+    //   - Classic/Special Players resolve to `-3` (authentic Classic/Special `CTeam` @ 0x100a3c7f8, NEVER `-2`!).
+    //   - Fallback returns `0` (`teams.dat[0]` = Arsenal), guaranteed non-NULL in `GetTeamById`.
+    static int32_t ResolveSafeTeamIdForPlayer(int32_t pid) noexcept {
+        const int32_t club_tid = ResolveValidClubTeamId(pid);
+        if (club_tid >= 0) {
+            return club_tid;
+        }
+        if (IsSpecialCatalogPlayer(pid)) {
+            return -3;
+        }
+        return 0;
     }
 
     static json BuildPrPlEntryFromCatalog(const AuthenticPlayerEntry& star, bool signed_to_club) {
@@ -2432,13 +2632,19 @@ private:
                     continue;
                 }
                 int32_t spid = JsonInt32(s, "PID", -1);
-                if (spid <= 0 || seen_lu.count(spid) > 0 || !active_scout_pids.insert(spid).second) {
+                // Reject any player without a valid club link in `teamplayerlinks.dat` (`GetClubTeamIdForPlayerId >= 0`)
+                // so `GetTeamById` @ `0x1001b4fb4` / `0x1001b4b78` NEVER dereferences `NULL + 0x2cc8`!
+                const int32_t true_club_tid = ResolveValidClubTeamId(spid);
+                if (spid <= 0 || true_club_tid < 0 || seen_lu.count(spid) > 0 || !active_scout_pids.insert(spid).second) {
                     repaired = true;
                     continue;
                 }
+                if (JsonInt32(s, "TID", -999) != true_club_tid) {
+                    repaired = true;
+                }
                 clean_sc.push_back({
                     {"PID", spid},
-                    {"TID", std::max(1, JsonInt32(s, "TID", 1))},
+                    {"TID", true_club_tid},
                     {"NGa", std::max(1, JsonInt32(s, "NGa", 5))},
                     {"PDi", std::clamp(JsonInt32(s, "PDi", 10), 0, 99)}
                 });
@@ -2447,13 +2653,14 @@ private:
             scpl = std::move(clean_sc);
         }
 
-        // 5. Scrub owned players from `RcPls.RcPl`, `DvPl.DPl`, and `TrMP.OPl`
+        // 5. Scrub owned & invalid players from `RcPls.RcPl`, `DvPl.DPl`, and `TrMP.OPl`
         if (prf.contains("RcPls") && prf["RcPls"].is_object() &&
             prf["RcPls"].contains("RcPl") && prf["RcPls"]["RcPl"].is_array()) {
             auto& rcpl = prf["RcPls"]["RcPl"];
             json clean_rc = json::array();
             for (const auto& r : rcpl) {
-                if (r.is_object() && seen_lu.count(JsonInt32(r, "PID", -1)) == 0) {
+                int32_t rpid = r.is_object() ? JsonInt32(r, "PID", -1) : -1;
+                if (rpid > 0 && seen_lu.count(rpid) == 0 && !IsSpecialCatalogPlayer(rpid)) {
                     clean_rc.push_back(r);
                 } else {
                     repaired = true;
@@ -2464,20 +2671,23 @@ private:
         if (prf.contains("DvPl") && prf["DvPl"].is_object() &&
             prf["DvPl"].contains("DPl") && prf["DvPl"]["DPl"].is_array()) {
             for (auto& d : prf["DvPl"]["DPl"]) {
-                if (d.is_object() && seen_lu.count(JsonInt32(d, "PID", -1)) > 0) {
+                if (!d.is_object()) continue;
+                int32_t dpid = JsonInt32(d, "PID", 0);
+                if (dpid > 0 && (seen_lu.count(dpid) > 0 || !IsValidClubMarketPlayer(dpid))) {
                     d["PID"] = 0;
                     repaired = true;
                 }
             }
         }
 
-        // 6. Scrub owned & duplicate players from `TrMP.TrMPI` and normalize to 9 complete 6-field items
+        // 6. Scrub owned, duplicate & unlinked/national-only PIDs (e.g. PID=2862 Lewandowski -> TID=-2 crash!)
+        //    from `TrMP.TrMPI` and normalize to 9 complete 6-field items
         if (!prf.contains("TrMP") || !prf["TrMP"].is_object()) {
             prf["TrMP"] = {{"TrMPI", json::array()}};
         }
         if (prf["TrMP"].contains("OPl") && prf["TrMP"]["OPl"].is_object()) {
             int32_t opid = JsonInt32(prf["TrMP"]["OPl"], "PID", 0);
-            if (opid > 0 && seen_lu.count(opid) > 0) {
+            if (opid > 0 && (seen_lu.count(opid) > 0 || !IsValidClubMarketPlayer(opid))) {
                 prf["TrMP"]["OPl"]["PID"] = 0;
                 prf["TrMP"]["OPl"]["ID"]  = 0;
                 repaired = true;
@@ -2501,7 +2711,8 @@ private:
                 }
                 int32_t mpid = JsonInt32(item, "PID", -1);
                 bool cho = JsonBool(item, "Cho", false);
-                if (mpid <= 0 || cho || mkt_excluded.count(mpid) > 0 || clean_mkt.size() >= 9) {
+                if (mpid <= 0 || !IsValidClubMarketPlayer(mpid) || cho ||
+                    mkt_excluded.count(mpid) > 0 || clean_mkt.size() >= 9) {
                     repaired = true;
                     continue;
                 }
@@ -2523,7 +2734,7 @@ private:
                 auto backfill = PickUnownedCatalogStarsLocked(12, 8150, &mkt_excluded);
                 for (const auto* st : backfill) {
                     if (clean_mkt.size() >= 9) break;
-                    if (!mkt_excluded.insert(st->pid).second) continue;
+                    if (!IsValidClubMarketPlayer(st->pid) || !mkt_excluded.insert(st->pid).second) continue;
                     FindOrUpsertPrPlSlotLocked(st->pid, false);
                     clean_mkt.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
                 }
@@ -2532,6 +2743,11 @@ private:
             if (!prf["TrMP"].contains("RTi") || !prf["TrMP"]["RTi"].is_number_integer()) {
                 prf["TrMP"]["RTi"] = now_sec;
             }
+        }
+
+        // 7. Keep 8 active Spotlight Special Player offers (`Prf.SpP[0..7]`) populated & rotated
+        if (EnsureSpotlightSpecialPlayersOfferedLocked(false)) {
+            repaired = true;
         }
 
         if (mark_stamina_migrated && !stamina_migrated) {
@@ -2564,7 +2780,7 @@ private:
             std::set<int32_t> seen_mkt;
             for (const auto& item : trmpi) {
                 int32_t mpid = JsonInt32(item, "PID", -1);
-                if (!item.is_object() || mpid <= 0 || used_pids.count(mpid) > 0 ||
+                if (!item.is_object() || mpid <= 0 || !IsValidClubMarketPlayer(mpid) || used_pids.count(mpid) > 0 ||
                     JsonBool(item, "Cho", false) || !item.contains("Cho") || !seen_mkt.insert(mpid).second) {
                     all_clean = false;
                     break;
@@ -2576,13 +2792,13 @@ private:
         const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
         json next_market = json::array();
 
-        // Keep locked market players (`"Lkd": true`) or valid existing unowned players when `!force_refresh`
+        // Keep locked market players (`"Lkd": true`) or valid existing unowned club-linked players when `!force_refresh`
         for (const auto& item : trmpi) {
             if (!item.is_object()) continue;
             const bool keep_item = JsonBool(item, "Lkd", false) || !force_refresh;
             if (!keep_item || JsonBool(item, "Cho", false)) continue;
             int32_t lpid = JsonInt32(item, "PID", -1);
-            if (lpid > 0 && used_pids.count(lpid) == 0 && next_market.size() < 9) {
+            if (lpid > 0 && IsValidClubMarketPlayer(lpid) && used_pids.count(lpid) == 0 && next_market.size() < 9) {
                 used_pids.insert(lpid);
                 FindOrUpsertPrPlSlotLocked(lpid, false);
                 next_market.push_back(MakeFullTrMpiEntry(
@@ -2598,7 +2814,7 @@ private:
         auto picks = PickUnownedCatalogStarsLocked(16, 8150, &used_pids);
         for (const auto* st : picks) {
             if (next_market.size() >= 9) break;
-            if (used_pids.count(st->pid) > 0) continue;
+            if (!IsValidClubMarketPlayer(st->pid) || used_pids.count(st->pid) > 0) continue;
             used_pids.insert(st->pid);
             FindOrUpsertPrPlSlotLocked(st->pid, false);
             next_market.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
@@ -3096,7 +3312,7 @@ private:
             for (const auto& item : trmpi) {
                 if (!item.is_object()) continue;
                 int32_t mpid = JsonInt32(item, "PID", -1);
-                if (mpid <= 0 || excluded.count(mpid) > 0 || JsonBool(item, "Cho", false)) continue;
+                if (mpid <= 0 || !IsValidClubMarketPlayer(mpid) || excluded.count(mpid) > 0 || JsonBool(item, "Cho", false)) continue;
                 if (filtered.size() >= 9) break;
                 excluded.insert(mpid);
                 FindOrUpsertPrPlSlotLocked(mpid, false);
@@ -3112,7 +3328,7 @@ private:
                 auto replacement = PickUnownedCatalogStarsLocked(12, 8250, &excluded);
                 for (const auto* st : replacement) {
                     if (filtered.size() >= 9) break;
-                    if (!excluded.insert(st->pid).second) continue;
+                    if (!IsValidClubMarketPlayer(st->pid) || !excluded.insert(st->pid).second) continue;
                     FindOrUpsertPrPlSlotLocked(st->pid, false);
                     filtered.push_back(MakeFullTrMpiEntry(st->pid, now_sec));
                 }
@@ -3121,7 +3337,7 @@ private:
             prf["TrMP"]["RTi"] = now_sec;
         }
 
-        // Run final squad/PrPl/LU dedup pass so no duplicate slot can ever reach client
+        // Run final squad/PrPl/LU/SpP dedup & rotation pass so no duplicate slot can ever reach client
         SanitizeSquadAndMarketStateLocked(true);
 
         prd_delta["Prf"]["DrT"]["Man"] = prf["DrT"]["Man"];
@@ -3129,25 +3345,27 @@ private:
         prd_delta["Prf"]["DSPls"]      = prf["DSPls"];
         prd_delta["Prf"]["TrMP"]       = prf["TrMP"];
         prd_delta["Prf"]["PrEM"]       = prf["PrEM"];
+        prd_delta["Prf"]["SpP"]        = prf["SpP"];
         if (values.is_object() && values.contains("PMd") && values["PMd"].is_object() &&
             values["PMd"].contains("Prf") && values["PMd"]["Prf"].is_object()) {
             const auto& pmd_prf = values["PMd"]["Prf"];
-            for (const char* sp_key : {"CuD", "SpP", "EvP"}) {
+            for (const char* sp_key : {"CuD", "EvP"}) {
                 if (pmd_prf.contains(sp_key) && prf.contains(sp_key)) {
                     prd_delta["Prf"][sp_key] = prf[sp_key];
                 }
             }
         }
 
+        const int32_t resolved_tid = ResolveSafeTeamIdForPlayer(pid);
         // Satisfies BOTH `0x100719e60` (`TX == 13 BUYPLAYER` / `TX == 177 CHOOSEOFFEREDPLAYER` single keys)
         // AND `0x10071b878` (`TX == 45 BUYDEVELOPEDPLAYER` unchecked `NumPlayers`/`PlayerIDs`/`TeamIDs`)!
         extra = {
             {"CNw", 1},
             {"PlayerID", pid},
-            {"TeamID", 1},
+            {"TeamID", resolved_tid},
             {"NumPlayers", 1},
             {"PlayerIDs", json::array({pid})},
-            {"TeamIDs", json::array({1})},
+            {"TeamIDs", json::array({resolved_tid})},
             {"SecretPlayer", false},
             {"PercentDiscount", 0},
             {"PlayerCostCoins", cost_cr},
@@ -3160,28 +3378,55 @@ private:
 
     void HandleSellPlayerLocked(const json& values, json& prd_delta, json& extra) {
         int32_t pid  = JsonInt32(values, "PID", -1);
+        int32_t swi  = JsonInt32(values, "SwI", -1);
         int32_t co_t = JsonInt32(values, "CoT", 1);
         int32_t co_l = JsonInt32(values, "CoL", 2);
         int32_t cnt  = std::max(1, JsonInt32(values, "Cnt", 1));
 
-        bool removed_from_squad = false;
+        if (swi > 0 && swi != pid) {
+            FindOrUpsertPrPlSlotLocked(swi, true);
+        }
+
+        bool still_in_lu = false;
         if (pid > 0 && prd_state_["Prf"]["DrT"].contains("Man") &&
             prd_state_["Prf"]["DrT"]["Man"].contains("LU") &&
             prd_state_["Prf"]["DrT"]["Man"]["LU"].is_array()) {
             auto& lu = prd_state_["Prf"]["DrT"]["Man"]["LU"];
-            if (lu.size() > 16) {
-                json next_lu = json::array();
-                for (const auto& v : lu) {
-                    if (ElemInt32(v, -1) == pid) {
-                        removed_from_squad = true;
-                        continue;
-                    }
-                    next_lu.push_back(v);
-                }
-                lu = std::move(next_lu);
+            std::vector<int32_t> cur_lu;
+            cur_lu.reserve(lu.size());
+            int idx_pid = -1;
+            int idx_swi = -1;
+            for (const auto& v : lu) {
+                int32_t vpid = ElemInt32(v, -1);
+                if (vpid <= 0) continue;
+                if (vpid == pid && idx_pid < 0) idx_pid = static_cast<int>(cur_lu.size());
+                if (swi > 0 && vpid == swi && idx_swi < 0) idx_swi = static_cast<int>(cur_lu.size());
+                cur_lu.push_back(vpid);
             }
+
+            if (idx_pid >= 0) {
+                if (swi > 0 && swi != pid && idx_swi >= 0 && idx_swi != idx_pid && cur_lu.size() > 16) {
+                    // Swap bench replacement `SwI` directly into the sold starter's exact tactical slot!
+                    cur_lu[static_cast<size_t>(idx_pid)] = swi;
+                    cur_lu.erase(cur_lu.begin() + static_cast<std::ptrdiff_t>(idx_swi));
+                } else if (swi > 0 && swi != pid && idx_swi < 0 && cur_lu.size() >= 16) {
+                    cur_lu[static_cast<size_t>(idx_pid)] = swi;
+                } else if (cur_lu.size() > 16) {
+                    cur_lu.erase(cur_lu.begin() + static_cast<std::ptrdiff_t>(idx_pid));
+                }
+            }
+
+            json next_lu = json::array();
+            for (int32_t vpid : cur_lu) {
+                if (vpid == pid) still_in_lu = true;
+                next_lu.push_back(vpid);
+            }
+            lu = std::move(next_lu);
         }
-        if (removed_from_squad) {
+
+        // Unconditionally clear `Sig` & `PPt` whenever `pid` is released from `LU` so
+        // `SanitizeSquadAndMarketStateLocked` NEVER resurrects a sold player back into the squad!
+        if (pid > 0 && !still_in_lu) {
             auto& prpl = EnsurePrPlArrayLocked();
             for (auto& slot : prpl) {
                 if (slot.is_object() && JsonInt32(slot, "PID", -1) == pid) {
@@ -3465,7 +3710,8 @@ private:
                 prd_delta["Prf"]["PrPs"]       = prd_state_["Prf"]["PrPs"];
                 prd_delta["Prf"]["DSPls"]      = prd_state_["Prf"]["DSPls"];
                 prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
-                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", 1}}});
+                prd_delta["Prf"]["SpP"]        = prd_state_["Prf"]["SpP"];
+                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", ResolveSafeTeamIdForPlayer(reward_pid)}}});
                 extra["CNw"]                   = 1;
             }
         } else if (tx_type == "SEASONPASS_COLLECTBANK") {
@@ -3567,13 +3813,14 @@ private:
             prd_delta["Prf"]["TrMP"]       = prd_state_["Prf"]["TrMP"];
             prd_delta["Prf"]["PrEM"]       = prd_state_["Prf"]["PrEM"];
 
+            const int32_t agent_tid = ResolveSafeTeamIdForPlayer(picked_pid);
             extra = {
                 {"Agent", true},
                 {"PlayerID", picked_pid},
-                {"TeamID", 1},
+                {"TeamID", agent_tid},
                 {"NumPlayers", 1},
                 {"PlayerIDs", json::array({picked_pid})},
-                {"TeamIDs", json::array({1})},
+                {"TeamIDs", json::array({agent_tid})},
                 {"CNw", 1},
                 {"PityApplied", false}
             };
@@ -3594,17 +3841,18 @@ private:
             json sc_arr   = json::array();
             json pids_arr = json::array();
             json tids_arr = json::array();
-            int32_t tid_seq = 1;
             for (const auto* st : picks) {
+                const int32_t club_tid = (st->club_tid >= 0) ? st->club_tid : ResolveValidClubTeamId(st->pid);
+                if (club_tid < 0) continue;
                 FindOrUpsertPrPlSlotLocked(st->pid, false);
                 sc_arr.push_back({
                     {"PID", st->pid},
-                    {"TID", tid_seq},
+                    {"TID", club_tid},
                     {"NGa", num_games},
                     {"PDi", (lev == 2) ? 20 : 10}
                 });
                 pids_arr.push_back(st->pid);
-                tids_arr.push_back(tid_seq++);
+                tids_arr.push_back(club_tid);
             }
             if (!prd_state_["Prf"].contains("PrEM") || !prd_state_["Prf"]["PrEM"].is_object()) {
                 prd_state_["Prf"]["PrEM"] = json::object();
@@ -4196,7 +4444,7 @@ private:
             }
             prd_delta["Prf"]["DrS"] = prf["DrS"];
         }
-        if (prf.contains("SpP") && prf["SpP"].is_object()) {
+        if (prf.contains("SpP") && prf["SpP"].is_array()) {
             prd_delta["Prf"]["SpP"] = prf["SpP"];
         }
         extra = json::object();
@@ -4218,7 +4466,8 @@ private:
                 prd_delta["Prf"]["PrPs"]       = prf["PrPs"];
                 prd_delta["Prf"]["DSPls"]      = prf["DSPls"];
                 prd_delta["Prf"]["TrMP"]       = prf["TrMP"];
-                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", 1}}});
+                prd_delta["Prf"]["SpP"]        = prf["SpP"];
+                extra["SecretPlayerInfo"]      = json::array({{{"PID", reward_pid}, {"TID", ResolveSafeTeamIdForPlayer(reward_pid)}}});
                 extra["CNw"]                   = 1;
             }
         }
@@ -4271,13 +4520,14 @@ private:
             if (tx_type == "BUYPLAYER" || tx_type == "BUYDEVELOPEDPLAYER" ||
                 tx_type == "CHOOSEOFFEREDPLAYER" || tx_type == "CAREERINIT") {
                 int32_t pid = std::max(1, JsonInt32(values, "PID", 14756));
+                int32_t tid = ResolveSafeTeamIdForPlayer(pid);
                 return {
                     {"CNw", 1},
                     {"PlayerID", pid},
-                    {"TeamID", 1},
+                    {"TeamID", tid},
                     {"NumPlayers", 1},
                     {"PlayerIDs", json::array({pid})},
-                    {"TeamIDs", json::array({1})},
+                    {"TeamIDs", json::array({tid})},
                     {"SecretPlayer", false},
                     {"PercentDiscount", 0},
                     {"PlayerCostCoins", 0},
@@ -4286,13 +4536,14 @@ private:
                 };
             }
             if (tx_type == "USEAGENTSCOUT" || tx_type == "USE_DREAM_STAR_AGENT" || tx_type == "USE_DYNAMIC_AGENT") {
+                int32_t fbtid = ResolveSafeTeamIdForPlayer(14756);
                 return {
                     {"Agent", true},
                     {"PlayerID", 14756},
-                    {"TeamID", 1},
+                    {"TeamID", fbtid},
                     {"NumPlayers", 1},
                     {"PlayerIDs", json::array({14756})},
-                    {"TeamIDs", json::array({1})},
+                    {"TeamIDs", json::array({fbtid})},
                     {"CNw", 1},
                     {"PityApplied", false}
                 };
@@ -4346,6 +4597,7 @@ private:
             if (IsCareerInitializedLocked()) {
                 SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
+                EnsureSpotlightSpecialPlayersOfferedLocked(false);
             }
             return;
         }
@@ -4357,6 +4609,7 @@ private:
                 EnsureAllFeaturesUnlockedLocked(prd_state_);
                 SanitizeSquadAndMarketStateLocked(false);
                 EnsureStarMarketPopulatedLocked(false);
+                EnsureSpotlightSpecialPlayersOfferedLocked(false);
             }
             SavePrdStateToDiskLocked();
             return;
@@ -4367,6 +4620,7 @@ private:
         EnsureAllFeaturesUnlockedLocked(prd_state_);
         EnsureStarMarketPopulatedLocked(true);
         SanitizeSquadAndMarketStateLocked(true);
+        EnsureSpotlightSpecialPlayersOfferedLocked(false);
     }
 
     bool LoadPrdStateFromDiskLocked() {
@@ -4674,7 +4928,8 @@ private:
     int32_t cached_sp_latest_sid_{225};
     json cached_sp_seasons_;
     std::map<int32_t, std::array<int32_t, 10>> special_player_boosts_;
-    bool pushed_v48_config_this_session_{false};
+    std::vector<std::pair<int32_t, int32_t>> spotlight_event_catalog_;
+    bool pushed_v51_config_this_session_{false};
 
     bool pending_full_prd_sync_{false};
     bool pending_qa_max_squad_{false};

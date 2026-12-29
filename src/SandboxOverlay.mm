@@ -1,5 +1,5 @@
 // SandboxOverlay.mm
-// Landscape/Portrait Safe 100% Vietnamese UIKit Control Console (v5.0):
+// Landscape/Portrait Safe 100% Vietnamese UIKit Control Console (v5.1):
 //   - Solo With Friends on Same Wi-Fi / Personal Hotspot (UDP Auto-Discovery + Manual IP)
 //   - Solo With Friends Remotely Over the Internet (6-Digit Room Code Cloud Relay + Direct IP / VPN)
 //   - Full Resource Refill, Season Pass Level 21, Max 6 Club Facilities, Max 100 Squad, Star Market & Heal
@@ -242,7 +242,7 @@
 
     UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(14.0, 8.0, 396.0, 19.0)];
     titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    titleLabel.text = @"DLS 2027 Bảng Điều Khiển v5.0 (Solo Wi-Fi & Online)";
+    titleLabel.text = @"DLS 2027 Bảng Điều Khiển v5.1 (Solo Wi-Fi & Online)";
     titleLabel.font = [UIFont boldSystemFontOfSize:13.2];
     titleLabel.textColor = UIColor.whiteColor;
     [self.panelContainer.contentView addSubview:titleLabel];

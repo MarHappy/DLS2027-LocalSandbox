@@ -169,9 +169,20 @@ void AssertNoDuplicatesAndCleanMarket(const json& prd) {
         assert(card["Cho"].get<bool>() == false);
         int32_t mpid = card["PID"].get<int32_t>();
         assert(mpid > 0);
+        assert(sandbox::dls27::IsValidClubMarketPlayer(mpid) && "Unlinked/non-club PID leaked into TrMP.TrMPI!");
         assert(lu_set.count(mpid) == 0 && "Owned squad player leaked into TrMP.TrMPI!");
         assert(mkt_pids.insert(mpid).second && "Duplicate card in TrMP.TrMPI!");
         assert(all_prpl_pids.count(mpid) == 1 && "Market player missing backing PrPl slot!");
+    }
+
+    if (prf.contains("PrEM") && prf["PrEM"].is_object() &&
+        prf["PrEM"].contains("ScPl") && prf["PrEM"]["ScPl"].is_array()) {
+        for (const auto& sc : prf["PrEM"]["ScPl"]) {
+            int32_t spid = sc["PID"].get<int32_t>();
+            int32_t stid = sc["TID"].get<int32_t>();
+            assert(sandbox::dls27::IsValidClubMarketPlayer(spid) && "Unlinked/non-club PID leaked into PrEM.ScPl!");
+            assert(stid == sandbox::dls27::ResolveValidClubTeamId(spid) && "PrEM.ScPl.TID mismatch with teamplayerlinks.dat!");
+        }
     }
 }
 
@@ -527,16 +538,30 @@ int main() {
     // AssetDelivery MUST remain 100% untouched!
     assert(upgraded_disk_cfg["iOS"]["AssetDelivery"]["JITWaitUnveil"].get<bool>() == true);
     assert(upgraded_disk_cfg["iOS"]["AssetDelivery"]["PreCaptainPopup"].get<bool>() == true);
-    // Curated Drop Special Players -> Coins (-2500 negated -> +2500 Coins) & extended active date
+    // Curated Drop Special Players -> +250 Gems (`77xyq2au == 250`, positive for Gems card UI @ 0x100032324, negated @ 0x10063fbc4),
+    // active 2025..2030 dates, 0-match gate, and topped up to 5 cards!
+    const auto& drop0 = upgraded_disk_cfg["Common"]["kmi4p3fo"]["n4bum3oi"][0];
     const auto& drop1 = upgraded_disk_cfg["Common"]["kmi4p3fo"]["n4bum3oi"][1];
+    assert(drop0["shf2e4t5"].get<std::string>() == "02/01/2024");
+    assert(drop1["fgb4j4ij"].get<std::string>() == "01/01/2025");
     assert(drop1["shf2e4t5"].get<std::string>() == "31/12/2030");
+    assert(drop1["m2fnr6sn"].get<int32_t>() == 0);
+    assert(drop1["ptooebh3"].get<bool>() == true);
+    assert(drop1["hddt3t7i"].get<bool>() == true);
+    assert(drop1["espdzpv7"].size() == 5);
     for (const auto& sp_item : drop1["espdzpv7"]) {
         assert(sp_item["jrz4lihe"].get<std::string>().empty());
-        assert(sp_item["77xyq2au"].get<int32_t>() == -2500);
+        assert(sp_item["77xyq2au"].get<int32_t>() == 250);
         assert(sp_item["cauwmwmb"].get<int32_t>() == 0);
     }
-    // Spotlight Special Players -> Coins (+2500) & IAP flag disabled
+    // Spotlight Special Players -> Coins (+2500), 2025..2030 active window, 0-match gate, unlimited stock & IAP flag disabled
+    assert(upgraded_disk_cfg["Common"]["yjx7i5sv"]["m2fnr6sn"].get<int32_t>() == 0);
     for (const auto& ev_sp : upgraded_disk_cfg["Common"]["yjx7i5sv"]["n4bum3oi"]) {
+        assert(ev_sp["m2fnr6sn"].get<int32_t>() == 0);
+        assert(ev_sp["fgb4j4ij"].get<std::string>() == "01/01/2025");
+        assert(ev_sp["shf2e4t5"].get<std::string>() == "31/12/2030");
+        assert(ev_sp["5zrq4boh"].get<int32_t>() == 0);
+        assert(ev_sp["qobkhgb3"].get<int32_t>() == 0);
         assert(ev_sp["2cgfph6q"].get<bool>() == false);
         assert(ev_sp["ibpss2mq"].get<std::string>().empty());
         assert(ev_sp["kv5gh6iz"].get<int32_t>() == 2500);
@@ -774,9 +799,186 @@ int main() {
         assert(uid_b > 0 && uid_b != 1432490595);
         assert(uid_a != uid_b && tks_a != tks_b);
     }
-    std::printf("[PASS 8/8] v5.0 Solo Wi-Fi LAN & Remote Online protocols, MQTT binary tunnel, unique device UId & MP RPCs verified.\n");
+    std::printf("[PASS 8/9] v5.0 Solo Wi-Fi LAN & Remote Online protocols, MQTT binary tunnel, unique device UId & MP RPCs verified.\n");
+
+    // -------------------------------------------------------------------------
+    // TEST 9: v5.1 Crash-Loop Auto-Heal (PID=2862 Lewandowski), 4,499 Club Catalog Invariants,
+    //         SELLPLAYER `SwI` Exact Tactical Swap, Cold-Boot NEWUSER Config & Prf.SpP[8] Rotation
+    // -------------------------------------------------------------------------
+    {
+        // 9a. Catalog Invariants: all 200 stars strictly resolve `club_tid >= 0` in `kValidClubPlayerTeamTable`;
+        //     `PID = 2862` (Lewandowski, national-only `TID = -2`) and all 37 Special Players MUST return `-1`!
+        assert(sandbox::dls27::kAuthenticStarCatalogCount == 200);
+        assert(sandbox::dls27::kValidClubPlayerTeamTableCount == 4499);
+        assert(sandbox::dls27::ResolveValidClubTeamId(2862) == -1 && "PID=2862 Lewandowski has no club link and MUST be -1!");
+        assert(!sandbox::dls27::IsValidClubMarketPlayer(2862));
+
+        std::set<int32_t> cat_pids;
+        int gk_cnt = 0;
+        for (size_t i = 0; i < sandbox::dls27::kAuthenticStarCatalogCount; ++i) {
+            const auto& st = sandbox::dls27::kAuthenticStarCatalog[i];
+            assert(st.pid > 0 && st.pid != 2862);
+            assert(cat_pids.insert(st.pid).second && "Duplicate PID in kAuthenticStarCatalog!");
+            assert(st.club_tid >= 0);
+            assert(sandbox::dls27::ResolveValidClubTeamId(st.pid) == st.club_tid);
+            if (st.pfp == 0) ++gk_cnt;
+        }
+        assert(gk_cnt >= 16);
+        for (size_t i = 0; i < sandbox::dls27::kSeasonPassSpecialCatalogCount; ++i) {
+            const auto& sp = sandbox::dls27::kSeasonPassSpecialCatalog[i];
+            assert(sp.club_tid == -3);
+            assert(!sandbox::dls27::IsValidClubMarketPlayer(sp.pid) && "Special Player must never enter regular club TrMPI!");
+        }
+
+        // 9b. Poisoned v5.0 Save Auto-Heal (`MAR` club with `PID = 2862` in `TrMP.TrMPI` and invalid `PrEM.ScPl`):
+        //     Cold `Initialize()` + `SIGNIN` MUST scrub `2862` before Main Hub builds, preserving `MAR` & owned stars!
+        const fs::path poisoned_dir = tmp_root / "poisoned_v50_mar";
+        fs::create_directories(poisoned_dir / "captures");
+        json poisoned_prd = client_prd;
+        std::set<int32_t> existing_lu_set;
+        for (const auto& v : poisoned_prd["Prf"]["DrT"]["Man"]["LU"]) {
+            existing_lu_set.insert(v.get<int32_t>());
+        }
+        int32_t unowned_valid_scout_pid = 0;
+        for (size_t i = 0; i < sandbox::dls27::kAuthenticStarCatalogCount; ++i) {
+            int32_t cpid = sandbox::dls27::kAuthenticStarCatalog[i].pid;
+            if (existing_lu_set.count(cpid) == 0) {
+                unowned_valid_scout_pid = cpid;
+                break;
+            }
+        }
+        assert(unowned_valid_scout_pid > 0);
+
+        poisoned_prd["Prf"]["DrT"]["TNL"] = "Manchester United";
+        poisoned_prd["Prf"]["DrT"]["TNS"] = "MAR";
+        poisoned_prd["Prf"]["TrMP"]["TrMPI"][0]["PID"] = 2862; // Crash trigger @ 0x1001b4fb4 (`ldr x10, [NULL, #0x2cc8]`)
+        poisoned_prd["Prf"]["TrMP"]["TrMPI"][0]["Lkd"] = true; // Even if locked!
+        poisoned_prd["Prf"]["TrMP"]["TrMPI"][1]["PID"] = 27204; // Special Player must also be scrubbed from regular TrMPI
+        poisoned_prd["Prf"]["PrEM"]["ScPl"] = json::array({
+            {{"PID", 2862}, {"TID", 1}, {"NGa", 5}, {"PDi", 20}},
+            {{"PID", unowned_valid_scout_pid}, {"TID", 999}, {"NGa", 5}, {"PDi", 20}} // Valid club player with wrong dummy TID=999
+        });
+        poisoned_prd["Prf"]["SpP"] = json::object(); // Legacy wrong object type
+        {
+            std::ofstream ofs(poisoned_dir / "prd_state.json", std::ios::binary);
+            ofs << poisoned_prd.dump();
+        }
+
+        // Clear appsupport so we use clean default 32-entry Spotlight catalog
+        const fs::path clean_sup = tmp_root / "clean_sup_v51";
+        fs::create_directories(clean_sup);
+        eng.Initialize(poisoned_dir.string(), (tmp_root / "empty_docs_v51").string(), clean_sup.string());
+
+        json healed_mirror;
+        json signin_resp = SendRpcAndDecodeInner(eng, "SIGNIN", {{"UId", 1432490595}}, healed_mirror);
+        assert(signin_resp["MdA"].get<int32_t>() == 1);
+        assert(healed_mirror["Prf"]["DrT"]["TNS"].get<std::string>() == "MAR");
+        AssertNoDuplicatesAndCleanMarket(healed_mirror);
+        for (const auto& card : healed_mirror["Prf"]["TrMP"]["TrMPI"]) {
+            int32_t mpid = card["PID"].get<int32_t>();
+            assert(mpid != 2862 && mpid != 27204);
+            assert(sandbox::dls27::IsValidClubMarketPlayer(mpid));
+        }
+        // Verify `PrEM.ScPl` scrubbed 2862 and fixed unowned_valid_scout_pid's TID to exact `ResolveValidClubTeamId`!
+        const auto& healed_sc = healed_mirror["Prf"]["PrEM"]["ScPl"];
+        assert(healed_sc.size() == 1);
+        assert(healed_sc[0]["PID"].get<int32_t>() == unowned_valid_scout_pid);
+        assert(healed_sc[0]["TID"].get<int32_t>() == sandbox::dls27::ResolveValidClubTeamId(unowned_valid_scout_pid));
+
+        // 9c. Verify `Prf.SpP` is a fixed 8-element array of active Spotlight Special Player offers & rotates on BUYPLAYER!
+        assert(healed_mirror["Prf"].contains("SpP") && healed_mirror["Prf"]["SpP"].is_array());
+        assert(healed_mirror["Prf"]["SpP"].size() == 8);
+        int active_spp_before = 0;
+        int32_t first_spp_id = healed_mirror["Prf"]["SpP"][0]["ID"].get<int32_t>();
+        for (const auto& sp_slot : healed_mirror["Prf"]["SpP"]) {
+            if (sp_slot["SMB"].get<bool>() && sp_slot["ID"].get<int32_t>() > 0) {
+                ++active_spp_before;
+            }
+        }
+        assert(active_spp_before == 8 && first_spp_id == 130); // ID 130 -> PID 26836 (Petit / latest Spotlight icon)
+
+        // Buy PID 26836 (Spotlight ID 130) with Coins -> ID 130 MUST rotate out of `Prf.SpP` and be replaced by a new Spotlight offer!
+        json buy_spp = SendRpcAndDecodeInner(
+            eng, "BUYPLAYER", {{"PID", 26836}, {"Cr", 2500}, {"Gm", 0}, {"SpP", true}, {"PlLo", -1}}, healed_mirror);
+        healed_mirror["Prf"]["PrPs"]["PrPl"] = buy_spp["PrD"]["Prf"]["PrPs"]["PrPl"];
+        assert(buy_spp["Extra"]["TeamID"].get<int32_t>() == -3);
+        assert(healed_mirror["Prf"]["SpP"].is_array() && healed_mirror["Prf"]["SpP"].size() == 8);
+        for (const auto& sp_slot : healed_mirror["Prf"]["SpP"]) {
+            assert(sp_slot["ID"].get<int32_t>() != 130 && "Bought Spotlight event ID=130 must rotate out of Prf.SpP!");
+            assert(sp_slot["SMB"].get<bool>() && sp_slot["ID"].get<int32_t>() > 0);
+        }
+
+        // 9d. Exact `SELLPLAYER` with `"SwI"` (releasing a Starting XI player while swapping bench player into exact slot!)
+        const size_t lu_sz_before_sell = healed_mirror["Prf"]["DrT"]["Man"]["LU"].size();
+        assert(lu_sz_before_sell >= 18);
+        const int32_t sold_starter_pid = healed_mirror["Prf"]["DrT"]["Man"]["LU"][3].get<int32_t>();
+        const int32_t bench_swi_pid    = healed_mirror["Prf"]["DrT"]["Man"]["LU"][16].get<int32_t>();
+
+        json sell_resp = SendRpcAndDecodeInner(
+            eng,
+            "SELLPLAYER",
+            {{"PID", sold_starter_pid}, {"SwI", bench_swi_pid}, {"PlL", 3}, {"CoT", 1}, {"CoL", 2}, {"Cnt", 1}},
+            healed_mirror);
+        healed_mirror["Prf"]["PrPs"]["PrPl"] = sell_resp["PrD"]["Prf"]["PrPs"]["PrPl"];
+        assert(sell_resp["Extra"]["ReleasePlayerID"].get<int32_t>() == sold_starter_pid);
+        assert(healed_mirror["Prf"]["DrT"]["Man"]["LU"].size() == lu_sz_before_sell - 1);
+        assert(healed_mirror["Prf"]["DrT"]["Man"]["LU"][3].get<int32_t>() == bench_swi_pid &&
+               "SwI bench player must take sold starter's exact tactical index 3!");
+        for (const auto& v : healed_mirror["Prf"]["DrT"]["Man"]["LU"]) {
+            assert(v.get<int32_t>() != sold_starter_pid && "Sold starter resurrected in LU!");
+        }
+        AssertNoDuplicatesAndCleanMarket(healed_mirror);
+
+        // Next transaction MUST NOT resurrect `sold_starter_pid`
+        SendRpcAndDecodeInner(eng, "PERMANENTBOOST", {{"CoT", 1}, {"Lev", 2}, {"NP", 1}}, healed_mirror);
+        for (const auto& v : healed_mirror["Prf"]["DrT"]["Man"]["LU"]) {
+            assert(v.get<int32_t>() != sold_starter_pid);
+        }
+        AssertNoDuplicatesAndCleanMarket(healed_mirror);
+
+        // 9e. Cold-Boot `NEWUSER` `OnBootstrapServerResponse` MUST deliver transformed `Config` while leaving `NEWUSER` `b&z` untouched!
+        const fs::path cold_dir = tmp_root / "cold_newuser_v51";
+        fs::create_directories(cold_dir / "captures");
+        eng.Initialize(cold_dir.string(), (tmp_root / "cold_docs").string(), (tmp_root / "cold_sup").string());
+
+        json raw_newuser_inner = {
+            {"MdA", 0},
+            {"PrD", {
+                {"UId", 1987654321},
+                {"Prf", {
+                    {"Car", {{"Mai", {{"Ini", false}}}}},
+                    {"Cur", {{"Cr", 1500}, {"Gm", 75}}},
+                    {"DrT", {{"TNL", "NEW CLUB FC"}, {"TNS", "NEW"}}}
+                }}
+            }},
+            {"Extra", {{"Date", 20261229}, {"Time", 1200}}}
+        };
+        json raw_cfg_block;
+        assert(DLS27PrDEngine::EncodeBzContainer(mock_official_cfg, raw_cfg_block));
+        json mock_server_newuser_outer = DLS27PrDEngine::EncodeBzResponse(raw_newuser_inner, &raw_cfg_block);
+
+        std::string mutated_newuser_body, server_tr;
+        auto boot_act = eng.OnBootstrapServerResponse(
+            EncodeClientZobRequest("NEWUSER", {{"CDBv", 0}}),
+            mock_server_newuser_outer.dump(),
+            mutated_newuser_body,
+            server_tr);
+        assert(server_tr == "SUCCESS");
+        assert(boot_act == DLS27PrDEngine::BootstrapInterceptAction::kDeliverMutatedSuccess);
+        json delivered_outer = json::parse(mutated_newuser_body);
+        // `b&z` and `el` MUST remain byte-for-byte identical to untouched official `NEWUSER`!
+        assert(delivered_outer["b&z"] == mock_server_newuser_outer["b&z"]);
+        assert(delivered_outer["el"] == mock_server_newuser_outer["el"]);
+        // While `Config` MUST be transformed (`77xyq2au == +250` Gems, `yjx7i5sv` `31/12/2030`, Ads disabled)!
+        json delivered_cfg;
+        assert(DLS27PrDEngine::TryDecodeBzPayload(delivered_outer["Config"], delivered_cfg));
+        assert(delivered_cfg["Common"]["kmi4p3fo"]["n4bum3oi"][1]["espdzpv7"][0]["77xyq2au"].get<int32_t>() == 250);
+        assert(delivered_cfg["Common"]["yjx7i5sv"]["n4bum3oi"][0]["shf2e4t5"].get<std::string>() == "31/12/2030");
+        assert(delivered_cfg["iOS"]["dxxrfpaw"]["pzbthfe3"].get<bool>() == false);
+    }
+    std::printf("[PASS 9/9] v5.1 PID=2862 crash auto-heal, 4,499 club catalog, SELLPLAYER SwI swap, cold NEWUSER Config & SpP[8] rotation verified.\n");
 
     fs::remove_all(tmp_root);
-    std::printf("=== ALL DLS27 v5.0 C++17 REGRESSION TESTS PASSED ===\n");
+    std::printf("=== ALL DLS27 v5.1 C++17 REGRESSION TESTS PASSED (9/9) ===\n");
     return 0;
 }
