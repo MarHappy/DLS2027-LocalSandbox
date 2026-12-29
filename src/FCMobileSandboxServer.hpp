@@ -497,6 +497,8 @@ public:
         starpass_offer_ids_.clear();
         box_gacha_states_.clear();
         pool_draw_counts_.clear();
+        pending_selectable_packs_.clear();
+        pending_notifications_.clear();
         unlocked_keys_.clear();
         baseline_unlock_keys_.clear();
 
