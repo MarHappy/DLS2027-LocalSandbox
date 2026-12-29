@@ -495,7 +495,7 @@ void InstallSecureTransportAndNSURLHooks(const fcmobile::RuntimeConfig& cfg) {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "NSURLSession v2.0.5 sandbox router active (CDN direct passthrough + WebEvents)");
+        "Network", "NSURLSession v2.0.6 sandbox router active (CDN direct passthrough + WebEvents)");
 }
 
 // ============================================================================
@@ -535,12 +535,12 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "logs" / "boot_trace.log").string();
         fcmobile::BootTraceLogger::Instance().Initialize(boot_log_path);
         fcmobile::BootTraceLogger::Instance().Log(
-            "BOOT", "FCMobileLocalSandbox v2.0.5 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
+            "BOOT", "FCMobileLocalSandbox v2.0.6 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
 
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.5 local_sandbox + SG APAC region!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.6 local_sandbox + SG APAC region!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         const std::string user_baseline_override =
@@ -548,8 +548,8 @@ static void FCMobileSandboxConstructor() {
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.5") {
-                cfg.schema_version = "2.0.5";
+            if (cfg.schema_version != "2.0.6") {
+                cfg.schema_version = "2.0.6";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
@@ -571,7 +571,7 @@ static void FCMobileSandboxConstructor() {
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
                 cfg = fcmobile::RuntimeConfig::LoadFromFile(bundledCfg.UTF8String);
             }
-            cfg.schema_version = "2.0.5";
+            cfg.schema_version = "2.0.6";
             cfg.spoof_country_iso2 = "SG";
             cfg.spoof_country_iso3 = "SGP";
             cfg.spoof_mcc = "525";
@@ -623,7 +623,7 @@ static void FCMobileSandboxConstructor() {
 
         fcmobile::BootTraceLogger::Instance().Log(
             "Sandbox",
-            std::string("RichSandboxEngine v2.0.5 ready (baseline=") +
+            std::string("RichSandboxEngine v2.0.6 ready (baseline=") +
                 (loaded_bl ? "OK" : "FALLBACK") +
                 ", mode=" + cfg.network_mode + ")");
 

@@ -280,7 +280,7 @@ void TestConnectionCloseEofFlush() {
 void TestConfigDomainInterceptionAndRegionRewrite() {
     const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    assert(cfg.schema_version == "2.0.5");
+    assert(cfg.schema_version == "2.0.6");
     assert(cfg.spoof_country_iso2 == "SG");
     assert(cfg.spoof_country_iso3 == "SGP");
     assert(cfg.spoof_mcc == "525");
@@ -300,7 +300,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
 
     assert(cfg.SaveToFile(temp_file.string()));
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.schema_version == "2.0.5");
+    assert(loaded.schema_version == "2.0.6");
     assert(loaded.spoof_country_iso2 == "SG");
     assert(loaded.IsLocalSandboxMode() == true);
     assert(loaded.ShouldInterceptForLocalSandbox("fcm23-prod-webevent.prod.eacn.ea.com") == true);
@@ -310,7 +310,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
         "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm");
     assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=SG&lang=en&countryCode=SG");
-    std::cout << "[PASS]  7/28 RuntimeConfig v2.0.5 domain routing & SG APAC region rewrite verified\n";
+    std::cout << "[PASS]  7/29 RuntimeConfig v2.0.6 domain routing & SG APAC region rewrite verified\n";
 }
 
 // ============================================================================
@@ -831,9 +831,12 @@ void TestInstantTransferMarketOrderClaimRosterAndPersistence() {
 
     std::vector<ProtoField> done_out;
     assert(pb::ParseMessage(claim_res[0].second, done_out));
+    std::vector<int64_t> done_oids;
     std::vector<int64_t> claimed_inst_ids;
     for (const auto& f : done_out) {
-        if (f.field_num == 1 && f.wire_type == 3) {
+        if (f.field_num == 1 && f.wire_type == 0) {
+            done_oids.push_back(f.SignedVarint());
+        } else if (f.field_num == 2 && f.wire_type == 3) {
             int64_t inst = 0, cid = 0, rnk = 0;
             for (const auto& pf : f.group_fields) {
                 if (pf.field_num == 1 && pf.wire_type == 0) inst = pf.SignedVarint();
@@ -843,6 +846,7 @@ void TestInstantTransferMarketOrderClaimRosterAndPersistence() {
             if (cid == target_cid && rnk == 5) claimed_inst_ids.push_back(inst);
         }
     }
+    assert(done_oids == completed_order_ids);
     assert(claimed_inst_ids.size() == 2);
 
     // Verify both claimed cards exist inside Roster Top f1 GROUP!
@@ -1376,7 +1380,7 @@ void TestLegacyStateBloatMigrationAndWarmRestartBootCycle() {
     {
         std::ifstream ifs(state_file, std::ios::in | std::ios::binary);
         const auto migrated = nlohmann::json::parse(ifs);
-        assert(migrated["schema_version"] == "2.0.5");
+        assert(migrated["schema_version"] == "2.0.6");
         assert(migrated["unlocked_keys"].size() >= 145 && migrated["unlocked_keys"].size() <= 220);
     }
 
@@ -2136,7 +2140,302 @@ void TestRealDeviceSnapshotV204WarmReEntryAndSystemSettingsDom() {
     assert(found_50000_unlocked);
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 28/28 Real-device LocalSandbox_(3).zip warm re-entry, DOM system/settings (H2=false, SG) & unlocked cards verified\n";
+    std::cout << "[PASS] 28/29 Real-device LocalSandbox_(3).zip warm re-entry, DOM system/settings (H2=false, SG) & unlocked cards verified\n";
+}
+
+// Strict Haxe ProtobufReader validator: rejects ANY unknown field tag or mismatched wire type
+// (simulating the exact condition that throws "Mapping undefined <Class>#" -> UNKNOWN ERROR[1000] on client!)
+void AssertStrictProtoSchema(const std::vector<ProtoField>& fields,
+                             const std::map<uint32_t, uint8_t>& allowed_field_wire_types) {
+    for (const auto& f : fields) {
+        auto it = allowed_field_wire_types.find(f.field_num);
+        assert(it != allowed_field_wire_types.end()); // Unknown field tag -> would throw Mapping undefined!
+        assert(f.wire_type == it->second);            // Mismatched wire type -> would throw UNKNOWN ERROR[1000]!
+    }
+}
+
+void TestExactCppiaProtobufSchemasAndRealDeviceLocalSandbox4Replay() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v206_cppia_schemas";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+
+    // -------------------------------------------------------------------------
+    // PART A: 1:1 Replay of User's Real-Device LocalSandbox_(4).zip Incident 1
+    //   Daily Login Bonus Claim (cumulativeEvents/claimBonus/-1368457400)
+    //   -> notification/unread -> user/roster -> lockerRoom/init -> trademarket/card/price/base!
+    // -------------------------------------------------------------------------
+    const std::string price_base_req = pb::SerializeMessage({
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, 24055214LL),
+            ProtoField::MakeVarint(2, 3LL),
+        }),
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, 30904952LL),
+            ProtoField::MakeVarint(2, 0LL),
+        }),
+    });
+
+    const auto inc1 = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/cumulativeEvents/claimBonus/-1368457400", "", false},
+            {"game/notification/unread/1001", "", false},
+            {"game/user/roster", "", false},
+            {"game/lockerRoom/init", "", false},
+            {"game/trademarket/card/price/base", price_base_req, false},
+            {"game/cumulativeEvents/getData/LOGINBONUS_260924", "", false},
+        })),
+        std::vector<bool>(6, false));
+    assert(inc1.size() == 6U);
+    for (const auto& r : inc1) assert(r.first == 200 && !r.second.empty());
+
+    // 1. Validate CumulativeEventsData { f1:varint (-1368457400), f2:bool (1 = _isClaimed), f3:varint }
+    std::vector<ProtoField> cum_claim_pb;
+    assert(pb::ParseMessage(inc1[0].second, cum_claim_pb));
+    AssertStrictProtoSchema(cum_claim_pb, {{1U, 0U}, {2U, 0U}, {3U, 0U}});
+    int64_t claimed_oid = 0, claimed_flag = 0;
+    for (const auto& f : cum_claim_pb) {
+        if (f.field_num == 1U) claimed_oid = f.SignedVarint();
+        if (f.field_num == 2U) claimed_flag = f.SignedVarint();
+    }
+    assert(claimed_oid == -1368457400LL && claimed_flag == 1LL);
+
+    // 2. Validate getData/LOGINBONUS_260924 now reflects _isClaimed (f2 == 1) for -1368457400!
+    std::vector<ProtoField> cum_list_pb;
+    assert(pb::ParseMessage(inc1[5].second, cum_list_pb));
+    AssertStrictProtoSchema(cum_list_pb, {{1U, 3U}, {2U, 0U}});
+    bool verified_claimed_in_list = false;
+    for (const auto& f : cum_list_pb) {
+        if (f.field_num == 1U && f.wire_type == 3U) {
+            AssertStrictProtoSchema(f.group_fields, {{1U, 0U}, {2U, 0U}, {3U, 0U}});
+            int64_t oid = 0, is_cl = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1U) oid = sf.SignedVarint();
+                if (sf.field_num == 2U) is_cl = sf.SignedVarint();
+            }
+            if (oid == -1368457400LL && is_cl == 1LL) verified_claimed_in_list = true;
+        }
+    }
+    assert(verified_claimed_in_list);
+
+    // 3. Validate CardPriceBaseInfoOutput EXACT 3-level f1 GROUP hierarchy (the exact fix for UNKNOWN ERROR[1000]!):
+    //    Level 1: CardPriceBaseInfoOutput { repeated f1 GROUP: CardPriceBaseInfo }
+    //    Level 2: CardPriceBaseInfo       { f1 GROUP: CardBasePrice }
+    //    Level 3: CardBasePrice           { f1 GROUP: Card { f1:varint, f2:varint }, f2:varint, f3:varint }
+    auto validate_3level_base_price = [](const std::string& raw_bytes, size_t expected_count) {
+        std::vector<ProtoField> lvl1;
+        assert(pb::ParseMessage(raw_bytes, lvl1));
+        AssertStrictProtoSchema(lvl1, {{1U, 3U}});
+        assert(lvl1.size() == expected_count);
+        for (const auto& info_grp : lvl1) {
+            AssertStrictProtoSchema(info_grp.group_fields, {{1U, 3U}});
+            assert(info_grp.group_fields.size() == 1U);
+            const auto& base_price_grp = info_grp.group_fields[0];
+            AssertStrictProtoSchema(base_price_grp.group_fields, {{1U, 3U}, {2U, 0U}, {3U, 0U}});
+            bool has_card = false;
+            int64_t pr = 0, exp_at = 0;
+            for (const auto& bpf : base_price_grp.group_fields) {
+                if (bpf.field_num == 1U && bpf.wire_type == 3U) {
+                    AssertStrictProtoSchema(bpf.group_fields, {{1U, 0U}, {2U, 0U}, {3U, 3U}});
+                    has_card = true;
+                } else if (bpf.field_num == 2U) {
+                    pr = bpf.SignedVarint();
+                } else if (bpf.field_num == 3U) {
+                    exp_at = bpf.SignedVarint();
+                }
+            }
+            assert(has_card && pr > 0 && exp_at > 1798340000000LL);
+        }
+    };
+    validate_3level_base_price(inc1[4].second, 2U);
+
+    // -------------------------------------------------------------------------
+    // PART B: 1:1 Replay of User's Real-Device LocalSandbox_(4).zip Incident 2
+    //   BoxGacha getInfo -> BoxGacha purchase -> Store buy -> trademarket/card/price/base!
+    // -------------------------------------------------------------------------
+    int hst = 0;
+    std::string hct, bg_info, bg_pur;
+    engine.DispatchHttpRequest(
+        "POST", "/livebox/c/boxGacha/getInfo",
+        pb::SerializeMessage({ProtoField::MakeVarint(1, 635136825LL)}),
+        hst, hct, bg_info);
+    assert(hst == 200 && !bg_info.empty());
+    std::vector<ProtoField> bg_info_pb;
+    assert(pb::ParseMessage(bg_info, bg_info_pb));
+    AssertStrictProtoSchema(bg_info_pb, {{1U, 3U}});
+
+    engine.DispatchHttpRequest(
+        "POST", "/livebox/c/boxGacha/purchase",
+        pb::SerializeMessage({ProtoField::MakeVarint(1, 635136825LL), ProtoField::MakeVarint(2, 1LL)}),
+        hst, hct, bg_pur);
+    assert(hst == 200 && !bg_pur.empty());
+    std::vector<ProtoField> bg_pur_pb;
+    assert(pb::ParseMessage(bg_pur, bg_pur_pb));
+    AssertStrictProtoSchema(bg_pur_pb, {{1U, 0U}, {2U, 3U}, {3U, 0U}, {4U, 0U}});
+
+    const auto inc2 = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/notification/unread/1002", "", false},
+            {"game/store/buy/-1115862184?count=1&click_source=STORE", "", false},
+            {"game/notification/unread/1003", "", false},
+            {"game/user/roster", "", false},
+            {"game/lockerRoom/init", "", false},
+            {"game/trademarket/card/price/base", price_base_req, false},
+        })),
+        std::vector<bool>(6, false));
+    assert(inc2.size() == 6U);
+    for (const auto& r : inc2) assert(r.first == 200 && !r.second.empty());
+    validate_3level_base_price(inc2[5].second, 2U);
+
+    // -------------------------------------------------------------------------
+    // PART C: Strict Cppia Schema Validation Across ALL Custom-Constructed RPCs!
+    // -------------------------------------------------------------------------
+    const std::string single_card_req = pb::SerializeMessage({
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, 24055214LL),
+            ProtoField::MakeVarint(2, 4LL),
+        }),
+    });
+    const std::string sell_req = pb::SerializeMessage({
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, 50000LL),
+            ProtoField::MakeVarint(2, 88000000LL),
+        }),
+    });
+    const std::string buy_req = pb::SerializeMessage({
+        ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, 24055214LL),
+            ProtoField::MakeVarint(2, 4LL),
+        }),
+        ProtoField::MakeVarint(2, 99000000LL),
+        ProtoField::MakeVarint(3, 1LL),
+    });
+
+    const auto all_schemas = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/trademarket/card/price/history", single_card_req, false},          // [0] CardPriceHistoryInfoOutput
+            {"game/trademarket/card/order/state", single_card_req, false},            // [1] CardOrderStateInfoOutput
+            {"game/trademarket/card/info", single_card_req, false},                   // [2] CardInfo
+            {"game/trademarket/card/trans/info", single_card_req, false},             // [3] CardTransOutput
+            {"game/trademarket/card/24055214/priceAndOrderState/allRank", "", false}, // [4] CardPriceAndOrderStateList
+            {"game/trademarket/card/24055214/fire", "", false},                       // [5] FireOutput
+            {"game/trademarket/buy", buy_req, false},                                 // [6] BuyOutput
+            {"game/trademarket/sell", sell_req, false},                               // [7] SellOutput
+            {"game/trademarket/order/done", "", false},                               // [8] OrderDoneOutput
+            {"game/starScout/info", "", false},                                       // [9] StarScoutInfoResponse
+            {"game/starScout/refresh", "", false},                                    // [10] RefreshStarScoutResponse
+            {"game/starScout/buyCard", "", false},                                    // [11] BuyCardResponse
+            {"game/starScout/revealClue", "", false},                                 // [12] RevealClueResponse
+            {"game/starpass/get", "", false},                                         // [13] StarPassUserRecord
+            {"game/starpass/claimall", "", false},                                    // [14] ClaimAllRewardResponse
+            {"game/starpass/buyProgress", "", false},                                 // [15] StarPassRecord (bare!)
+            {"game/dailyQuests/refreshObjective/101", "", false},                     // [16] QuestProgressData (single!)
+            {"game/dailyQuests/claimObjectiveReward/101", "", false},                 // [17] DailyQuestsData
+            {"game/dailyQuests/claimRoundReward/1", "", false},                       // [18] DailyQuestsData
+            {"game/gauntlet/lineup/getSnapshot/200456508/1", "", false},              // [19] GauntletLineupResponse
+        })),
+        std::vector<bool>(20, false));
+    assert(all_schemas.size() == 20U);
+    for (const auto& r : all_schemas) assert(r.first == 200 && !r.second.empty());
+
+    auto parse_checked = [](const std::string& b) {
+        std::vector<ProtoField> f;
+        assert(pb::ParseMessage(b, f));
+        return f;
+    };
+
+    // [0] CardPriceHistoryInfoOutput { f1:GRP(Card), f2:GRP(CardBasePriceHistory { repeated f1:varint, f2:varint }) }
+    const auto s_hist = parse_checked(all_schemas[0].second);
+    AssertStrictProtoSchema(s_hist, {{1U, 3U}, {2U, 3U}});
+    AssertStrictProtoSchema(s_hist[0].group_fields, {{1U, 0U}, {2U, 0U}});
+    AssertStrictProtoSchema(s_hist[1].group_fields, {{1U, 0U}, {2U, 0U}});
+    assert(s_hist[1].group_fields.size() == 8U); // 7 historical prices + 1 expireAt
+
+    // [1] CardOrderStateInfoOutput { repeated f1:GRP(CardOrderState { f1:GRP(Card), f2:varint, f3:varint }) }
+    const auto s_ostate = parse_checked(all_schemas[1].second);
+    AssertStrictProtoSchema(s_ostate, {{1U, 3U}});
+    AssertStrictProtoSchema(s_ostate[0].group_fields, {{1U, 3U}, {2U, 0U}, {3U, 0U}});
+
+    // [2] CardInfo { f1:varint, f2:varint, f3:varint }
+    AssertStrictProtoSchema(parse_checked(all_schemas[2].second), {{1U, 0U}, {2U, 0U}, {3U, 0U}});
+
+    // [3] CardTransOutput { repeated f1:GRP(CardTransInfo { f1..f4:varint }) }
+    const auto s_trans = parse_checked(all_schemas[3].second);
+    AssertStrictProtoSchema(s_trans, {{1U, 3U}});
+    AssertStrictProtoSchema(s_trans[0].group_fields, {{1U, 0U}, {2U, 0U}, {3U, 0U}, {4U, 0U}});
+
+    // [4] CardPriceAndOrderStateList { repeated f1:GRP { f1:GRP(CardBasePrice), f2:GRP(CardOrderState) } }
+    const auto s_allrank = parse_checked(all_schemas[4].second);
+    AssertStrictProtoSchema(s_allrank, {{1U, 3U}});
+    assert(s_allrank.size() == 6U);
+    AssertStrictProtoSchema(s_allrank[0].group_fields, {{1U, 3U}, {2U, 3U}});
+
+    // [5] FireOutput { f1:varint, f2:varint }
+    AssertStrictProtoSchema(parse_checked(all_schemas[5].second), {{1U, 0U}, {2U, 0U}});
+
+    // [6] BuyOutput { repeated f1:GRP(Order { f1..f13:varint, f14:GRP(PlayerCard) }) }
+    const auto s_buy = parse_checked(all_schemas[6].second);
+    AssertStrictProtoSchema(s_buy, {{1U, 3U}});
+    AssertStrictProtoSchema(s_buy[0].group_fields,
+                            {{1U, 0U}, {2U, 0U}, {3U, 0U}, {4U, 0U}, {5U, 0U}, {6U, 0U}, {7U, 0U},
+                             {8U, 0U}, {9U, 0U}, {10U, 0U}, {11U, 0U}, {12U, 0U}, {13U, 0U}, {14U, 3U}});
+
+    // [7] SellOutput { repeated f1:GRP(SellOutputItem { f1:varint(_id), f2:GRP(_order: Order) }) }
+    const auto s_sell = parse_checked(all_schemas[7].second);
+    AssertStrictProtoSchema(s_sell, {{1U, 3U}});
+    AssertStrictProtoSchema(s_sell[0].group_fields, {{1U, 0U}, {2U, 3U}});
+    for (const auto& sf : s_sell[0].group_fields) {
+        if (sf.field_num == 2U) {
+            AssertStrictProtoSchema(sf.group_fields,
+                                    {{1U, 0U}, {2U, 0U}, {3U, 0U}, {4U, 0U}, {5U, 0U}, {6U, 0U}, {7U, 0U},
+                                     {8U, 0U}, {9U, 0U}, {10U, 0U}, {11U, 0U}, {12U, 0U}, {13U, 0U}, {14U, 3U}});
+        }
+    }
+
+    // [8] OrderDoneOutput { repeated f1:varint(_orderIdsList), repeated f2:GRP(_cardsList), f3..f7:varint }
+    const auto s_done = parse_checked(all_schemas[8].second);
+    AssertStrictProtoSchema(s_done, {{1U, 0U}, {2U, 3U}, {3U, 0U}, {4U, 0U}, {5U, 0U}, {6U, 0U}, {7U, 0U}});
+
+    // [9..12] StarScout 4 distinct schemas!
+    const auto s_sc_info = parse_checked(all_schemas[9].second);
+    AssertStrictProtoSchema(s_sc_info, {{1U, 3U}, {2U, 0U}});
+    const auto s_sc_ref = parse_checked(all_schemas[10].second);
+    AssertStrictProtoSchema(s_sc_ref, {{1U, 3U}}); // Strictly NO f2!
+    const auto s_sc_buy = parse_checked(all_schemas[11].second);
+    AssertStrictProtoSchema(s_sc_buy, {{2U, 3U}}); // Strictly f2 GROUP, NO f1!
+    const auto s_sc_rev = parse_checked(all_schemas[12].second);
+    AssertStrictProtoSchema(s_sc_rev, {{1U, 0U}});
+
+    // [13..15] StarPass 3 distinct schemas!
+    AssertStrictProtoSchema(parse_checked(all_schemas[13].second), {{1U, 0U}, {2U, 3U}}); // StarPassUserRecord
+    AssertStrictProtoSchema(parse_checked(all_schemas[14].second), {{1U, 3U}});           // ClaimAllRewardResponse
+    const std::map<uint32_t, uint8_t> sp_record_schema = {
+        {1U, 0U}, {2U, 0U}, {3U, 0U}, {4U, 0U}, {5U, 0U}, {6U, 0U}, {7U, 0U}, {8U, 0U}, {9U, 0U},
+        {10U, 0U}, {11U, 0U}, {12U, 0U}, {13U, 0U}, {14U, 0U}, {15U, 0U}, {16U, 0U}, {17U, 0U}
+    };
+    AssertStrictProtoSchema(parse_checked(all_schemas[15].second), sp_record_schema); // Bare StarPassRecord!
+
+    // [16..18] DailyQuests QuestProgressData vs DailyQuestsData!
+    AssertStrictProtoSchema(parse_checked(all_schemas[16].second), {{1U, 0U}, {2U, 0U}, {3U, 0U}, {4U, 0U}, {5U, 0U}});
+    AssertStrictProtoSchema(parse_checked(all_schemas[17].second), {{1U, 0U}, {2U, 0U}, {3U, 3U}, {4U, 0U}, {5U, 0U}});
+    AssertStrictProtoSchema(parse_checked(all_schemas[18].second), {{1U, 0U}, {2U, 0U}, {3U, 3U}, {4U, 0U}, {5U, 0U}});
+
+    // [19] GauntletLineupResponse -> GauntletNodeSnapshot (strictly ONLY f1 GROUP!)
+    const auto s_gauntlet = parse_checked(all_schemas[19].second);
+    AssertStrictProtoSchema(s_gauntlet, {{1U, 0U}, {2U, 0U}, {3U, 3U}});
+    for (const auto& gf : s_gauntlet) {
+        if (gf.field_num == 3U) {
+            AssertStrictProtoSchema(gf.group_fields, {{1U, 3U}});
+        }
+    }
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 29/29 Exact Cppia Protobuf schemas & real-device LocalSandbox_(4).zip daily-claim + pack-buy replay verified\n";
 }
 
 } // namespace
@@ -2171,7 +2470,8 @@ int main() {
     TestMultiPackStoreBundlesAndCampaignEmbeddedOffers();
     TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools();
     TestRealDeviceSnapshotV204WarmReEntryAndSystemSettingsDom();
+    TestExactCppiaProtobufSchemasAndRealDeviceLocalSandbox4Replay();
 
-    std::cout << "ALL 28/28 FCMOBILE v2.0.5 RICH SANDBOX END-TO-END TESTS PASSED.\n";
+    std::cout << "ALL 29/29 FCMOBILE v2.0.6 RICH SANDBOX END-TO-END TESTS PASSED.\n";
     return 0;
 }

@@ -486,7 +486,7 @@ private:
 };
 
 struct RuntimeConfig {
-    std::string schema_version = "2.0.5";
+    std::string schema_version = "2.0.6";
     std::string network_mode = "local_sandbox"; // "local_sandbox" | "passthrough_capture"
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30

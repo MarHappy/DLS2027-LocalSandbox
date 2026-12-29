@@ -499,6 +499,7 @@ public:
         pool_draw_counts_.clear();
         pending_selectable_packs_.clear();
         pending_notifications_.clear();
+        claimed_cumulative_objectives_.clear();
         unlocked_keys_.clear();
         baseline_unlock_keys_.clear();
 
@@ -1298,7 +1299,7 @@ private:
                 return pb::SerializeMessage({
                     ProtoField::MakeGroup(1, {
                         ProtoField::MakeString(1, kname),
-                        ProtoField::MakeVarint(9, static_cast<int64_t>(NowEpochMs())),
+                        ProtoField::MakeVarint(9, static_cast<int64_t>(EffectiveSandboxEpochMs())),
                         ProtoField::MakeVarint(10, ComputeJavaStringHashCode(kname)),
                     }),
                     ProtoField::MakeVarint(5, kDefaultUserId),
@@ -1397,13 +1398,15 @@ private:
         if (path == "game/card/sell") {
             return HandleCardQuickSellLocked(plain_req);
         }
+        if (path.rfind("game/dailyQuests/claimObjectiveReward/", 0) == 0 ||
+            path.rfind("game/dailyQuests/claimRoundReward/", 0) == 0) {
+            return HandleDailyQuestClaimLocked(path);
+        }
         if (path.rfind("game/objectives/claim", 0) == 0 ||
             path.rfind("game/loginbonus/claim", 0) == 0 ||
             path.rfind("game/dailyActivities/claim", 0) == 0 ||
             path == "game/dailycheckin/claimDayBonus" ||
             path.rfind("game/dailycheckin/claimProgressBonus/", 0) == 0 ||
-            path.rfind("game/dailyQuests/claimObjectiveReward/", 0) == 0 ||
-            path.rfind("game/dailyQuests/claimRoundReward/", 0) == 0 ||
             path.rfind("game/squad_challenge/claim/", 0) == 0 ||
             (path.rfind("game/campaign/", 0) == 0 && path.find("/claimReward") != std::string::npos)) {
             return HandleQuestOrBonusClaimLocked();
@@ -1412,7 +1415,7 @@ private:
             return pb::SerializeMessage({
                 ProtoField::MakeVarint(1, kDefaultUserId),
                 ProtoField::MakeVarint(2, 1LL),
-                ProtoField::MakeVarint(3, static_cast<int64_t>(NowEpochMs() / 1000ULL)),
+                ProtoField::MakeVarint(3, static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL)),
                 ProtoField::MakeVarint(4, 1LL),
                 ProtoField::MakeVarint(5, 7LL),
                 ProtoField::MakeVarint(7, 7LL),
@@ -1425,12 +1428,13 @@ private:
             return FindTemplateLocked("game/dailyActivities/getRedDot", "game/dailyActivities/getRedDot");
         }
         if (path.rfind("game/dailyQuests/refreshObjective/", 0) == 0) {
-            return FindTemplateLocked("game/dailyQuests/getData/-787280279", "game/dailyQuests/getData/-787280279");
+            return HandleDailyQuestRefreshObjectiveLocked(path);
+        }
+        if (path.rfind("game/cumulativeEvents/getData/", 0) == 0) {
+            return HandleCumulativeEventsGetDataLocked(full_uri, path);
         }
         if (path.rfind("game/cumulativeEvents/claimBonus/", 0) == 0) {
-            HandleQuestOrBonusClaimLocked();
-            return FindTemplateLocked("game/cumulativeEvents/claimBonus/-1368457400",
-                                      "game/cumulativeEvents/claimBonus/-1368457400");
+            return HandleCumulativeEventsClaimBonusLocked(path);
         }
         if (path == "game/battlepass/claimall" ||
             path == "game/battlepass/buy" ||
@@ -1446,9 +1450,11 @@ private:
         if (path == "game/starpass/get") {
             return BuildStarPassGetResponseLocked();
         }
+        if (path == "game/starpass/buyProgress") {
+            return HandleStarPassBuyProgressLocked();
+        }
         if (path == "game/starpass/claimall" ||
-            path.rfind("game/starpass/claim", 0) == 0 ||
-            path == "game/starpass/buyProgress") {
+            path.rfind("game/starpass/claim", 0) == 0) {
             return HandleStarPassClaimLocked();
         }
 
@@ -1636,12 +1642,13 @@ private:
         if (path.rfind("game/gauntlet/lineup/getSnapshot/", 0) == 0) {
             std::vector<ProtoField> club_fields;
             pb::ParseMessage(BuildClubLineupOnlyResponseLocked(), club_fields);
+            // GauntletLineupResponse { f1: _eventId, f2: _nodeId, f3 GROUP: GauntletNodeSnapshot { f1 GROUP: _lineup } }
+            // (Verified in Cppia: GauntletNodeSnapshot ONLY has f1=_lineup; unknown f2 throws Mapping undefined!)
             return pb::SerializeMessage({
                 ProtoField::MakeVarint(1, 200456508LL),
                 ProtoField::MakeVarint(2, 1LL),
                 ProtoField::MakeGroup(3, {
                     ProtoField::MakeGroup(1, std::move(club_fields)),
-                    ProtoField::MakeVarint(2, 3LL),
                 }),
             });
         }
@@ -1658,7 +1665,7 @@ private:
         }
         if (path.rfind("game/trademarket/card/", 0) == 0 &&
             path.find("/fire") != std::string::npos) {
-            return {};
+            return HandleTradeMarketFireCardLocked(path);
         }
         if (path == "game/trademarket/closed/check") {
             return pb::SerializeMessage({ProtoField::MakeVarint(1, 0)}); // TMClosed.isClosed = false (0)
@@ -2985,6 +2992,119 @@ private:
         return {};
     }
 
+    std::string HandleDailyQuestRefreshObjectiveLocked(const std::string& path) const {
+        // Verified in Cppia (_onRefreshQuestSuccessed): returns single QuestProgressData { f1: objId, f2: status, f3: progressVal, f4: thresholds }
+        int64_t obj_id = 0;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            try {
+                obj_id = std::stoll(path.substr(sl + 1));
+            } catch (...) {
+            }
+        }
+        const std::string tpl = FindTemplateLocked("game/dailyQuests/getData/-787280279", "game/dailyQuests/getData/-787280279");
+        std::vector<ProtoField> dq_fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, dq_fields)) {
+            const std::vector<ProtoField>* first_qp = nullptr;
+            for (const auto& f : dq_fields) {
+                if (f.field_num == 3 && f.wire_type == 3) {
+                    if (!first_qp) first_qp = &f.group_fields;
+                    for (const auto& qf : f.group_fields) {
+                        if (qf.field_num == 1 && qf.wire_type == 0 && obj_id != 0 && qf.SignedVarint() == obj_id) {
+                            return pb::SerializeMessage(f.group_fields);
+                        }
+                    }
+                }
+            }
+            if (first_qp != nullptr) {
+                auto copy = *first_qp;
+                if (obj_id != 0) pb::UpsertVarint(copy, 1, obj_id);
+                return pb::SerializeMessage(copy);
+            }
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, obj_id != 0 ? obj_id : 1LL),
+            ProtoField::MakeVarint(2, 1LL),
+            ProtoField::MakeVarint(3, 1LL),
+            ProtoField::MakeVarint(4, 1LL),
+        });
+    }
+
+    std::string HandleDailyQuestClaimLocked(const std::string& path) {
+        // Verified in Cppia (_onClaimQuestRewardSuccessed / _onClaimRoundRewardSuccessed): returns DailyQuestsData!
+        HandleQuestOrBonusClaimLocked();
+        const std::string tpl = FindTemplateLocked("game/dailyQuests/getData/-787280279", "game/dailyQuests/getData/-787280279");
+        std::vector<ProtoField> dq_fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, dq_fields)) {
+            if (path.rfind("game/dailyQuests/claimRoundReward/", 0) == 0) {
+                pb::UpsertVarint(dq_fields, 4, 1LL); // _roundRewardClaimed = true
+            }
+            return pb::SerializeMessage(dq_fields);
+        }
+        return tpl;
+    }
+
+    std::string HandleCumulativeEventsGetDataLocked(const std::string& full_uri, const std::string& path) const {
+        const std::string tpl = FindTemplateLocked(full_uri, path);
+        std::vector<ProtoField> top;
+        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
+            for (auto& f : top) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    int64_t oid = 0;
+                    for (const auto& sf : f.group_fields) {
+                        if (sf.field_num == 1 && sf.wire_type == 0) oid = sf.SignedVarint();
+                    }
+                    if (oid != 0 && claimed_cumulative_objectives_.count(oid) > 0) {
+                        pb::UpsertVarint(f.group_fields, 2, 1LL); // CumulativeEventsData._isClaimed = true
+                    }
+                }
+            }
+            return pb::SerializeMessage(top);
+        }
+        return tpl;
+    }
+
+    std::string HandleCumulativeEventsClaimBonusLocked(const std::string& path) {
+        // Verified in Cppia & golden seq (15B): CumulativeEventsData { f1: _objectiveId, f2: _isClaimed (bool), f3: _thresholds }
+        int64_t obj_id = -1368457400LL;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            try {
+                obj_id = std::stoll(path.substr(sl + 1));
+            } catch (...) {
+            }
+        }
+        claimed_cumulative_objectives_.insert(obj_id);
+
+        int64_t threshold_val = 1LL;
+        const std::string get_tpl = FindTemplateLocked(
+            "game/cumulativeEvents/getData/LOGINBONUS_260924",
+            "game/cumulativeEvents/getData/LOGINBONUS_260924");
+        std::vector<ProtoField> list_top;
+        if (!get_tpl.empty() && pb::ParseMessage(get_tpl, list_top)) {
+            for (const auto& f : list_top) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    int64_t fid = 0, fth = 1;
+                    for (const auto& sf : f.group_fields) {
+                        if (sf.field_num == 1 && sf.wire_type == 0) fid = sf.SignedVarint();
+                        else if (sf.field_num == 3 && sf.wire_type == 0) fth = sf.SignedVarint();
+                    }
+                    if (fid == obj_id) {
+                        threshold_val = fth;
+                        break;
+                    }
+                }
+            }
+        }
+
+        HandleQuestOrBonusClaimLocked();
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, obj_id),
+            ProtoField::MakeVarint(2, 1LL), // _isClaimed = true
+            ProtoField::MakeVarint(3, threshold_val),
+        });
+    }
+
     // ------------------------------------------------------------------------
     // Full Premium Star Pass (StarPass10005)
     // ------------------------------------------------------------------------
@@ -3041,6 +3161,18 @@ private:
         return pb::SerializeMessage({
             ProtoField::MakeGroup(1, BuildStarPassRecordFieldsLocked()),
         });
+    }
+
+    std::string HandleStarPassBuyProgressLocked() {
+        // Verified in Cppia (_onBuyProgressComplete): RequestBuyProgress returns bare StarPassRecord { f1..f17 } (NO outer f1 GROUP!)
+        starpass_premium_ = true;
+        starpass_level_ = 100;
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        fc_points_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return pb::SerializeMessage(BuildStarPassRecordFieldsLocked());
     }
 
     // ------------------------------------------------------------------------
@@ -3575,8 +3707,17 @@ private:
                 int64_t cid = 0;
                 int32_t rnk = 0;
                 for (const auto& sf : f.group_fields) {
-                    if (sf.field_num == 1 && sf.wire_type == 0) cid = sf.SignedVarint();
-                    else if (sf.field_num == 2 && sf.wire_type == 0) rnk = static_cast<int32_t>(sf.SignedVarint());
+                    if (sf.field_num == 1 && sf.wire_type == 0) {
+                        cid = sf.SignedVarint();
+                    } else if (sf.field_num == 2 && sf.wire_type == 0) {
+                        rnk = static_cast<int32_t>(sf.SignedVarint());
+                    } else if (sf.field_num == 1 && sf.wire_type == 3) {
+                        // Also support 2-level nested Card group if caller wrapped CardPriceBaseInfo
+                        for (const auto& nsf : sf.group_fields) {
+                            if (nsf.field_num == 1 && nsf.wire_type == 0) cid = nsf.SignedVarint();
+                            else if (nsf.field_num == 2 && nsf.wire_type == 0) rnk = static_cast<int32_t>(nsf.SignedVarint());
+                        }
+                    }
                 }
                 if (cid > 0) out_cards.emplace_back(cid, rnk);
             } else if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() > 0) {
@@ -3603,21 +3744,54 @@ private:
         return tpl;
     }
 
+    std::string HandleTradeMarketFireCardLocked(const std::string& path) const {
+        // Verified in Cppia: FireOutput { f1: _id, f2: _currencyValue }
+        int64_t cid = 24055214LL;
+        const std::string pfx = "game/trademarket/card/";
+        if (path.rfind(pfx, 0) == 0) {
+            std::string rest = path.substr(pfx.size());
+            const size_t sl = rest.find('/');
+            if (sl != std::string::npos) rest.resize(sl);
+            try {
+                cid = std::stoll(rest);
+            } catch (...) {
+            }
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, cid),
+            ProtoField::MakeVarint(2, 0LL),
+        });
+    }
+
     std::string HandleTradeMarketBasePriceLocked(const std::string& plain_req) const {
+        // CRITICAL FIX for UNKNOWN ERROR[1000] on Daily Login Claim, BoxGacha & Store Pack Opening!
+        // Verified against Cppia bytecode & golden captures (seq=3581, seq=3591):
+        //   CardPriceBaseInfoOutput {
+        //     repeated f1 GROUP (_basePriceInfosList: CardPriceBaseInfo) {
+        //       f1 GROUP (_basePrice: CardBasePrice) {
+        //         f1 GROUP (_card: Card) { f1: _cardId, f2: _rank },
+        //         f2: _price,
+        //         f3: _expireAt
+        //       }
+        //     }
+        //   }
+        //   Must have ALL 3 nested f1 GROUP levels!
         std::vector<std::pair<int64_t, int32_t>> req_cards;
         ExtractRequestedTradeCards(plain_req, req_cards);
-        const int64_t exp_ms = static_cast<int64_t>(NowEpochMs() + 3600000ULL);
+        const int64_t exp_ms = static_cast<int64_t>(EffectiveSandboxEpochMs() + 3600000ULL);
         std::vector<ProtoField> out;
         out.reserve(req_cards.size());
         for (const auto& [cid, rnk] : req_cards) {
             const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
             out.push_back(ProtoField::MakeGroup(1, {
                 ProtoField::MakeGroup(1, {
-                    ProtoField::MakeVarint(1, cid),
-                    ProtoField::MakeVarint(2, rnk),
+                    ProtoField::MakeGroup(1, {
+                        ProtoField::MakeVarint(1, cid),
+                        ProtoField::MakeVarint(2, rnk),
+                    }),
+                    ProtoField::MakeVarint(2, pr),
+                    ProtoField::MakeVarint(3, exp_ms),
                 }),
-                ProtoField::MakeVarint(2, pr),
-                ProtoField::MakeVarint(3, exp_ms),
             }));
         }
         return pb::SerializeMessage(out);
@@ -3637,9 +3811,10 @@ private:
     }
 
     std::string HandleTradeMarketOrderStateLocked(const std::string& plain_req) const {
+        // Verified in Cppia: CardOrderStateInfoOutput { repeated f1 GROUP: CardOrderState { f1 GROUP: Card, f2: expireAt, f3: state } }
         std::vector<std::pair<int64_t, int32_t>> req_cards;
         ExtractRequestedTradeCards(plain_req, req_cards);
-        const int64_t exp_ms = static_cast<int64_t>(NowEpochMs() + 3600000ULL);
+        const int64_t exp_ms = static_cast<int64_t>(EffectiveSandboxEpochMs() + 3600000ULL);
         std::vector<ProtoField> out;
         for (const auto& [cid, rnk] : req_cards) {
             // CardOrderState: f1=Card, f2=expireAt, f3=state (2 = CardTransState.SELL -> abundant stock!)
@@ -3661,7 +3836,7 @@ private:
         const int64_t cid = req_cards.empty() ? 24055214LL : req_cards.front().first;
         const int32_t rnk = req_cards.empty() ? 0 : req_cards.front().second;
         const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
-        const int64_t exp_ms = static_cast<int64_t>(NowEpochMs() + 3600000ULL);
+        const int64_t exp_ms = static_cast<int64_t>(EffectiveSandboxEpochMs() + 3600000ULL);
 
         // CardTransOutput: f1 GROUP = CardTransInfo { f1=type (2=SELL), f2=price, f3=count(99), f4=expireAt }
         return pb::SerializeMessage({
@@ -3687,7 +3862,7 @@ private:
             } catch (...) {
             }
         }
-        const int64_t exp_ms = static_cast<int64_t>(NowEpochMs() + 3600000ULL);
+        const int64_t exp_ms = static_cast<int64_t>(EffectiveSandboxEpochMs() + 3600000ULL);
         std::vector<ProtoField> list;
         for (int32_t rnk = 0; rnk <= 5; ++rnk) {
             const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
@@ -3715,7 +3890,7 @@ private:
         return pb::SerializeMessage(list);
     }
 
-    static ProtoField BuildOrderProtoGroup(const MarketOrderRecord& ord) {
+    static ProtoField BuildOrderProtoGroup(const MarketOrderRecord& ord, uint32_t outer_field_num = 1) {
         OwnedPlayerCard pc;
         pc.instance_id = ord.card_inst_id;
         pc.card_def_id = ord.card_def_id;
@@ -3723,7 +3898,7 @@ private:
         pc.level = 0;
         pc.obtained_ms = ord.created_ms;
 
-        return ProtoField::MakeGroup(1, {
+        return ProtoField::MakeGroup(outer_field_num, {
             ProtoField::MakeVarint(1, ord.order_id),
             ProtoField::MakeVarint(2, ord.card_def_id),
             ProtoField::MakeVarint(3, ord.type),               // 1 = BUY, 2 = SELL
@@ -3766,7 +3941,7 @@ private:
         num = std::clamp<int32_t>(num, 1, 25);
         if (price <= 0) price = LookupCardMarketPriceLocked(card_def_id, rank);
 
-        const int64_t now_ms = static_cast<int64_t>(NowEpochMs());
+        const int64_t now_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
         std::vector<ProtoField> buy_output;
         buy_output.reserve(static_cast<size_t>(num));
 
@@ -3782,7 +3957,7 @@ private:
             ord.card_inst_id = next_card_instance_id_++;
 
             market_orders_.push_back(ord);
-            buy_output.push_back(BuildOrderProtoGroup(ord));
+            buy_output.push_back(BuildOrderProtoGroup(ord, 1));
         }
 
         // Keep Coins at 999,999,999 so the player can buy unlimited squad superstars
@@ -3793,8 +3968,10 @@ private:
     }
 
     std::string HandleTradeMarketInstantSellLocked(const std::string& plain_req) {
-        // SellInput { repeated f1 GROUP (_inputsList: SellInputItem { f1=cardInstId/Card, f2=price }) }
-        const int64_t now_ms = static_cast<int64_t>(NowEpochMs());
+        // Verified in Cppia:
+        //   SellInput { repeated f1 GROUP (_inputsList: SellInputItem { f1: _id (cardInstId), f2: _price }) }
+        //   SellOutput { repeated f1 GROUP (_outputsList: SellOutputItem { f1: _id (cardInstId), f2 GROUP: _order (Order) }) }
+        const int64_t now_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
         std::vector<ProtoField> sell_output;
 
         for (const auto& f : pb::ParseRequestPayload(plain_req)) {
@@ -3822,6 +3999,13 @@ private:
                         break;
                     }
                 }
+                auto tit = template_cards_.find(inst_id);
+                if (tit != template_cards_.end()) {
+                    for (const auto& pf : tit->second) {
+                        if (pf.field_num == 2 && pf.wire_type == 0) card_def = pf.SignedVarint();
+                        else if (pf.field_num == 6 && pf.wire_type == 0) rank = static_cast<int32_t>(pf.SignedVarint());
+                    }
+                }
                 if (inst_id > 0) sold_card_instance_ids_.insert(inst_id);
 
                 MarketOrderRecord ord;
@@ -3835,7 +4019,10 @@ private:
                 ord.card_inst_id = inst_id > 0 ? inst_id : next_card_instance_id_++;
 
                 market_orders_.push_back(ord);
-                sell_output.push_back(BuildOrderProtoGroup(ord));
+                sell_output.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, ord.card_inst_id),
+                    BuildOrderProtoGroup(ord, 2),
+                }));
             }
         }
         SaveStateToDiskLocked();
@@ -3846,14 +4033,20 @@ private:
         std::vector<ProtoField> out;
         for (const auto& ord : market_orders_) {
             if (ord.state != 4 && ord.state != 5) {
-                out.push_back(BuildOrderProtoGroup(ord));
+                out.push_back(BuildOrderProtoGroup(ord, 1));
             }
         }
         return pb::SerializeMessage(out);
     }
 
     std::string HandleTradeMarketOrderDoneLocked(const std::string& plain_req) {
-        // OrderDoneInput { repeated f1 = orderId }
+        // Verified in Cppia:
+        //   OrderDoneInput  { repeated f1 varint: _orderIdsList }
+        //   OrderDoneOutput {
+        //     repeated f1 varint: _orderIdsList,
+        //     repeated f2 GROUP:  _cardsList (PlayerCard),
+        //     f3: _totalCurrency, f4: _commissionCurrency, f5: _monthlyPassDiscount, f6: _vipDiscount, f7: _finalCurrency
+        //   }
         std::set<int64_t> target_ids;
         for (const auto& f : pb::ParseRequestPayload(plain_req)) {
             if (f.field_num == 1 && f.wire_type == 0) {
@@ -3861,7 +4054,7 @@ private:
             }
         }
 
-        std::vector<ProtoField> out_fields;
+        std::vector<int64_t> done_order_ids;
         std::vector<OwnedPlayerCard> newly_claimed_cards;
         int64_t total_sell_coins = 0;
 
@@ -3870,6 +4063,7 @@ private:
             if (!target_ids.empty() && target_ids.count(ord.order_id) == 0) continue;
 
             ord.state = 5; // State.DONE = 5
+            done_order_ids.push_back(ord.order_id);
             if (ord.type == 1) {
                 // Deliver bought player directly into persistent Roster!
                 OwnedPlayerCard card;
@@ -3877,14 +4071,21 @@ private:
                 card.card_def_id = ord.card_def_id;
                 card.rank = ord.rank;
                 card.level = 0;
-                card.obtained_ms = static_cast<int64_t>(NowEpochMs());
+                card.obtained_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
                 extra_cards_.push_back(card);
                 newly_claimed_cards.push_back(card);
-
-                out_fields.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(card, false)));
             } else if (ord.type == 2) {
                 total_sell_coins += ord.price;
             }
+        }
+
+        std::vector<ProtoField> out_fields;
+        out_fields.reserve(done_order_ids.size() + newly_claimed_cards.size() + 5);
+        for (int64_t oid : done_order_ids) {
+            out_fields.push_back(ProtoField::MakeVarint(1, oid)); // f1 = _orderIdsList (varint!)
+        }
+        for (const auto& card : newly_claimed_cards) {
+            out_fields.push_back(ProtoField::MakeGroup(2, BuildPlayerCardFields(card, false))); // f2 = _cardsList (GROUP!)
         }
 
         coins_ = kRichCurrencyCap;
@@ -4039,7 +4240,7 @@ private:
     std::string BuildItemExchangeDataListLocked() const {
         const std::string tpl = FindTemplateLocked("game/itemExchange/getDataList", "game/itemExchange/getDataList");
         std::vector<ProtoField> fields;
-        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        const int64_t next_ref = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL) + 86400LL;
         if (!tpl.empty() && pb::ParseMessage(tpl, fields)) {
             for (auto& f : fields) {
                 if (f.field_num == 1 && f.wire_type == 3) {
@@ -4064,7 +4265,7 @@ private:
             did = std::stoll(path.substr(std::strlen("game/itemExchange/getData/")));
         } catch (...) {
         }
-        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        const int64_t next_ref = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL) + 86400LL;
         return pb::SerializeMessage({
             ProtoField::MakeVarint(1, did),
             ProtoField::MakeVarint(2, 0LL),
@@ -4090,7 +4291,7 @@ private:
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
-        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        const int64_t next_ref = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL) + 86400LL;
         return pb::SerializeMessage({
             ProtoField::MakeGroup(1, {
                 ProtoField::MakeVarint(1, dismantle_id),
@@ -4102,13 +4303,38 @@ private:
     }
 
     std::string HandleStarScoutLocked(const std::string& path) {
+        // Verified in Cppia bytecode: each StarScout RPC deserializes a DISTINCT Protobuf response class!
+        //   - game/starScout/info       -> StarScoutInfoResponse    { f1 GROUP: StarScoutInfo, f2 bool: _refresh }
+        //   - game/starScout/refresh    -> RefreshStarScoutResponse { f1 GROUP: StarScoutInfo } (NO f2!)
+        //   - game/starScout/buyCard    -> BuyCardResponse          { f2 GROUP: StarScoutInfo } (f2 GROUP, NO f1!)
+        //   - game/starScout/revealClue -> RevealClueResponse       { f1 varint: _revealCount }
+        //   - game/starScout/selectClue -> SelectClueResponse       { repeated f1 GROUP: _clueInfoList }
         if (current_scout_card_def_id_ <= 0) {
             current_scout_card_def_id_ = top_superstar_pool_.empty() ? 24055214LL : top_superstar_pool_.front();
+        }
+        const auto build_scout_info_fields = [this]() -> std::vector<ProtoField> {
+            return {
+                ProtoField::MakeVarint(2, current_scout_card_def_id_),
+                ProtoField::MakeVarint(3, 4LL),
+                ProtoField::MakeVarint(4, 0LL),
+                ProtoField::MakeVarint(5, 0LL),
+            };
+        };
+
+        if (path == "game/starScout/revealClue") {
+            return pb::SerializeMessage({ProtoField::MakeVarint(1, 4LL)});
+        }
+        if (path == "game/starScout/selectClue") {
+            return {};
         }
         if (path == "game/starScout/refresh") {
             current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
             SaveStateToDiskLocked();
-        } else if (path == "game/starScout/buyCard") {
+            return pb::SerializeMessage({
+                ProtoField::MakeGroup(1, build_scout_info_fields()),
+            });
+        }
+        if (path == "game/starScout/buyCard") {
             const OwnedPlayerCard signed_star = AddCardToRosterLocked(current_scout_card_def_id_, 5);
             coins_ = kRichCurrencyCap;
             gems_ = kRichCurrencyCap;
@@ -4117,15 +4343,12 @@ private:
             QueueUserSnapshotNotificationLocked();
             current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
             SaveStateToDiskLocked();
+            return pb::SerializeMessage({
+                ProtoField::MakeGroup(2, build_scout_info_fields()),
+            });
         }
-        // StarScoutInfoResponse { f1 GROUP: StarScoutInfo { f2: _cardDefId, f3: _revealCount, f4: _buyCardCount, f5: _refreshCount }, f2: _refresh }
         return pb::SerializeMessage({
-            ProtoField::MakeGroup(1, {
-                ProtoField::MakeVarint(2, current_scout_card_def_id_),
-                ProtoField::MakeVarint(3, 4LL),
-                ProtoField::MakeVarint(4, 0LL),
-                ProtoField::MakeVarint(5, 0LL),
-            }),
+            ProtoField::MakeGroup(1, build_scout_info_fields()),
             ProtoField::MakeVarint(2, 1LL),
         });
     }
@@ -4327,7 +4550,7 @@ private:
         if (it != rpc_templates_.end()) {
             std::vector<ProtoField> fields;
             if (pb::ParseMessage(it->second, fields)) {
-                const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+                const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
                 pb::UpsertVarint(fields, 4, kDefaultUserId);
                 pb::UpsertVarint(fields, 6, team_id_);
                 pb::UpsertVarint(fields, 25, now_sec);
@@ -4349,7 +4572,7 @@ private:
     }
 
     std::string BuildLikedCardsResponseLocked() const {
-        const int64_t now_ms = static_cast<int64_t>(NowEpochMs());
+        const int64_t now_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
         std::vector<ProtoField> out;
         for (int64_t cid : liked_card_ids_) {
             out.push_back(ProtoField::MakeGroup(1, {
@@ -4387,26 +4610,33 @@ private:
     }
 
     std::string HandleTradeMarketHistoryPriceLocked(const std::string& plain_req) const {
+        // Verified in Cppia bytecode:
+        //   CardPriceHistoryInfoInput  { f1 GROUP: _card (Card { f1: _cardId, f2: _rank }) }
+        //   CardPriceHistoryInfoOutput {
+        //     f1 GROUP: _card (Card { f1: _cardId, f2: _rank }),
+        //     f2 GROUP: _basePriceHistory (CardBasePriceHistory { repeated f1 varint: _priceList, f2 varint: _expireAt })
+        //   }
         std::vector<std::pair<int64_t, int32_t>> req_cards;
         ExtractRequestedTradeCards(plain_req, req_cards);
-        if (req_cards.empty()) req_cards.emplace_back(24055214LL, 0);
+        const int64_t cid = req_cards.empty() ? 24055214LL : req_cards.front().first;
+        const int32_t rnk = req_cards.empty() ? 0 : req_cards.front().second;
+        const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
+        const int64_t exp_ms = static_cast<int64_t>(EffectiveSandboxEpochMs() + 3600000ULL);
 
-        std::vector<ProtoField> out;
-        for (const auto& [cid, rnk] : req_cards) {
-            const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
-            std::vector<ProtoField> entry = {
-                ProtoField::MakeGroup(1, {
-                    ProtoField::MakeVarint(1, cid),
-                    ProtoField::MakeVarint(2, rnk),
-                }),
-            };
-            static constexpr int64_t kPctSteps[7] = {94, 96, 95, 98, 100, 99, 100};
-            for (int64_t pct : kPctSteps) {
-                entry.push_back(ProtoField::MakeVarint(2, (pr * pct) / 100LL));
-            }
-            out.push_back(ProtoField::MakeGroup(1, std::move(entry)));
+        std::vector<ProtoField> history_fields;
+        static constexpr int64_t kPctSteps[7] = {94, 96, 95, 98, 100, 99, 100};
+        for (int64_t pct : kPctSteps) {
+            history_fields.push_back(ProtoField::MakeVarint(1, (pr * pct) / 100LL));
         }
-        return pb::SerializeMessage(out);
+        history_fields.push_back(ProtoField::MakeVarint(2, exp_ms));
+
+        return pb::SerializeMessage({
+            ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, cid),
+                ProtoField::MakeVarint(2, rnk),
+            }),
+            ProtoField::MakeGroup(2, std::move(history_fields)),
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -4477,7 +4707,7 @@ private:
             const std::string disk_schema = j.value("schema_version", std::string(""));
             unlocked_keys_ = baseline_unlock_keys_;
             EnsureMandatoryUnlockKeysLocked();
-            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4" || disk_schema == "2.0.5") &&
+            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4" || disk_schema == "2.0.5" || disk_schema == "2.0.6") &&
                 j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
                     if (uk.is_string()) {
@@ -4561,6 +4791,12 @@ private:
                     if (sid.is_number_integer()) sold_card_instance_ids_.insert(sid.get<int64_t>());
                 }
             }
+            if (j.contains("claimed_cumulative_objectives") && j["claimed_cumulative_objectives"].is_array()) {
+                claimed_cumulative_objectives_.clear();
+                for (const auto& coid : j["claimed_cumulative_objectives"]) {
+                    if (coid.is_number_integer()) claimed_cumulative_objectives_.insert(coid.get<int64_t>());
+                }
+            }
         } catch (...) {
         }
     }
@@ -4573,7 +4809,7 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.5";
+            j["schema_version"] = "2.0.6";
             j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
             j["team_id"] = team_id_;
             j["lineup_name"] = util::SanitizeUtf8(lineup_name_);
@@ -4666,6 +4902,12 @@ private:
                 if (!IsForbiddenReverseLockKey(uk)) uk_arr.push_back(uk);
             }
             j["unlocked_keys"] = std::move(uk_arr);
+
+            nlohmann::json cco_arr = nlohmann::json::array();
+            for (int64_t coid : claimed_cumulative_objectives_) {
+                cco_arr.push_back(coid);
+            }
+            j["claimed_cumulative_objectives"] = std::move(cco_arr);
             j["credit"] = "Tran Trong";
 
             std::ofstream ofs(state_path_, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -4731,6 +4973,7 @@ private:
     std::unordered_map<int64_t, std::vector<int64_t>> pending_selectable_packs_;
     std::unordered_map<int64_t, int32_t> pool_draw_counts_;
     std::unordered_map<int64_t, BoxGachaRuntimeState> box_gacha_states_;
+    std::set<int64_t> claimed_cumulative_objectives_;
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};
