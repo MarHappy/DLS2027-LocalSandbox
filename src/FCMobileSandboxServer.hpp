@@ -15,6 +15,9 @@
 
 #include "FCMobileCoreEngine.hpp"
 
+#ifndef CPPHTTPLIB_ZLIB_SUPPORT
+#define CPPHTTPLIB_ZLIB_SUPPORT 1
+#endif
 #include <httplib.h>
 
 #include <algorithm>
@@ -449,6 +452,10 @@ public:
         http_templates_.clear();
         card_prices_.clear();
         top_superstar_pool_.clear();
+        template_cards_.clear();
+        template_roster_ids_.clear();
+        template_starter_ids_.clear();
+        template_starter_slots_.clear();
 
         for (uint32_t i = 0; i < entry_count; ++i) {
             if (pos + 9 > raw.size()) return false;
@@ -608,7 +615,19 @@ public:
         if (path_only == "/g/game/batch") {
             out_status = 200;
             out_content_type = "application/x.binary";
-            out_body = HandleBatchRequest(req_body);
+            std::string decompressed_body;
+            const std::string* effective_body = &req_body;
+            if (req_body.size() >= 2) {
+                const uint8_t b0 = static_cast<uint8_t>(req_body[0]);
+                const uint8_t b1 = static_cast<uint8_t>(req_body[1]);
+                if ((b0 == 0x1FU && b1 == 0x8BU) ||
+                    (b0 == 0x78U && (b1 == 0x01U || b1 == 0x5EU || b1 == 0x9CU || b1 == 0xDAU))) {
+                    if (util::TryDecompressBody(req_body, "gzip", decompressed_body, 16 * 1024 * 1024)) {
+                        effective_body = &decompressed_body;
+                    }
+                }
+            }
+            out_body = HandleBatchRequest(*effective_body);
             return;
         }
 
@@ -733,12 +752,7 @@ private:
 
         // 3. Session Create & Auth Lookup (eliminates st=430 CountryBannedException..VN on any PersonaId!)
         if (path == "game/system/session/create") {
-            std::string tpl = FindTemplateLocked(full_uri, path);
-            if (!tpl.empty()) return tpl;
-            return pb::SerializeMessage({
-                ProtoField::MakeString(1, "SANDBOX_SESSION_TOKEN_V2_VN_UNLOCKED"),
-                ProtoField::MakeString(6, "US"),
-            });
+            return BuildSessionCreateResponseLocked(full_uri, path);
         }
         if (path.rfind("game/user/getUserFromNucleusPersonaId/", 0) == 0) {
             return {};
@@ -822,18 +836,44 @@ private:
             return HandleStarPassClaimLocked();
         }
 
-        // 9. Roster & Lineup Management (Persists all bought & packed Superstar cards!)
+        // 9. Roster, Lineup, Player Progression (Train / RankUp / Skill) & Player Exchange
         if (path == "game/user/roster") {
             return BuildUserRosterResponseLocked();
         }
         if (path.rfind("game/user/lineup/", 0) == 0) {
             return BuildClubLineupOnlyResponseLocked();
         }
-        if (path.rfind("game/team/replaceCardOnLineup/", 0) == 0) {
+        if (path.rfind("game/team/replaceCardOnLineup/", 0) == 0 ||
+            path.rfind("game/authenticteam/replaceCardOnLineup/", 0) == 0 ||
+            path.rfind("game/campaignTeam/replaceCardOnLineup/", 0) == 0) {
             return HandleReplaceCardOnLineupLocked(path);
         }
-        if (path.rfind("game/team/lineup/", 0) == 0 && path.find("/applyBestLineup") != std::string::npos) {
+        if (path.rfind("game/team/swapLineupSlots/", 0) == 0 ||
+            path.rfind("game/authenticteam/swapLineupSlots/", 0) == 0 ||
+            path.rfind("game/campaignTeam/swapLineupSlots/", 0) == 0) {
+            return HandleSwapLineupSlotsLocked(path);
+        }
+        if ((path.rfind("game/team/lineup/", 0) == 0 && path.find("/applyBestLineup") != std::string::npos) ||
+            path.rfind("game/team/substitute/", 0) == 0 ||
+            path.rfind("game/team/setActiveLineup/", 0) == 0 ||
+            path.rfind("game/team/lineupTactic/", 0) == 0) {
             return BuildUserRosterResponseLocked();
+        }
+        if (path == "game/player_leveling/train") {
+            return HandlePlayerTrainLocked(plain_req);
+        }
+        if (path == "game/player_leveling/rankup") {
+            return HandlePlayerRankUpLocked(plain_req);
+        }
+        if (path == "game/player_leveling/skill_upgrade" ||
+            path.rfind("game/player_leveling/skill_reset/", 0) == 0) {
+            return HandlePlayerSkillUpgradeOrResetLocked();
+        }
+        if (path == "game/player_leveling/training_transfer") {
+            return HandlePlayerTrainingTransferLocked(plain_req);
+        }
+        if (path == "game/playerExchange/exchange") {
+            return HandlePlayerExchangeLocked(plain_req);
         }
 
         // 10. Instant Transfer Market (Buy Any Player -> Immediately COMPLETED & Claimable into Roster!)
@@ -888,6 +928,36 @@ private:
 
         // 12. Exact / Prefix Fallback to Golden Baseline Templates
         return FindTemplateLocked(full_uri, path);
+    }
+
+    std::string BuildSessionCreateResponseLocked(const std::string& full_uri, const std::string& path_only) const {
+        const std::string tpl = FindTemplateLocked(full_uri, path_only);
+        std::vector<ProtoField> fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, fields)) {
+            pb::UpsertVarint(fields, 2, 0LL); // _lowSpecWarningActivated = false
+            pb::UpsertVarint(fields, 3, 1LL); // _lowSpecWarningPopupShown = true
+            pb::UpsertVarint(fields, 4, 1LL); // _isDeviceAboveMinSpec = true
+            bool has_vn = false;
+            for (const auto& f : fields) {
+                if (f.field_num == 110 && f.wire_type == 2 && f.bytes_val == "VN") {
+                    has_vn = true;
+                    break;
+                }
+            }
+            if (!has_vn) {
+                fields.push_back(ProtoField::MakeString(110, "VN"));
+            }
+            return pb::SerializeMessage(fields);
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeString(1, "SANDBOX_SESSION_TOKEN_V2_VN_UNLOCKED"),
+            ProtoField::MakeVarint(2, 0LL),
+            ProtoField::MakeVarint(3, 1LL),
+            ProtoField::MakeVarint(4, 1LL),
+            ProtoField::MakeString(6, "NA"),
+            ProtoField::MakeString(110, "US"),
+            ProtoField::MakeString(110, "VN"),
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -1492,7 +1562,7 @@ private:
     }
 
     // ------------------------------------------------------------------------
-    // Roster & Lineup Management
+    // Roster, Lineup Slot f6 Replacement, Player Leveling & Exchange
     // ------------------------------------------------------------------------
     void SeedRosterCounterFromTemplateLocked() {
         const std::string tpl = FindTemplateLocked("game/user/roster", "game/user/roster");
@@ -1506,9 +1576,52 @@ private:
                     if (cf.field_num == 2 && cf.wire_type == 0) {
                         max_id = std::max<int64_t>(max_id, cf.SignedVarint() + 10);
                     } else if (cf.field_num == 1 && cf.wire_type == 3) {
+                        int64_t inst_id = 0;
                         for (const auto& pf : cf.group_fields) {
                             if (pf.field_num == 1 && pf.wire_type == 0) {
-                                max_id = std::max<int64_t>(max_id, pf.SignedVarint() + 10);
+                                inst_id = pf.SignedVarint();
+                                max_id = std::max<int64_t>(max_id, inst_id + 10);
+                            }
+                        }
+                        if (inst_id > 0) {
+                            template_roster_ids_.insert(inst_id);
+                            template_cards_[inst_id] = cf.group_fields;
+                        }
+                    }
+                }
+            } else if (f.field_num == 3 && f.wire_type == 3) {
+                for (const auto& lf : f.group_fields) {
+                    if (lf.field_num == 1 && lf.wire_type == 3) {
+                        for (const auto& slot_grp : lf.group_fields) {
+                            if ((slot_grp.field_num != 1 && slot_grp.field_num != 26) || slot_grp.wire_type != 3) {
+                                continue;
+                            }
+                            int64_t slot_f6 = -1;
+                            int64_t inst_id = 0;
+                            const std::vector<ProtoField>* card_grp_ptr = nullptr;
+                            for (const auto& sf : slot_grp.group_fields) {
+                                if (sf.field_num == 6 && sf.wire_type == 0) {
+                                    slot_f6 = sf.SignedVarint();
+                                } else if (sf.field_num == 2 && sf.wire_type == 3) {
+                                    card_grp_ptr = &sf.group_fields;
+                                    for (const auto& pf : sf.group_fields) {
+                                        if (pf.field_num == 1 && pf.wire_type == 0) {
+                                            inst_id = pf.SignedVarint();
+                                            max_id = std::max<int64_t>(max_id, inst_id + 10);
+                                        }
+                                    }
+                                }
+                            }
+                            if (inst_id > 0 && card_grp_ptr != nullptr) {
+                                if (template_cards_.find(inst_id) == template_cards_.end()) {
+                                    template_cards_[inst_id] = *card_grp_ptr;
+                                }
+                                if (slot_grp.field_num == 1) {
+                                    template_starter_ids_.insert(inst_id);
+                                    if (slot_f6 >= 0) {
+                                        template_starter_slots_[slot_f6] = inst_id;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1520,89 +1633,141 @@ private:
         }
     }
 
-    std::string BuildUserRosterResponseLocked() const {
-        const std::string tpl = FindTemplateLocked("game/user/roster", "game/user/roster");
-        std::vector<ProtoField> top;
-        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
-            bool patched_f1 = false;
-            for (auto& f : top) {
-                if (f.field_num == 1 && f.wire_type == 3) {
-                    patched_f1 = true;
-                    // Remove sold card instance IDs if any
-                    if (!sold_card_instance_ids_.empty()) {
-                        f.group_fields.erase(
-                            std::remove_if(f.group_fields.begin(), f.group_fields.end(),
-                                           [&](const ProtoField& cf) {
-                                               if (cf.field_num != 1 || cf.wire_type != 3) return false;
-                                               for (const auto& pf : cf.group_fields) {
-                                                   if (pf.field_num == 1 && pf.wire_type == 0 &&
-                                                       sold_card_instance_ids_.count(pf.SignedVarint()) > 0) {
-                                                       return true;
-                                                   }
-                                               }
-                                               return false;
-                                           }),
-                            f.group_fields.end());
-                    }
-                    // Append all extra Superstar cards bought from Transfer Market or opened in Packs!
-                    for (const auto& c : extra_cards_) {
-                        if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
-                        f.group_fields.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
-                    }
-                    pb::UpsertVarint(f.group_fields, 2, next_card_instance_id_);
-                } else if (f.field_num == 3 && f.wire_type == 3 && !lineup_overrides_.empty()) {
-                    ApplyLineupOverridesToGroupLocked(f.group_fields);
-                }
-            }
-            if (!patched_f1) {
-                std::vector<ProtoField> rgrp;
-                for (const auto& c : extra_cards_) {
-                    rgrp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
-                }
-                rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
-                top.insert(top.begin(), ProtoField::MakeGroup(1, std::move(rgrp)));
-            }
-            return pb::SerializeMessage(top);
-        }
-
-        // Fallback minimal valid Roster
-        std::vector<ProtoField> rgrp;
+    std::pair<int32_t, int32_t> GetCardLevelAndRankLocked(int64_t inst_id) const {
+        auto uit = card_upgrades_.find(inst_id);
+        if (uit != card_upgrades_.end()) return uit->second;
         for (const auto& c : extra_cards_) {
-            rgrp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
+            if (c.instance_id == inst_id) return {c.level, c.rank};
         }
-        rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
-        return pb::SerializeMessage({ProtoField::MakeGroup(1, std::move(rgrp))});
+        auto tit = template_cards_.find(inst_id);
+        if (tit != template_cards_.end()) {
+            int32_t lvl = 0;
+            int32_t rnk = 0;
+            for (const auto& pf : tit->second) {
+                if (pf.field_num == 5 && pf.wire_type == 0) lvl = static_cast<int32_t>(pf.SignedVarint());
+                else if (pf.field_num == 6 && pf.wire_type == 0) rnk = static_cast<int32_t>(pf.SignedVarint());
+            }
+            return {lvl, rnk};
+        }
+        return {0, 0};
     }
 
-    void ApplyLineupOverridesToGroupLocked(std::vector<ProtoField>& f3_group) const {
-        for (auto& lf : f3_group) {
-            if (lf.field_num == 1 && lf.wire_type == 3) {
-                for (auto& slot_grp : lf.group_fields) {
-                    if (slot_grp.field_num != 1 || slot_grp.wire_type != 3) continue;
-                    int64_t old_inst_id = -1;
-                    int64_t slot_pos = -1;
-                    for (const auto& sf : slot_grp.group_fields) {
-                        if (sf.field_num == 1 && sf.wire_type == 0) slot_pos = sf.SignedVarint();
-                        else if (sf.field_num == 2 && sf.wire_type == 3) {
-                            for (const auto& pf : sf.group_fields) {
-                                if (pf.field_num == 1 && pf.wire_type == 0) old_inst_id = pf.SignedVarint();
-                            }
+    void SetCardLevelAndRankLocked(int64_t inst_id, int32_t new_lvl, int32_t new_rnk) {
+        new_lvl = std::clamp<int32_t>(new_lvl, 0, 30);
+        new_rnk = std::clamp<int32_t>(new_rnk, 0, 5);
+        card_upgrades_[inst_id] = {new_lvl, new_rnk};
+        for (auto& c : extra_cards_) {
+            if (c.instance_id == inst_id) {
+                c.level = new_lvl;
+                c.rank = new_rnk;
+            }
+        }
+    }
+
+    std::vector<ProtoField> ResolvePlayerCardFieldsLocked(int64_t inst_id, bool include_lineup_chem) const {
+        if (inst_id <= 0) return {};
+        for (const auto& c : extra_cards_) {
+            if (c.instance_id == inst_id) {
+                OwnedPlayerCard copy = c;
+                auto uit = card_upgrades_.find(inst_id);
+                if (uit != card_upgrades_.end()) {
+                    copy.level = uit->second.first;
+                    copy.rank = uit->second.second;
+                }
+                return BuildPlayerCardFields(copy, include_lineup_chem);
+            }
+        }
+        auto tit = template_cards_.find(inst_id);
+        if (tit != template_cards_.end()) {
+            std::vector<ProtoField> pf = tit->second;
+            auto uit = card_upgrades_.find(inst_id);
+            if (uit != card_upgrades_.end()) {
+                pb::UpsertVarint(pf, 5, uit->second.first);
+                pb::UpsertVarint(pf, 6, uit->second.second);
+            }
+            if (include_lineup_chem) {
+                bool has_f15 = false;
+                for (const auto& f : pf) {
+                    if (f.field_num == 15 && f.wire_type == 3) {
+                        has_f15 = true;
+                        break;
+                    }
+                }
+                if (!has_f15) {
+                    pf.push_back(ProtoField::MakeGroup(15, {
+                        ProtoField::MakeVarint(1, 0),
+                        ProtoField::MakeVarint(2, 0),
+                        ProtoField::MakeVarint(3, 0),
+                        ProtoField::MakeVarint(4, 0),
+                        ProtoField::MakeVarint(5, 0),
+                    }));
+                }
+            } else {
+                pb::RemoveField(pf, 15);
+            }
+            return pf;
+        }
+        return {};
+    }
+
+    void ApplyLineupSlotsToClubLineupLocked(std::vector<ProtoField>& club_lineup_fields,
+                                            std::set<int64_t>& out_active_starters) const {
+        for (auto& slot_grp : club_lineup_fields) {
+            if (slot_grp.field_num == 1 && slot_grp.wire_type == 3) {
+                int64_t orig_inst_id = -1;
+                int64_t slot_pos = -1;
+                int64_t slot_f6 = -1;
+                for (const auto& sf : slot_grp.group_fields) {
+                    if (sf.field_num == 1 && sf.wire_type == 0) slot_pos = sf.SignedVarint();
+                    else if (sf.field_num == 6 && sf.wire_type == 0) slot_f6 = sf.SignedVarint();
+                    else if (sf.field_num == 2 && sf.wire_type == 3) {
+                        for (const auto& pf : sf.group_fields) {
+                            if (pf.field_num == 1 && pf.wire_type == 0) orig_inst_id = pf.SignedVarint();
                         }
                     }
-                    int64_t new_inst_id = -1;
-                    auto it1 = lineup_overrides_.find(old_inst_id);
-                    if (it1 != lineup_overrides_.end()) new_inst_id = it1->second;
-                    auto it2 = lineup_overrides_.find(-1000LL - slot_pos);
-                    if (it2 != lineup_overrides_.end()) new_inst_id = it2->second;
+                }
 
-                    if (new_inst_id > 0) {
-                        for (const auto& c : extra_cards_) {
-                            if (c.instance_id == new_inst_id) {
-                                for (auto& sf : slot_grp.group_fields) {
-                                    if (sf.field_num == 2 && sf.wire_type == 3) {
-                                        sf.group_fields = BuildPlayerCardFields(c, true);
-                                    }
-                                }
+                int64_t eff_inst_id = orig_inst_id;
+                if (slot_f6 >= 0) {
+                    auto sit = lineup_slot_overrides_.find(slot_f6);
+                    if (sit != lineup_slot_overrides_.end()) eff_inst_id = sit->second;
+                }
+                if (eff_inst_id == orig_inst_id) {
+                    auto oit = lineup_overrides_.find(orig_inst_id);
+                    if (oit != lineup_overrides_.end()) eff_inst_id = oit->second;
+                    if (slot_pos >= 0) {
+                        auto pit = lineup_overrides_.find(-1000LL - slot_pos);
+                        if (pit != lineup_overrides_.end()) eff_inst_id = pit->second;
+                    }
+                }
+
+                std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_inst_id, true);
+                if (!resolved.empty()) {
+                    for (auto& sf : slot_grp.group_fields) {
+                        if (sf.field_num == 2 && sf.wire_type == 3) {
+                            sf.group_fields = std::move(resolved);
+                            break;
+                        }
+                    }
+                    out_active_starters.insert(eff_inst_id);
+                } else if (orig_inst_id > 0) {
+                    out_active_starters.insert(orig_inst_id);
+                }
+            } else if (slot_grp.field_num == 26 && slot_grp.wire_type == 3) {
+                int64_t sub_inst_id = -1;
+                for (const auto& sf : slot_grp.group_fields) {
+                    if (sf.field_num == 2 && sf.wire_type == 3) {
+                        for (const auto& pf : sf.group_fields) {
+                            if (pf.field_num == 1 && pf.wire_type == 0) sub_inst_id = pf.SignedVarint();
+                        }
+                    }
+                }
+                if (sub_inst_id > 0 && card_upgrades_.count(sub_inst_id) > 0) {
+                    std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(sub_inst_id, true);
+                    if (!resolved.empty()) {
+                        for (auto& sf : slot_grp.group_fields) {
+                            if (sf.field_num == 2 && sf.wire_type == 3) {
+                                sf.group_fields = std::move(resolved);
                                 break;
                             }
                         }
@@ -1612,30 +1777,292 @@ private:
         }
     }
 
+    std::vector<ProtoField> BuildUserRosterFieldsLocked() const {
+        const std::string tpl = FindTemplateLocked("game/user/roster", "game/user/roster");
+        std::vector<ProtoField> top;
+        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
+            // Pass 1: Update f3 (LineupContainer) and collect currently active 11 starter card instance IDs
+            std::set<int64_t> active_starters;
+            for (auto& f : top) {
+                if (f.field_num == 3 && f.wire_type == 3) {
+                    for (auto& lf : f.group_fields) {
+                        if (lf.field_num == 1 && lf.wire_type == 3) {
+                            ApplyLineupSlotsToClubLineupLocked(lf.group_fields, active_starters);
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: Update f1 (Roster reserve pool): remove sold/starter cards, return benched starters, append extra cards
+            bool patched_f1 = false;
+            for (auto& f : top) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    patched_f1 = true;
+                    std::set<int64_t> f1_present_ids;
+                    std::vector<ProtoField> rebuilt_f1;
+                    rebuilt_f1.reserve(f.group_fields.size() + extra_cards_.size() + 12);
+
+                    for (auto& cf : f.group_fields) {
+                        if (cf.field_num == 1 && cf.wire_type == 3) {
+                            int64_t inst_id = 0;
+                            for (const auto& pf : cf.group_fields) {
+                                if (pf.field_num == 1 && pf.wire_type == 0) inst_id = pf.SignedVarint();
+                            }
+                            if (inst_id > 0 &&
+                                (sold_card_instance_ids_.count(inst_id) > 0 || active_starters.count(inst_id) > 0)) {
+                                continue;
+                            }
+                            if (inst_id > 0) {
+                                auto uit = card_upgrades_.find(inst_id);
+                                if (uit != card_upgrades_.end()) {
+                                    pb::UpsertVarint(cf.group_fields, 5, uit->second.first);
+                                    pb::UpsertVarint(cf.group_fields, 6, uit->second.second);
+                                }
+                                f1_present_ids.insert(inst_id);
+                            }
+                            rebuilt_f1.push_back(std::move(cf));
+                        } else if (cf.field_num != 2) {
+                            rebuilt_f1.push_back(std::move(cf));
+                        }
+                    }
+
+                    // Return any original template starters that were swapped off the starting 11 back into f1 reserve pool
+                    for (int64_t orig_starter : template_starter_ids_) {
+                        if (active_starters.count(orig_starter) == 0 &&
+                            sold_card_instance_ids_.count(orig_starter) == 0 &&
+                            f1_present_ids.count(orig_starter) == 0) {
+                            auto card_fields = ResolvePlayerCardFieldsLocked(orig_starter, false);
+                            if (!card_fields.empty()) {
+                                rebuilt_f1.push_back(ProtoField::MakeGroup(1, std::move(card_fields)));
+                                f1_present_ids.insert(orig_starter);
+                            }
+                        }
+                    }
+
+                    // Append extra Superstar cards that are not sold and not currently in the starting 11
+                    for (const auto& c : extra_cards_) {
+                        if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
+                        if (active_starters.count(c.instance_id) > 0) continue;
+                        if (f1_present_ids.count(c.instance_id) > 0) continue;
+                        rebuilt_f1.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+                        f1_present_ids.insert(c.instance_id);
+                    }
+
+                    rebuilt_f1.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
+                    f.group_fields = std::move(rebuilt_f1);
+                }
+            }
+            if (!patched_f1) {
+                std::vector<ProtoField> rgrp;
+                for (const auto& c : extra_cards_) {
+                    if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
+                    if (active_starters.count(c.instance_id) > 0) continue;
+                    rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+                }
+                rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
+                top.insert(top.begin(), ProtoField::MakeGroup(1, std::move(rgrp)));
+            }
+            return top;
+        }
+
+        // Fallback minimal valid Roster
+        std::vector<ProtoField> rgrp;
+        for (const auto& c : extra_cards_) {
+            if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
+            rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+        }
+        rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
+        return {ProtoField::MakeGroup(1, std::move(rgrp))};
+    }
+
+    std::string BuildUserRosterResponseLocked() const {
+        return pb::SerializeMessage(BuildUserRosterFieldsLocked());
+    }
+
     std::string BuildClubLineupOnlyResponseLocked() const {
         const std::string tpl = FindTemplateLocked(
             "game/user/lineup/1190227809393352704", "game/user/lineup/1190227809393352704");
+        std::vector<ProtoField> club_fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, club_fields)) {
+            std::set<int64_t> dummy_starters;
+            ApplyLineupSlotsToClubLineupLocked(club_fields, dummy_starters);
+            return pb::SerializeMessage(club_fields);
+        }
         return tpl;
     }
 
+    int64_t CurrentCardAtSlotF6Locked(int64_t slot_f6) const {
+        auto sit = lineup_slot_overrides_.find(slot_f6);
+        if (sit != lineup_slot_overrides_.end()) return sit->second;
+        auto tit = template_starter_slots_.find(slot_f6);
+        if (tit != template_starter_slots_.end()) return tit->second;
+        return -1;
+    }
+
     std::string HandleReplaceCardOnLineupLocked(const std::string& path) {
-        // Format: game/team/replaceCardOnLineup/<lineupId>/<oldIdOrSlot>/<newCardInstanceId>
-        const std::string prefix = "game/team/replaceCardOnLineup/";
-        if (path.rfind(prefix, 0) == 0) {
-            const std::string rest = path.substr(prefix.size());
+        // Verified format: game/team/replaceCardOnLineup/<lineupId>/<slotTypeId_f6>/<newCardInstanceId>
+        const size_t rpos = path.find("replaceCardOnLineup/");
+        if (rpos != std::string::npos) {
+            const std::string rest = path.substr(rpos + std::strlen("replaceCardOnLineup/"));
             const size_t s1 = rest.find('/');
             const size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
             if (s1 != std::string::npos && s2 != std::string::npos) {
                 try {
-                    const int64_t a_id = std::stoll(rest.substr(s1 + 1, s2 - s1 - 1));
-                    const int64_t b_id = std::stoll(rest.substr(s2 + 1));
-                    lineup_overrides_[a_id] = b_id;
+                    const int64_t slot_f6 = std::stoll(rest.substr(s1 + 1, s2 - s1 - 1));
+                    const int64_t new_inst_id = std::stoll(rest.substr(s2 + 1));
+                    const int64_t prev_at_target = CurrentCardAtSlotF6Locked(slot_f6);
+
+                    // If new_inst_id is already placed in another starter slot, swap prev_at_target into that slot
+                    for (const auto& kv : template_starter_slots_) {
+                        const int64_t other_slot = kv.first;
+                        if (other_slot == slot_f6) continue;
+                        if (CurrentCardAtSlotF6Locked(other_slot) == new_inst_id && prev_at_target > 0) {
+                            lineup_slot_overrides_[other_slot] = prev_at_target;
+                        }
+                    }
+
+                    if (template_starter_slots_.count(slot_f6) > 0) {
+                        lineup_slot_overrides_[slot_f6] = new_inst_id;
+                    } else {
+                        // Fallback if caller passed old card instance ID directly
+                        lineup_slot_overrides_[slot_f6] = new_inst_id;
+                        lineup_overrides_[slot_f6] = new_inst_id;
+                    }
                     SaveStateToDiskLocked();
                 } catch (...) {
                 }
             }
         }
         return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandleSwapLineupSlotsLocked(const std::string& path) {
+        // Format: game/team/swapLineupSlots/<lineupId>/<slotA_f6>/<slotB_f6>
+        const size_t spos = path.find("swapLineupSlots/");
+        if (spos != std::string::npos) {
+            const std::string rest = path.substr(spos + std::strlen("swapLineupSlots/"));
+            const size_t s1 = rest.find('/');
+            const size_t s2 = (s1 != std::string::npos) ? rest.find('/', s1 + 1) : std::string::npos;
+            if (s1 != std::string::npos && s2 != std::string::npos) {
+                try {
+                    const int64_t slot_a = std::stoll(rest.substr(s1 + 1, s2 - s1 - 1));
+                    const int64_t slot_b = std::stoll(rest.substr(s2 + 1));
+                    const int64_t card_a = CurrentCardAtSlotF6Locked(slot_a);
+                    const int64_t card_b = CurrentCardAtSlotF6Locked(slot_b);
+                    if (card_a > 0 && card_b > 0) {
+                        lineup_slot_overrides_[slot_a] = card_b;
+                        lineup_slot_overrides_[slot_b] = card_a;
+                        SaveStateToDiskLocked();
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandlePlayerTrainLocked(const std::string& plain_req) {
+        // TrainRequest { f1: _cardInvId, repeated f2: _costCardInvIdList } -> returns UserRoster
+        int64_t target_inst_id = 0;
+        std::vector<int64_t> cost_ids;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) target_inst_id = f.SignedVarint();
+            else if (f.field_num == 2 && f.wire_type == 0) cost_ids.push_back(f.SignedVarint());
+        }
+        if (target_inst_id > 0) {
+            for (int64_t cid : cost_ids) {
+                if (cid > 0 && cid != target_inst_id) sold_card_instance_ids_.insert(cid);
+            }
+            const auto [cur_lvl, cur_rnk] = GetCardLevelAndRankLocked(target_inst_id);
+            const int32_t gain = std::max<int32_t>(5, static_cast<int32_t>(cost_ids.size()) * 3);
+            SetCardLevelAndRankLocked(target_inst_id, std::min<int32_t>(30, cur_lvl + gain), cur_rnk);
+        }
+        coins_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandlePlayerRankUpLocked(const std::string& plain_req) {
+        // RankUpRequest { f1: _cardInvId, repeated f2: _costCardInvIdList }
+        // RankUpResponse { f1: _success = 1, f2 GROUP: _rosterLineup = UserRoster }
+        int64_t target_inst_id = 0;
+        std::vector<int64_t> cost_ids;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) target_inst_id = f.SignedVarint();
+            else if (f.field_num == 2 && f.wire_type == 0) cost_ids.push_back(f.SignedVarint());
+        }
+        if (target_inst_id > 0) {
+            for (int64_t cid : cost_ids) {
+                if (cid > 0 && cid != target_inst_id) sold_card_instance_ids_.insert(cid);
+            }
+            const auto [cur_lvl, cur_rnk] = GetCardLevelAndRankLocked(target_inst_id);
+            SetCardLevelAndRankLocked(target_inst_id, cur_lvl, std::min<int32_t>(5, cur_rnk + 1));
+        }
+        coins_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, 1LL), // 100% guaranteed Rank-Up success!
+            ProtoField::MakeGroup(2, BuildUserRosterFieldsLocked()),
+        });
+    }
+
+    std::string HandlePlayerSkillUpgradeOrResetLocked() {
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandlePlayerTrainingTransferLocked(const std::string& plain_req) {
+        // TrainingTransferRequest { f1: _sourceCardInvId, f2: _targetCardInvId } -> returns UserRoster
+        int64_t src_id = 0;
+        int64_t dst_id = 0;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) src_id = f.SignedVarint();
+            else if (f.field_num == 2 && f.wire_type == 0) dst_id = f.SignedVarint();
+        }
+        if (src_id > 0 && dst_id > 0 && src_id != dst_id) {
+            const auto [src_lvl, src_rnk] = GetCardLevelAndRankLocked(src_id);
+            const auto [dst_lvl, dst_rnk] = GetCardLevelAndRankLocked(dst_id);
+            const int32_t transferred = std::max<int32_t>(src_lvl, 5);
+            SetCardLevelAndRankLocked(src_id, 0, src_rnk);
+            SetCardLevelAndRankLocked(dst_id, std::min<int32_t>(30, dst_lvl + transferred), dst_rnk);
+        }
+        coins_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandlePlayerExchangeLocked(const std::string& plain_req) {
+        // PlayerExchangeInput { f1: _exchangeId, f2: _exchangeNum, repeated f3: _materialsList }
+        // PlayerExchangeOutput { f1: _exchangeId, f2: _exchangeNum, repeated f3 GROUP: _cardsList (PlayerCard) }
+        int64_t exchange_id = 109600LL;
+        int32_t exchange_num = 1;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) exchange_id = f.SignedVarint();
+            else if (f.field_num == 2 && f.wire_type == 0) {
+                exchange_num = std::clamp<int32_t>(static_cast<int32_t>(f.SignedVarint()), 1, 10);
+            }
+        }
+        std::vector<OwnedPlayerCard> awarded;
+        awarded.reserve(static_cast<size_t>(exchange_num));
+        std::vector<ProtoField> out = {
+            ProtoField::MakeVarint(1, exchange_id),
+            ProtoField::MakeVarint(2, exchange_num),
+        };
+        for (int32_t i = 0; i < exchange_num; ++i) {
+            const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
+            awarded.push_back(star);
+            out.push_back(ProtoField::MakeGroup(3, BuildPlayerCardFields(star, false)));
+        }
+        coins_ = kRichCurrencyCap;
+        QueuePackRewardNotificationLocked(exchange_id, awarded);
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return pb::SerializeMessage(out);
     }
 
     // ------------------------------------------------------------------------
@@ -2070,11 +2497,49 @@ private:
             }
 
             if (j.contains("lineup_overrides") && j["lineup_overrides"].is_object()) {
+                lineup_overrides_.clear();
                 for (auto it = j["lineup_overrides"].begin(); it != j["lineup_overrides"].end(); ++it) {
                     try {
                         lineup_overrides_[std::stoll(it.key())] = it.value().get<int64_t>();
                     } catch (...) {
                     }
+                }
+            }
+
+            if (j.contains("lineup_slot_overrides") && j["lineup_slot_overrides"].is_object()) {
+                lineup_slot_overrides_.clear();
+                for (auto it = j["lineup_slot_overrides"].begin(); it != j["lineup_slot_overrides"].end(); ++it) {
+                    try {
+                        lineup_slot_overrides_[std::stoll(it.key())] = it.value().get<int64_t>();
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (j.contains("card_upgrades") && j["card_upgrades"].is_object()) {
+                card_upgrades_.clear();
+                for (auto it = j["card_upgrades"].begin(); it != j["card_upgrades"].end(); ++it) {
+                    try {
+                        if (!it.value().is_object()) continue;
+                        const int64_t inst = std::stoll(it.key());
+                        const int32_t lvl = std::clamp<int32_t>(it.value().value("level", 0), 0, 30);
+                        const int32_t rnk = std::clamp<int32_t>(it.value().value("rank", 0), 0, 5);
+                        card_upgrades_[inst] = {lvl, rnk};
+                        for (auto& c : extra_cards_) {
+                            if (c.instance_id == inst) {
+                                c.level = lvl;
+                                c.rank = rnk;
+                            }
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (j.contains("sold_card_ids") && j["sold_card_ids"].is_array()) {
+                sold_card_instance_ids_.clear();
+                for (const auto& sid : j["sold_card_ids"]) {
+                    if (sid.is_number_integer()) sold_card_instance_ids_.insert(sid.get<int64_t>());
                 }
             }
         } catch (...) {
@@ -2089,7 +2554,7 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.0";
+            j["schema_version"] = "2.0.1";
             j["club_name"] = util::SanitizeUtf8(club_name_);
             j["coins"] = coins_;
             j["gems"] = gems_;
@@ -2136,6 +2601,27 @@ private:
                 lo_obj[std::to_string(kv.first)] = kv.second;
             }
             j["lineup_overrides"] = std::move(lo_obj);
+
+            nlohmann::json lso_obj = nlohmann::json::object();
+            for (const auto& kv : lineup_slot_overrides_) {
+                lso_obj[std::to_string(kv.first)] = kv.second;
+            }
+            j["lineup_slot_overrides"] = std::move(lso_obj);
+
+            nlohmann::json cu_obj = nlohmann::json::object();
+            for (const auto& kv : card_upgrades_) {
+                cu_obj[std::to_string(kv.first)] = {
+                    {"level", kv.second.first},
+                    {"rank", kv.second.second},
+                };
+            }
+            j["card_upgrades"] = std::move(cu_obj);
+
+            nlohmann::json sold_arr = nlohmann::json::array();
+            for (int64_t sid : sold_card_instance_ids_) {
+                sold_arr.push_back(sid);
+            }
+            j["sold_card_ids"] = std::move(sold_arr);
             j["credit"] = "Tran Trong";
 
             std::ofstream ofs(state_path_, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -2179,6 +2665,12 @@ private:
     std::set<int64_t> sold_card_instance_ids_;
     std::vector<MarketOrderRecord> market_orders_;
     std::unordered_map<int64_t, int64_t> lineup_overrides_;
+    std::unordered_map<int64_t, int64_t> lineup_slot_overrides_;
+    std::unordered_map<int64_t, std::pair<int32_t, int32_t>> card_upgrades_;
+    std::unordered_map<int64_t, std::vector<ProtoField>> template_cards_;
+    std::set<int64_t> template_roster_ids_;
+    std::set<int64_t> template_starter_ids_;
+    std::unordered_map<int64_t, int64_t> template_starter_slots_;
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};

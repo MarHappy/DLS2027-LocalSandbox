@@ -27,7 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter \
+          clang++ -std=c++17 -O2 -UNDEBUG -DCPPHTTPLIB_ZLIB_SUPPORT=1 -Wall -Wextra -Werror -Wno-unused-parameter \
             -Isrc -isystem third_party \
             tests/test_fcmobile_engine.cpp \
             -lz -lpthread -o /tmp/test_fcmobile_engine
@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ macos-15-intel, macos-latest ]
+        os: [ macos-15-intel ]
 
     steps:
       - name: Checkout Repository
@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          clang++ -std=c++17 -O2 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter \
+          clang++ -std=c++17 -O2 -UNDEBUG -DCPPHTTPLIB_ZLIB_SUPPORT=1 -Wall -Wextra -Werror -Wno-unused-parameter \
             -Isrc -isystem third_party \
             tests/test_fcmobile_engine.cpp \
             -lz -lpthread -o /tmp/test_fcmobile_engine

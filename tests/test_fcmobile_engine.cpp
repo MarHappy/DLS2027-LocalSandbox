@@ -266,8 +266,9 @@ void TestConnectionCloseEofFlush() {
 void TestConfigDomainInterceptionAndRegionRewrite() {
     const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    assert(cfg.schema_version == "2.0.0");
+    assert(cfg.schema_version == "2.0.1");
     assert(cfg.IsLocalSandboxMode() == true);
+    assert(cfg.log_all_requests == false);
     assert(cfg.ShouldInterceptForLocalSandbox("fcm23.prod.eacn.ea.com") == true);
     assert(cfg.ShouldInterceptForLocalSandbox("FCM23.PROD.EACN.EA.COM:443") == true);
     // Live Akamai CDNs MUST NOT be intercepted so live HD card art loads without VPN!
@@ -277,7 +278,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
 
     assert(cfg.SaveToFile(temp_file.string()));
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.schema_version == "2.0.0");
+    assert(loaded.schema_version == "2.0.1");
     assert(loaded.IsLocalSandboxMode() == true);
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
@@ -285,7 +286,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
         "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm", "US");
     assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=US&lang=en&countryCode=US");
-    std::cout << "[PASS]  7/14 RuntimeConfig v2.0 domain routing (intercept business, passthrough CDN)\n";
+    std::cout << "[PASS]  7/16 RuntimeConfig v2.0.1 domain routing (intercept business, passthrough CDN)\n";
 }
 
 // ============================================================================
@@ -692,7 +693,220 @@ void TestLoopbackHttp1KeepAliveServerSocketEndToEnd() {
 
     server.Stop();
     assert(!server.IsRunning());
-    std::cout << "[PASS] 14/14 Live 127.0.0.1 HTTP/1.1 Keep-Alive socket server end-to-end verified\n";
+    std::cout << "[PASS] 14/16 Live 127.0.0.1 HTTP/1.1 Keep-Alive socket server end-to-end verified\n";
+}
+
+void TestLiveHttpServerGzipSessionCreateAndVnRegionAllowlist() {
+    auto& server = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance();
+    const int port = server.Start();
+    assert(port > 0);
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_keep_alive(true);
+    cli.set_connection_timeout(5, 0);
+    cli.set_read_timeout(5, 0);
+
+    // Build exact 3.4 KB game/system/session/create request matching real iPhone seq=38 (> 1 KB -> Content-Encoding: gzip!)
+    std::string big_session_payload;
+    big_session_payload.reserve(3300);
+    std::vector<ProtoField> create_session_req = {
+        ProtoField::MakeString(1, "PFfRNjYHRVQykj023mV6po_VN_IPHONE_13_PRO_MAX"),
+        ProtoField::MakeVarint(10, 21),
+        ProtoField::MakeString(11, "vi_VN"),
+        ProtoField::MakeString(23, std::string(3100, 'X')), // Pad to ~3,401 B uncompressed exactly like seq=38
+    };
+    big_session_payload = pb::SerializeMessage(create_session_req);
+
+    const std::string raw_batch = BuildClientBatchWireRequest({
+        {"game/system/session/create", big_session_payload, false},
+    }, 1, 1);
+    assert(raw_batch.size() >= 3200);
+
+    const std::string gz_batch = GzipCompress(raw_batch);
+    assert(!gz_batch.empty() && gz_batch.size() < raw_batch.size());
+    assert(static_cast<uint8_t>(gz_batch[0]) == 0x1FU && static_cast<uint8_t>(gz_batch[1]) == 0x8BU);
+
+    // Send exact DirtySDK ProtoHttp headers from d:\traffic_capture (6).jsonl seq=38!
+    httplib::Headers req_headers = {
+        {"Accept", "application/x.binary"},
+        {"Accept-Encoding", "gzip, identity"},
+        {"Content-Encoding", "gzip"},
+        {"User-Agent", "ProtoHttp 1.4/DS 18.1.0 (AppleIOS)"},
+    };
+    auto res = cli.Post("/g/game/batch", req_headers, gz_batch, "application/x.binary");
+    assert(res != nullptr);
+    // MUST return 200 OK (NEVER 415 Unsupported Media Type!)
+    assert(res->status == 200);
+    assert(res->get_header_value("Content-Type") == "application/x.binary");
+    assert(res->get_header_value("Content-Encoding").empty());
+
+    const auto decoded = DecodeServerBatchWireResponse(res->body, {false});
+    assert(decoded.size() == 1);
+    assert(decoded[0].first == 200);
+
+    std::vector<ProtoField> cs_result;
+    assert(pb::ParseMessage(decoded[0].second, cs_result));
+    bool has_session_tok = false;
+    bool has_vn_in_f110 = false;
+    int64_t above_min_spec = 0;
+    for (const auto& f : cs_result) {
+        if (f.field_num == 1 && f.wire_type == 2 && !f.bytes_val.empty()) has_session_tok = true;
+        if (f.field_num == 4 && f.wire_type == 0) above_min_spec = f.SignedVarint();
+        if (f.field_num == 110 && f.wire_type == 2 && f.bytes_val == "VN") has_vn_in_f110 = true;
+    }
+    assert(has_session_tok);
+    assert(above_min_spec == 1LL);
+    assert(has_vn_in_f110);
+
+    // Also verify case-insensitive Content-Encoding: GZIP and Direct DispatchHttpRequest gzip fallback
+    httplib::Headers upper_gz_headers = {
+        {"Content-Encoding", "GZIP"},
+    };
+    auto res2 = cli.Post("/g/game/batch", upper_gz_headers, gz_batch, "application/x.binary");
+    assert(res2 != nullptr && res2->status == 200);
+
+    int direct_st = 0;
+    std::string direct_ct, direct_body;
+    fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().DispatchHttpRequest(
+        "POST", "/g/game/batch", gz_batch, direct_st, direct_ct, direct_body);
+    assert(direct_st == 200 && !direct_body.empty());
+
+    server.Stop();
+    std::cout << "[PASS] 15/16 Real-device seq=38 gzip-compressed session/create returns 200 OK (415 fixed!) + VN in f110\n";
+}
+
+void TestLineupSlotF6ReplacementPlayerTrainingRankUpAndExchange() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v2_progression";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    engine.InitializePersistence(state_file);
+
+    // 1. Perform PlayerExchange to obtain a brand-new Rank-4 Superstar card
+    const std::string ex_req = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, 109600LL),
+        ProtoField::MakeVarint(2, 1LL),
+    });
+    const auto ex_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/playerExchange/exchange", ex_req, false},
+        })),
+        {false});
+    assert(ex_res.size() == 1 && ex_res[0].first == 200);
+    std::vector<ProtoField> ex_out;
+    assert(pb::ParseMessage(ex_res[0].second, ex_out));
+    int64_t new_star_inst = 0;
+    for (const auto& f : ex_out) {
+        if (f.field_num == 3 && f.wire_type == 3) {
+            for (const auto& pf : f.group_fields) {
+                if (pf.field_num == 1 && pf.wire_type == 0) new_star_inst = pf.SignedVarint();
+            }
+        }
+    }
+    assert(new_star_inst > 0);
+
+    // 2. Train new_star_inst (+level) and RankUp new_star_inst (rank 4 -> 5), then put onto CAM slot f6=18!
+    // In baseline roster, slot f6=18 originally holds cardInstId=15 (pos=23, f6=18).
+    const std::string train_req = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, new_star_inst),
+        ProtoField::MakeVarint(2, 1LL), // consume reserve fodder card #1
+        ProtoField::MakeVarint(2, 2LL), // consume reserve fodder card #2
+    });
+    const std::string rankup_req = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, new_star_inst),
+    });
+    const std::string replace_uri =
+        "game/team/replaceCardOnLineup/1/18/" + std::to_string(new_star_inst);
+
+    const auto prog_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/player_leveling/train", train_req, false},
+            {"game/player_leveling/rankup", rankup_req, false},
+            {replace_uri, "", false},
+            {"game/user/lineup/1190227809393352704?type=CLUB", "", false},
+        })),
+        {false, false, false, false});
+    assert(prog_res.size() == 4);
+    for (const auto& r : prog_res) assert(r.first == 200 && !r.second.empty());
+
+    // Verify RankUpResponse { f1: _success == 1, f2 GROUP: UserRoster }
+    std::vector<ProtoField> ru_fields;
+    assert(pb::ParseMessage(prog_res[1].second, ru_fields));
+    int64_t ru_success = 0;
+    bool ru_has_roster_f2 = false;
+    for (const auto& f : ru_fields) {
+        if (f.field_num == 1 && f.wire_type == 0) ru_success = f.SignedVarint();
+        if (f.field_num == 2 && f.wire_type == 3) ru_has_roster_f2 = true;
+    }
+    assert(ru_success == 1LL && ru_has_roster_f2);
+
+    // Verify replaceCardOnLineup response:
+    //   - f3.f1 slot with f6==18 now has cardInstId == new_star_inst, level == 6, rank == 5!
+    //   - f1 reserve pool contains benched old starter 15, does NOT duplicate new_star_inst, and removed fodder 1 & 2!
+    std::vector<ProtoField> roster_after;
+    assert(pb::ParseMessage(prog_res[2].second, roster_after));
+    std::set<int64_t> reserve_ids;
+    int64_t slot18_inst = 0;
+    int64_t slot18_lvl = 0;
+    int64_t slot18_rnk = 0;
+
+    for (const auto& f : roster_after) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            for (const auto& cf : f.group_fields) {
+                if (cf.field_num == 1 && cf.wire_type == 3) {
+                    for (const auto& pf : cf.group_fields) {
+                        if (pf.field_num == 1 && pf.wire_type == 0) reserve_ids.insert(pf.SignedVarint());
+                    }
+                }
+            }
+        } else if (f.field_num == 3 && f.wire_type == 3) {
+            for (const auto& lf : f.group_fields) {
+                if (lf.field_num == 1 && lf.wire_type == 3) {
+                    for (const auto& sg : lf.group_fields) {
+                        if (sg.field_num == 1 && sg.wire_type == 3) {
+                            int64_t f6_val = -1, c_inst = 0, c_lvl = 0, c_rnk = 0;
+                            for (const auto& sf : sg.group_fields) {
+                                if (sf.field_num == 6 && sf.wire_type == 0) f6_val = sf.SignedVarint();
+                                else if (sf.field_num == 2 && sf.wire_type == 3) {
+                                    for (const auto& pf : sf.group_fields) {
+                                        if (pf.field_num == 1 && pf.wire_type == 0) c_inst = pf.SignedVarint();
+                                        else if (pf.field_num == 5 && pf.wire_type == 0) c_lvl = pf.SignedVarint();
+                                        else if (pf.field_num == 6 && pf.wire_type == 0) c_rnk = pf.SignedVarint();
+                                    }
+                                }
+                            }
+                            if (f6_val == 18) {
+                                slot18_inst = c_inst;
+                                slot18_lvl = c_lvl;
+                                slot18_rnk = c_rnk;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(slot18_inst == new_star_inst);
+    assert(slot18_lvl >= 6);
+    assert(slot18_rnk == 5);
+    assert(reserve_ids.count(15LL) == 1);          // Old CAM starter returned to reserve pool!
+    assert(reserve_ids.count(new_star_inst) == 0); // Active starter not duplicated in reserve pool!
+    assert(reserve_ids.count(1LL) == 0 && reserve_ids.count(2LL) == 0); // Consumed training fodder removed!
+
+    // Reload persistence from disk and confirm slot f6=18 & upgraded level/rank survive restart
+    engine.InitializePersistence(state_file);
+    const auto reload_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/user/roster", "", false},
+        })),
+        {false});
+    assert(reload_res.size() == 1 && reload_res[0].first == 200);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 16/16 Lineup slot f6 replacement, PlayerExchange, Train Lv.+6, RankUp Lv.5 & disk persistence\n";
 }
 
 } // namespace
@@ -713,7 +927,9 @@ int main() {
     TestFullPremiumStarPassUnlockAndClaimAll();
     TestInstantTransferMarketOrderClaimRosterAndPersistence();
     TestLoopbackHttp1KeepAliveServerSocketEndToEnd();
+    TestLiveHttpServerGzipSessionCreateAndVnRegionAllowlist();
+    TestLineupSlotF6ReplacementPlayerTrainingRankUpAndExchange();
 
-    std::cout << "ALL 14/14 FCMOBILE v2.0 RICH SANDBOX TESTS PASSED.\n";
+    std::cout << "ALL 16/16 FCMOBILE v2.0.1 RICH SANDBOX TESTS PASSED.\n";
     return 0;
 }

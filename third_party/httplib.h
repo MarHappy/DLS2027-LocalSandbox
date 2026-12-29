@@ -4331,7 +4331,9 @@ bool prepare_content_receiver(T &x, int &status,
     std::string encoding = x.get_header_value("Content-Encoding");
     std::unique_ptr<decompressor> decompressor;
 
-    if (encoding == "gzip" || encoding == "deflate") {
+    if (case_ignore::equal(encoding, "gzip") ||
+        case_ignore::equal(encoding, "x-gzip") ||
+        case_ignore::equal(encoding, "deflate")) {
 #ifdef CPPHTTPLIB_ZLIB_SUPPORT
       decompressor = detail::make_unique<gzip_decompressor>();
 #else

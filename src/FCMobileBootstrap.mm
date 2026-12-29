@@ -105,6 +105,16 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
         if (self.request.HTTPBody.length > 0) {
             reqBody.assign(static_cast<const char*>(self.request.HTTPBody.bytes),
                            self.request.HTTPBody.length);
+        } else if (self.request.HTTPBodyStream != nil) {
+            NSInputStream* stream = self.request.HTTPBodyStream;
+            [stream open];
+            uint8_t buf[16384];
+            while ([stream hasBytesAvailable]) {
+                NSInteger n = [stream read:buf maxLength:sizeof(buf)];
+                if (n <= 0) break;
+                reqBody.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+            }
+            [stream close];
         }
 
         int statusCode = 200;
@@ -515,17 +525,18 @@ static void FCMobileSandboxConstructor() {
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades v1.0 config to v2.0 local_sandbox!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades v1.0 / v2.0.0 config to v2.0.1 local_sandbox!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.0") {
-                cfg.schema_version = "2.0.0";
+            if (cfg.schema_version != "2.0.1") {
+                cfg.schema_version = "2.0.1";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
+                cfg.log_all_requests = false;
                 cfg.SaveToFile(user_cfg_path);
             }
         } else {
