@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.2",
+  "schema_version": "2.0.3",
   "app_bundle_id": "com.ea.ios.fifamobile",
   "app_version": "28.0.01",
   "network_mode": "local_sandbox",
@@ -21,9 +21,7 @@
     "eafc.com",
     "fifamobile.com",
     "glu.com",
-    "glumobile.com",
-    "akamaized.net",
-    "cloudfront.net"
+    "glumobile.com"
   ],
   "skip_static_extensions": [
     ".png",

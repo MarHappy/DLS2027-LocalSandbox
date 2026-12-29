@@ -69,56 +69,45 @@ def is_forbidden_reverse_lock_key(key_name: str) -> bool:
     return False
 
 
-def extract_clean_protobuf_unlock_strings(buf: bytes, out_keys: set):
-    """Walks Protobuf wire format recursively so length-delimited strings never include trailing tag bytes."""
-    pos = 0
-    n = len(buf)
-    while pos < n:
-        try:
-            tag, pos = read_varint(buf, pos)
-        except Exception:
-            break
-        fn, wt = tag >> 3, tag & 7
-        if fn == 0:
-            break
+def serialize_pb_dom(fields) -> bytes:
+    def write_varint(out: bytearray, v: int):
+        v &= 0xFFFFFFFFFFFFFFFF
+        while v >= 0x80:
+            out.append((v & 0x7F) | 0x80)
+            v >>= 7
+        out.append(v & 0x7F)
+
+    out = bytearray()
+    for fn, wt, val in fields:
+        write_varint(out, (fn << 3) | (wt & 7))
         if wt == 0:
-            try:
-                _, pos = read_varint(buf, pos)
-            except Exception:
-                break
-        elif wt == 1:
-            if pos + 8 > n:
-                break
-            pos += 8
-        elif wt == 5:
-            if pos + 4 > n:
-                break
-            pos += 4
+            write_varint(out, val)
+        elif wt in (1, 5):
+            out.extend(val)
         elif wt == 2:
-            try:
-                ln, pos = read_varint(buf, pos)
-            except Exception:
-                break
-            if pos + ln > n:
-                break
-            chunk = buf[pos : pos + ln]
-            pos += ln
-            if 5 <= ln <= 96:
-                try:
-                    s = chunk.decode("ascii")
-                    if (
-                        (s.startswith("W_TUT_") or s.startswith("UNLOCK_") or s.startswith("KEY_S"))
-                        and all(("A" <= c <= "Z") or ("a" <= c <= "z") or ("0" <= c <= "9") or c == "_" for c in s)
-                        and not is_forbidden_reverse_lock_key(s)
-                    ):
-                        out_keys.add(s)
-                        continue
-                except Exception:
-                    pass
-        elif wt in (3, 4):
-            continue
-        else:
-            break
+            write_varint(out, len(val))
+            out.extend(val)
+        elif wt == 3:
+            out.extend(serialize_pb_dom(val))
+            write_varint(out, (fn << 3) | 4)
+    return bytes(out)
+
+
+def filter_ftue_from_tutorial_list(raw_tut_data: bytes) -> bytes:
+    """Keeps a valid non-empty TutorialList while stripping mandatory 'ftue' group tutorials."""
+    tdom, _ = parse_pb_dom(raw_tut_data)
+    kept = []
+    for fn, wt, val in tdom:
+        if fn == 1 and wt == 3:
+            grp_name = ""
+            for sfn, swt, sval in val:
+                if sfn == 5 and swt == 2 and isinstance(sval, (bytes, bytearray)):
+                    grp_name = sval.decode("utf-8", "replace").strip().lower()
+                    break
+            if "ftue" in grp_name:
+                continue
+        kept.append((fn, wt, val))
+    return serialize_pb_dom(kept)
 
 
 def parse_pb_dom(buf: bytes, pos: int = 0, end_fn: int = 0):
@@ -349,7 +338,17 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                     if rst != 200:
                         continue
                     dec = bytes((b * (245 if is_plain else 87)) & 0xFF for b in rf2)
-                    extract_clean_protobuf_unlock_strings(dec, unlock_keys)
+
+                    # Extract verified UnlockKey.f1 names ONLY from genuine game/unlockkey/getallkeys responses
+                    if u == "game/unlockkey/getallkeys":
+                        uk_dom, _ = parse_pb_dom(dec)
+                        for kfn, kwt, kval in uk_dom:
+                            if kfn == 1 and kwt == 3:
+                                for sfn, swt, sval in kval:
+                                    if sfn == 1 and swt == 2 and isinstance(sval, (bytes, bytearray)):
+                                        ks = sval.decode("utf-8", "replace").strip()
+                                        if ks and not is_forbidden_reverse_lock_key(ks):
+                                            unlock_keys.add(ks)
 
                     # Extract verified cardDefIds and market prices
                     if u == "game/trademarket/card/price/base":
@@ -386,22 +385,6 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                 else:
                     break
 
-    # Extract ALL 392 Tutorial._completedKey (f3) from game/tutorial/get_data (both exact-case & upper-case!)
-    if "game/tutorial/get_data" in rpc_templates:
-        tdom, _ = parse_pb_dom(rpc_templates["game/tutorial/get_data"])
-        for fn, wt, val in tdom:
-            if fn == 1 and wt == 3:
-                for sfn, swt, sval in val:
-                    if sfn == 3 and swt == 2 and sval:
-                        ck = sval.decode("utf-8", "replace").strip()
-                        if ck:
-                            k_exact = ck if ck.startswith("W_TUT_") else ("W_TUT_" + ck)
-                            k_upper = k_exact.upper()
-                            if not is_forbidden_reverse_lock_key(k_exact):
-                                unlock_keys.add(k_exact)
-                            if not is_forbidden_reverse_lock_key(k_upper):
-                                unlock_keys.add(k_upper)
-
     # Extract ALL positive CondType 10 keys from game/hubconfig/getUserHubConfig
     if "game/hubconfig/getUserHubConfig" in rpc_templates:
         hdom, _ = parse_pb_dom(rpc_templates["game/hubconfig/getUserHubConfig"])
@@ -418,19 +401,22 @@ def build_baseline(zip_path: str, out_path: str) -> None:
     # Final safety sweep: guarantee zero reverse *_LOCK keys
     unlock_keys = {k for k in unlock_keys if not is_forbidden_reverse_lock_key(k)}
 
-    # Patch both HTTP /g/game/system/settings and batch RPC game/system/settings so batch_checksum_enabled is "false"
+    # Patch both HTTP /g/game/system/settings and batch RPC game/system/settings so batch_checksum_enabled & batch_retry_enabled are "false"
     target_seq = b"\x0b\n\x16batch_checksum_enabled\x12\x04true\x0c"
     repl_seq   = b"\x0b\n\x16batch_checksum_enabled\x12\x05false\x0c"
+    retry_true = b"\x0b\n\x13batch_retry_enabled\x12\x04true\x0c"
+    retry_fals = b"\x0b\n\x13batch_retry_enabled\x12\x05false\x0c"
     if "/g/game/system/settings" in http_templates:
         s_raw = http_templates["/g/game/system/settings"]
         assert target_seq in s_raw, "Expected batch_checksum_enabled=true in HTTP /g/game/system/settings!"
-        http_templates["/g/game/system/settings"] = s_raw.replace(target_seq, repl_seq)
+        http_templates["/g/game/system/settings"] = s_raw.replace(target_seq, repl_seq).replace(retry_true, retry_fals)
     for rk in list(rpc_templates.keys()):
-        if "system/settings" in rk and target_seq in rpc_templates[rk]:
-            rpc_templates[rk] = rpc_templates[rk].replace(target_seq, repl_seq)
+        if "system/settings" in rk:
+            rpc_templates[rk] = rpc_templates[rk].replace(target_seq, repl_seq).replace(retry_true, retry_fals)
 
-    # Replace oversized 678KB tutorial/get_data in baseline with empty bytes (0 forced tutorial scripts!)
-    rpc_templates["game/tutorial/get_data"] = b""
+    # Keep a valid non-empty TutorialList in game/tutorial/get_data with only mandatory 'ftue' items filtered out!
+    if "game/tutorial/get_data" in rpc_templates and len(rpc_templates["game/tutorial/get_data"]) > 0:
+        rpc_templates["game/tutorial/get_data"] = filter_ftue_from_tutorial_list(rpc_templates["game/tutorial/get_data"])
 
     # Assemble binary entries
     entries = []

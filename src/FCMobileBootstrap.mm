@@ -72,9 +72,18 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
     }
 
     NSString* host = (url.host ?: @"").lowercaseString;
+    // Never proxy Akamai / CloudFront CDN asset bundles through NSURLProtocol (prevents RAM buffering & download stalls)
+    if ([host hasSuffix:@"akamaized.net"] || [host hasSuffix:@"akamaihd.net"] || [host hasSuffix:@"cloudfront.net"]) {
+        return NO;
+    }
+
     const auto cfg = fcmobile::CaptureStorageEngine::Instance().GetConfig();
     if (cfg.ShouldInterceptForLocalSandbox(host.UTF8String)) {
         return YES;
+    }
+    // In normal local_sandbox play (log_all_requests == false), pass 100% of non-intercepted traffic natively!
+    if (cfg.IsLocalSandboxMode() && !cfg.log_all_requests) {
+        return NO;
     }
     for (const auto& dom : cfg.capture_domains) {
         NSString* nsDom = [NSString stringWithUTF8String:dom.c_str()].lowercaseString;
@@ -447,18 +456,20 @@ OSStatus Hook_SSLClose(SSLContextRef ctx) {
     return fn ? fn(ctx) : errSecSuccess;
 }
 
-void InstallSecureTransportAndNSURLHooks() {
-    std::vector<sandbox::hook::RebindEntry> entries = {
-        {"SSLSetPeerDomainName", reinterpret_cast<void*>(&Hook_SSLSetPeerDomainName),
-         reinterpret_cast<void**>(&g_orig_SSLSetPeerDomainName)},
-        {"SSLWrite", reinterpret_cast<void*>(&Hook_SSLWrite),
-         reinterpret_cast<void**>(&g_orig_SSLWrite)},
-        {"SSLRead", reinterpret_cast<void*>(&Hook_SSLRead),
-         reinterpret_cast<void**>(&g_orig_SSLRead)},
-        {"SSLClose", reinterpret_cast<void*>(&Hook_SSLClose),
-         reinterpret_cast<void**>(&g_orig_SSLClose)},
-    };
-    sandbox::hook::InstallRebindings(entries);
+void InstallSecureTransportAndNSURLHooks(const fcmobile::RuntimeConfig& cfg) {
+    if (!cfg.IsLocalSandboxMode() || cfg.log_all_requests) {
+        std::vector<sandbox::hook::RebindEntry> entries = {
+            {"SSLSetPeerDomainName", reinterpret_cast<void*>(&Hook_SSLSetPeerDomainName),
+             reinterpret_cast<void**>(&g_orig_SSLSetPeerDomainName)},
+            {"SSLWrite", reinterpret_cast<void*>(&Hook_SSLWrite),
+             reinterpret_cast<void**>(&g_orig_SSLWrite)},
+            {"SSLRead", reinterpret_cast<void*>(&Hook_SSLRead),
+             reinterpret_cast<void**>(&g_orig_SSLRead)},
+            {"SSLClose", reinterpret_cast<void*>(&Hook_SSLClose),
+             reinterpret_cast<void**>(&g_orig_SSLClose)},
+        };
+        sandbox::hook::InstallRebindings(entries);
+    }
 
     [NSURLProtocol registerClass:[FCMobileCaptureURLProtocol class]];
 
@@ -484,7 +495,7 @@ void InstallSecureTransportAndNSURLHooks() {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "SecureTransport + NSURLSession v2.0 router active");
+        "Network", "NSURLSession v2.0.3 sandbox router active (CDN direct passthrough)");
 }
 
 // ============================================================================
@@ -525,18 +536,19 @@ static void FCMobileSandboxConstructor() {
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.2 local_sandbox!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.3 local_sandbox!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.2") {
-                cfg.schema_version = "2.0.2";
+            if (cfg.schema_version != "2.0.3") {
+                cfg.schema_version = "2.0.3";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
                 cfg.log_all_requests = false;
+                cfg.capture_domains = {"ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com"};
                 cfg.SaveToFile(user_cfg_path);
             }
         } else {
@@ -544,7 +556,25 @@ static void FCMobileSandboxConstructor() {
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
                 cfg = fcmobile::RuntimeConfig::LoadFromFile(bundledCfg.UTF8String);
             }
+            cfg.schema_version = "2.0.3";
             cfg.SaveToFile(user_cfg_path);
+        }
+
+        // Purge any stale rpc_durable_outbox_*.db files left by force-closed sessions so warm boot never stalls
+        try {
+            std::error_code ec;
+            for (NSString* searchRoot in @[ docRoot, [NSHomeDirectory() stringByAppendingPathComponent:@"Library"] ]) {
+                if (!searchRoot.length) continue;
+                const std::filesystem::path rootP(searchRoot.UTF8String);
+                if (!std::filesystem::exists(rootP, ec)) continue;
+                for (const auto& entry : std::filesystem::directory_iterator(rootP, ec)) {
+                    const std::string fname = entry.path().filename().string();
+                    if (fname.rfind("rpc_durable_outbox", 0) == 0) {
+                        std::filesystem::remove_all(entry.path(), ec);
+                    }
+                }
+            }
+        } catch (...) {
         }
 
         fcmobile::CaptureStorageEngine::Instance().Initialize(sandbox_root_cpp, cfg);
@@ -567,32 +597,35 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "sandbox_state.json").string();
         sbx_engine.InitializePersistence(state_json_path);
 
-        const int local_port = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Start();
         fcmobile::BootTraceLogger::Instance().Log(
             "Sandbox",
-            std::string("RichSandboxEngine v2.0 ready (baseline=") +
+            std::string("RichSandboxEngine v2.0.3 ready (baseline=") +
                 (loaded_bl ? "OK" : "FALLBACK") +
-                ", loopback=127.0.0.1:" + std::to_string(local_port) +
                 ", mode=" + cfg.network_mode + ")");
 
-        // 3. Stage 1: Early C/Mach-O hooks safe during dyld constructor time
+        // 3. Stage 1: Early C/Mach-O hooks safe during dyld constructor time (NO thread pool spawn under dyld lock!)
         fcmobile::compat::InstallEarlyKeychainCompatHooks();
         BindDirtySdkControlBlock(cfg);
-        InstallSecureTransportAndNSURLHooks();
+        InstallSecureTransportAndNSURLHooks(cfg);
 
-        // 4. Stage 2: Post-main UIKit, Swift AgeRange, 120FPS/Ultra, AdBlock, and Vietnamese 3-finger console
+        // 4. Stage 2: Post-main loopback server startup, UIKit, Swift AgeRange, 120FPS/Ultra, AdBlock & Vietnamese console
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification* _Nonnull note) {
+                        (void)note;
+                        const int port = fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Start();
                         fcmobile::BootTraceLogger::Instance().Log(
-                            "UIKit", "UIApplicationDidFinishLaunchingNotification -> arming Stage-2 hooks");
+                            "UIKit",
+                            "UIApplicationDidFinishLaunchingNotification -> loopback=127.0.0.1:" +
+                                std::to_string(port) + ", arming Stage-2 hooks");
                         fcmobile::compat::InstallRuntimeObjCAndSwiftHooks();
                         fcmobile::ui::InstallOverlayGestureSystem();
                     }];
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            fcmobile::sandbox::FCMobileLoopbackHttpServer::Instance().Start();
             fcmobile::compat::InstallRuntimeObjCAndSwiftHooks();
             fcmobile::ui::InstallOverlayGestureSystem();
         });

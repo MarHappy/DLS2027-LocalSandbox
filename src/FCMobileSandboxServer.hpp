@@ -46,14 +46,18 @@ constexpr int64_t kRichTokenCap        = 9999999LL;
 constexpr int64_t kMaxAccountLevel     = 60LL;
 constexpr int64_t kDefaultUserId       = 1190227809393352704LL;
 
-// Verified FC Mobile GenericCurrency IDs
+// Verified FC Mobile GenericCurrency IDs (Java String.hashCode of currency name)
 constexpr int64_t kCurrencyCoin        = 2074257LL;      // COIN (Xu)
 constexpr int64_t kCurrencyCashGems    = 2061107LL;      // CASH (Gems / Đá Quý)
 constexpr int64_t kCurrencyFifaVoucher = -1689191408LL;  // FIFAVOUCHER (FC Points)
 constexpr int64_t kCurrencyRankToken   = -2125520411LL;  // Rank-Up / Event Token
 constexpr int64_t kCurrencyTransferTok = 39574129LL;     // Training Transfer Token
 constexpr int64_t kCurrencyGachaToken  = -1754040991LL;  // Box / Star Token
-constexpr int64_t kCurrencyUserLevel   = -1179361713LL;  // User Account Level Currency Group
+constexpr int64_t kCurrencyXp          = 2808LL;         // XP ("XP".hashCode == 2808)
+constexpr int64_t kCurrencyStamina     = -1179361713LL;  // STAMINA ("STAMINA".hashCode == -1179361713)
+
+// Capture baseline epoch (Dec 29, 2026) used to keep active WW27/WS27 event tiles alive without resurrecting expired 2024-2026 tiles
+constexpr int64_t kCaptureBaselineEpochSec = 1798530000LL;
 
 // ============================================================================
 // 1. Lossless Google Protobuf Wire-Format DOM (Supports Groups WT=3 / WT=4)
@@ -457,6 +461,8 @@ public:
         template_roster_ids_.clear();
         template_starter_ids_.clear();
         template_starter_slots_.clear();
+        unlocked_keys_.clear();
+        baseline_unlock_keys_.clear();
 
         for (uint32_t i = 0; i < entry_count; ++i) {
             if (pos + 9 > raw.size()) return false;
@@ -490,6 +496,7 @@ public:
             } else if (kind == 4) {
                 if (!key.empty() && !IsForbiddenReverseLockKey(key)) {
                     unlocked_keys_.insert(key);
+                    baseline_unlock_keys_.insert(key);
                 }
             }
         }
@@ -721,15 +728,25 @@ private:
     }
 
     static std::string StripBatchChecksumTrueFlag(std::string raw) {
-        static const std::string kTrueSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
-        static const std::string kFalseSeq("\x0b\n\x16" "batch_checksum_enabled\x12\x05" "false\x0c", 32);
-        size_t pos = 0;
-        while ((pos = raw.find(kTrueSeq, pos)) != std::string::npos) {
-            raw.replace(pos, kTrueSeq.size(), kFalseSeq);
-            pos += kFalseSeq.size();
-        }
+        auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
+            size_t pos = 0;
+            while ((pos = s.find(from, pos)) != std::string::npos) {
+                s.replace(pos, from.size(), to);
+                pos += to.size();
+            }
+        };
+        static const std::string kChecksumTrue("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
+        static const std::string kChecksumFalse("\x0b\n\x16" "batch_checksum_enabled\x12\x05" "false\x0c", 32);
+        static const std::string kRetryTrue("\x0b\n\x13" "batch_retry_enabled\x12\x04true\x0c", 28);
+        static const std::string kRetryFalse("\x0b\n\x13" "batch_retry_enabled\x12\x05" "false\x0c", 29);
+        static const std::string kDurableTrue("\x0b\n\x1a" "durable_rpc_outbox_enabled\x12\x04true\x0c", 35);
+        static const std::string kDurableFalse("\x0b\n\x1a" "durable_rpc_outbox_enabled\x12\x05" "false\x0c", 36);
+        replace_all(raw, kChecksumTrue, kChecksumFalse);
+        replace_all(raw, kRetryTrue, kRetryFalse);
+        replace_all(raw, kDurableTrue, kDurableFalse);
+
         if (!raw.empty()) {
-            // Ensure all HubConfig CondType 92 feature switches are explicitly enabled
+            // Ensure all HubConfig CondType 92 feature switches & native TutorialService disableTutorials switch are enabled
             static const char* const kRequiredTrueFlags[] = {
                 "team_badge_enabled",
                 "mmpvp_division_rival",
@@ -740,6 +757,13 @@ private:
                 "objectives_enabled",
                 "rtpvp_division_rival",
                 "sas_division_rival",
+                "user_rename_enabled",
+                "disableTutorials",
+            };
+            static const char* const kRequiredFalseFlags[] = {
+                "batch_checksum_enabled",
+                "batch_retry_enabled",
+                "durable_rpc_outbox_enabled",
             };
             std::vector<ProtoField> extra;
             for (const char* flag_name : kRequiredTrueFlags) {
@@ -747,6 +771,14 @@ private:
                     extra.push_back(ProtoField::MakeGroup(1, {
                         ProtoField::MakeString(1, flag_name),
                         ProtoField::MakeString(2, "true"),
+                    }));
+                }
+            }
+            for (const char* flag_name : kRequiredFalseFlags) {
+                if (raw.find(flag_name) == std::string::npos) {
+                    extra.push_back(ProtoField::MakeGroup(1, {
+                        ProtoField::MakeString(1, flag_name),
+                        ProtoField::MakeString(2, "false"),
                     }));
                 }
             }
@@ -809,15 +841,32 @@ private:
         if (path == "game/system/session/create") {
             return BuildSessionCreateResponseLocked(full_uri, path);
         }
+        if (path == "game/system/session/setpushnoteid" ||
+            path.rfind("game/system/pushToken/", 0) == 0 ||
+            path == "game/versionupdate/complete") {
+            return {};
+        }
         if (path.rfind("game/user/getUserFromNucleusPersonaId/", 0) == 0) {
             return {};
         }
 
-        // 4. User Profile Load & Customization (Level 60 + 999,999,999 Coins / Gems / FC Points)
+        // 4. User Profile Load, UserProfile2View (user/load/list, DivisionRivals, MatchHistory) & Customization
         if (path == "game/user/load") {
             return BuildRichUserLoadLocked();
         }
-        if (path == "game/user/name/set") {
+        if (path == "game/user/load/list") {
+            return HandleUserLoadListLocked(query);
+        }
+        if (path == "game/divisionrivalmode/getInfo") {
+            return HandleDivisionRivalGetInfoLocked(query);
+        }
+        if (path.rfind("game/sas/match/getHistory/", 0) == 0 ||
+            path.rfind("game/rtpvp/match/getHistory/", 0) == 0 ||
+            path.rfind("game/managerpvp/match/getHistory/", 0) == 0 ||
+            path.rfind("game/match/history", 0) == 0) {
+            return HandleProfileMatchHistoryLocked(path);
+        }
+        if (path == "game/user/name/set" || path == "game/user/name/rename") {
             for (const auto& f : pb::ParseRequestPayload(plain_req)) {
                 if (f.wire_type == 2 && !f.bytes_val.empty() && util::IsValidPrintableUtf8(f.bytes_val)) {
                     club_name_ = f.bytes_val;
@@ -826,6 +875,15 @@ private:
                 }
             }
             QueueUserSnapshotNotificationLocked();
+            return {};
+        }
+        if (path == "game/user/age/set" ||
+            path == "game/user/adultVerified/set" ||
+            path == "game/user/getLimitToken" ||
+            path == "game/user/logout" ||
+            path == "game/user/search" ||
+            path == "game/user/screen-share" ||
+            path == "game/store/limited_offers") {
             return {};
         }
         if (path == "game/user/team/set") {
@@ -889,8 +947,18 @@ private:
                 ProtoField::MakeVarint(7, kDefaultUserId),
             });
         }
-        if (path == "game/tutorial/get_data" ||
-            path.rfind("game/tutorial/complete", 0) == 0 ||
+        if (path == "game/tutorial/get_data") {
+            const std::string tpl = FindTemplateLocked(full_uri, path);
+            if (!tpl.empty()) return tpl;
+            return pb::SerializeMessage({
+                ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, 999999LL),
+                    ProtoField::MakeString(3, "W_TUT_SANDBOX_NOOP"),
+                    ProtoField::MakeString(5, "helpcenter"),
+                }),
+            });
+        }
+        if (path.rfind("game/tutorial/complete", 0) == 0 ||
             path.rfind("game/tutorial/step", 0) == 0) {
             return {};
         }
@@ -1085,8 +1153,18 @@ private:
     }
 
     // ------------------------------------------------------------------------
-    // Template & Pattern Lookup
+    // Template & Safe Numeric-ID Parameterized Lookup (Zero Cross-Method Collisions!)
     // ------------------------------------------------------------------------
+    static bool IsSignedNumericIdSegment(const std::string& seg) {
+        if (seg.empty()) return false;
+        size_t i = (seg[0] == '-') ? 1 : 0;
+        if (i >= seg.size()) return false;
+        for (; i < seg.size(); ++i) {
+            if (seg[i] < '0' || seg[i] > '9') return false;
+        }
+        return true;
+    }
+
     std::string FindTemplateLocked(const std::string& full_uri, const std::string& path_only) const {
         auto it = rpc_templates_.find(full_uri);
         if (it != rpc_templates_.end()) return it->second;
@@ -1094,14 +1172,44 @@ private:
         it = rpc_templates_.find(path_only);
         if (it != rpc_templates_.end()) return it->second;
 
-        // Prefix match for parameterized routes: deterministically select the richest captured template
+        // Explicit safe parameterized routes with string or multi-segment IDs
+        static const char* const kSafeStringParamPrefixes[] = {
+            "game/cumulativeEvents/getData/",
+            "game/objectives/get/",
+        };
+        for (const char* sp : kSafeStringParamPrefixes) {
+            if (path_only.rfind(sp, 0) == 0) {
+                for (const auto& kv : rpc_templates_) {
+                    if (kv.first.rfind(sp, 0) == 0) return kv.second;
+                }
+            }
+        }
+        if (path_only.rfind("game/campaign/", 0) == 0 &&
+            path_only.find("/chapter/") != std::string::npos &&
+            path_only.size() > 8 &&
+            path_only.compare(path_only.size() - 8, 8, "/getMega") == 0) {
+            auto ch_it = rpc_templates_.find("game/campaign/1482622710/chapter/-630425033/getMega");
+            if (ch_it != rpc_templates_.end()) return ch_it->second;
+        }
+
+        // Safe parameterized ID match ONLY when the trailing path segment is a numeric ID
+        // (e.g. game/cupmode/getInfoPreview/908, game/campaign/getMegaForCampaign/1482622710).
+        // Never matches across distinct RPC method names like game/store/limited_offers or game/user/getLimitToken!
         const size_t last_slash = path_only.rfind('/');
         if (last_slash != std::string::npos && last_slash > 5) {
-            const std::string parent_prefix = path_only.substr(0, last_slash + 1);
-            const std::string* best_tpl = nullptr;
-            std::string best_key;
-            for (const auto& kv : rpc_templates_) {
-                if (kv.first.rfind(parent_prefix, 0) == 0) {
+            const std::string trailing_seg = path_only.substr(last_slash + 1);
+            if (IsSignedNumericIdSegment(trailing_seg)) {
+                const std::string parent_prefix = path_only.substr(0, last_slash + 1);
+                const std::string* best_tpl = nullptr;
+                std::string best_key;
+                for (const auto& kv : rpc_templates_) {
+                    if (kv.first.rfind(parent_prefix, 0) != 0) continue;
+                    std::string rem = kv.first.substr(parent_prefix.size());
+                    const size_t q = rem.find('?');
+                    if (q != std::string::npos) rem.resize(q);
+                    if (rem.find('/') != std::string::npos) continue;
+                    if (!IsSignedNumericIdSegment(rem)) continue;
+
                     if (best_tpl == nullptr ||
                         kv.second.size() > best_tpl->size() ||
                         (kv.second.size() == best_tpl->size() && kv.first < best_key)) {
@@ -1109,8 +1217,8 @@ private:
                         best_key = kv.first;
                     }
                 }
+                if (best_tpl != nullptr) return *best_tpl;
             }
-            if (best_tpl != nullptr) return *best_tpl;
         }
         return {};
     }
@@ -1122,25 +1230,28 @@ private:
 
         for (auto& f : top) {
             if (f.field_num == 1 && f.wire_type == 3) {
-                // Extend tile end timestamp (f3) if expiring before 2030 so active event tiles never vanish
+                // Extend tile end timestamp (f3) ONLY on tiles that were active at capture time (>= Dec 29, 2026)!
+                // Do NOT resurrect the 151 expired 2024-2026 legacy tiles whose CDN logos no longer exist!
                 for (auto& tf : f.group_fields) {
                     if (tf.field_num == 3 && tf.wire_type == 0 &&
-                        tf.SignedVarint() > 1700000000LL && tf.SignedVarint() < 1924991999LL) {
+                        tf.SignedVarint() >= kCaptureBaselineEpochSec &&
+                        tf.SignedVarint() < 1924991999LL) {
                         tf.varint_val = static_cast<uint64_t>(1924991999LL);
                     }
                 }
-                // Strip all positive lock conditions (CondType 1 device lock, CondType 10 unlockkey lock, CondType 92 killswitch)
-                // while preserving negated (f14 == 1) hide conditions
+                // Keep event & feature filter conditions (CondType 10/52/92) intact so active WW27/WS27 event logos render 100%!
+                // Only strip positive CondType 1 (low-spec device RTPVP lock) conditions.
                 f.group_fields.erase(
                     std::remove_if(f.group_fields.begin(), f.group_fields.end(),
                                    [](const ProtoField& tf) {
                                        if (tf.field_num != 9 || tf.wire_type != 3) return false;
+                                       int64_t ctype = -1;
+                                       int64_t neg = 0;
                                        for (const auto& cf : tf.group_fields) {
-                                           if (cf.field_num == 14 && cf.wire_type == 0 && cf.SignedVarint() == 1) {
-                                               return false; // Keep negate==1 banner hide condition
-                                           }
+                                           if (cf.field_num == 1 && cf.wire_type == 0) ctype = cf.SignedVarint();
+                                           else if (cf.field_num == 14 && cf.wire_type == 0) neg = cf.SignedVarint();
                                        }
-                                       return true; // Remove lock condition -> 100% unlocked on Main Hub!
+                                       return (ctype == 1LL && neg != 1LL);
                                    }),
                     f.group_fields.end());
             }
@@ -1155,13 +1266,14 @@ private:
 
         for (auto& f : top) {
             if (f.field_num == 1 && f.wire_type == 3) {
-                pb::UpsertVarint(f.group_fields, 7, 1LL); // _isUnlocked = true (unlocks ChallengeMode, ScoutingCamp, etc.)
+                pb::UpsertVarint(f.group_fields, 7, 1LL); // _isUnlocked = true (unlocks ChallengeMode, AuthenticMode, etc.)
                 pb::RemoveField(f.group_fields, 9);       // Clear locked reason text
                 for (auto& cf : f.group_fields) {
                     if (cf.field_num == 10 && cf.wire_type == 3) {
                         for (auto& tf : cf.group_fields) {
                             if (tf.field_num == 3 && tf.wire_type == 0 &&
-                                tf.SignedVarint() > 1700000000LL && tf.SignedVarint() < 1924991999LL) {
+                                tf.SignedVarint() >= kCaptureBaselineEpochSec &&
+                                tf.SignedVarint() < 1924991999LL) {
                                 tf.varint_val = static_cast<uint64_t>(1924991999LL);
                             }
                         }
@@ -1173,19 +1285,36 @@ private:
     }
 
     // ------------------------------------------------------------------------
-    // Wealthy User Profile & Currencies
+    // Wealthy User Profile, Account Profile (UserProfile2View) & Currencies
     // ------------------------------------------------------------------------
-    void PatchUserFieldsLocked(std::vector<ProtoField>& user_fields) const {
-        pb::UpsertVarint(user_fields, 1, kDefaultUserId);
-        pb::UpsertString(user_fields, 10, club_name_.empty() ? "TranTrong FC" : club_name_);
-        pb::UpsertVarint(user_fields, 20, team_id_);        // Real Club Crest (243 Real Madrid instead of FTUE placeholder 113296!)
-        pb::UpsertVarint(user_fields, 50, coins_);          // COIN
-        pb::UpsertVarint(user_fields, 51, gems_);           // CASH (Gems)
-        pb::UpsertVarint(user_fields, 55, 100000LL);        // levelMaxXp
-        pb::UpsertVarint(user_fields, 56, account_level_);  // Account Level 60
-        pb::UpsertVarint(user_fields, 57, 88888LL);         // currentXp
-        pb::UpsertVarint(user_fields, 60, 4LL);             // Post-FTUE account stage
-        pb::UpsertVarint(user_fields, 299, 5LL);            // 5 lineup tactic slots unlocked
+    void PatchUserFieldsLocked(std::vector<ProtoField>& user_fields, int64_t target_uid = kDefaultUserId) const {
+        const std::string own_name = club_name_.empty() ? "TranTrong FC" : club_name_;
+        const std::string eff_name = (target_uid == kDefaultUserId)
+            ? own_name
+            : ("FC Rival " + std::to_string(std::abs(target_uid) % 10000LL));
+
+        pb::UpsertVarint(user_fields, 1, target_uid);
+        pb::UpsertString(user_fields, 10, eff_name);
+        pb::UpsertVarint(user_fields, 20, team_id_);        // _teamId (243 Real Madrid instead of FTUE 113296)
+        pb::UpsertVarint(user_fields, 50, coins_);          // _coins
+        pb::UpsertVarint(user_fields, 51, gems_);           // _cash (Gems)
+        pb::UpsertVarint(user_fields, 52, 100LL);           // _stamina
+        pb::UpsertVarint(user_fields, 53, 100LL);           // _staminaCap
+        pb::UpsertVarint(user_fields, 55, 600LL);           // _staminaRefillTime (seconds, exact Cppia User.f55)
+        pb::UpsertVarint(user_fields, 56, 1LL);             // _staminaRefillAmount (exact Cppia User.f56)
+        pb::UpsertVarint(user_fields, 57, 88888LL);         // _xp
+        pb::UpsertVarint(user_fields, 60, account_level_);  // _level = 60 (exact Cppia User.f60!)
+        pb::UpsertVarint(user_fields, 88, 10LL);            // _customerVIPLevel = 10
+        pb::UpsertVarint(user_fields, 112, 10LL);           // _vipLevel = 10
+        pb::UpsertVarint(user_fields, 118, 0LL);            // _doNotShowProfile = false
+        pb::UpsertVarint(user_fields, 121, 1LL);            // _allowedInRTPVP = true
+        pb::UpsertVarint(user_fields, 126, 1LL);            // _mtxAllowed = true
+        pb::UpsertVarint(user_fields, 136, 1LL);            // _adultVerified = true
+        pb::UpsertString(user_fields, 280, "US");           // _countryCode
+        pb::UpsertVarint(user_fields, 294, 1LL);            // _vipVisible = true
+        pb::UpsertString(user_fields, 298, "US");           // _loginGeoIpCountryCode
+        pb::UpsertVarint(user_fields, 299, 5LL);            // _lineupTacticSlotCount = 5
+        pb::UpsertVarint(user_fields, 1000, 209LL);         // Completeness bitmask so User.hasAllFields() == true!
 
         // Ensure User.f7 region is "US", f25 kits use selected team_id_, and f91 store offer chain locks are cleared
         for (auto& f : user_fields) {
@@ -1200,7 +1329,7 @@ private:
             }
         }
 
-        // Rebuild User.f59 GenericCurrency groups cleanly with capped rich balances + synced Level 60 currency group
+        // Rebuild User.f59 GenericCurrency groups cleanly while keeping template Stamina (-1179361713) drip group intact!
         const std::vector<std::pair<int64_t, int64_t>> rich_currencies = {
             {kCurrencyFifaVoucher, fc_points_},
             {kCurrencyCashGems,    gems_},
@@ -1208,12 +1337,14 @@ private:
             {kCurrencyRankToken,   kRichTokenCap},
             {kCurrencyTransferTok, kRichTokenCap},
             {kCurrencyGachaToken,  kRichTokenCap},
+            {kCurrencyXp,          88888LL},
         };
 
-        std::set<int64_t> overridden_ids = {kCurrencyUserLevel};
+        std::set<int64_t> overridden_ids;
         for (const auto& kv : rich_currencies) overridden_ids.insert(kv.first);
 
         std::vector<ProtoField> kept_other_currencies;
+        bool has_stamina_currency = false;
         for (const auto& f : user_fields) {
             if (f.field_num == 59 && f.wire_type == 3) {
                 int64_t cid = 0;
@@ -1221,6 +1352,7 @@ private:
                     if (sub.field_num == 1 && sub.wire_type == 0) cid = sub.SignedVarint();
                 }
                 if (cid != 0 && overridden_ids.count(cid) == 0) {
+                    if (cid == kCurrencyStamina) has_stamina_currency = true;
                     kept_other_currencies.push_back(f);
                 }
             }
@@ -1233,28 +1365,117 @@ private:
                 ProtoField::MakeVarint(2, amt),
             }));
         }
-        user_fields.push_back(ProtoField::MakeGroup(59, {
-            ProtoField::MakeVarint(1, kCurrencyUserLevel),
-            ProtoField::MakeVarint(2, account_level_),
-            ProtoField::MakeGroup(3, {
-                ProtoField::MakeVarint(1, account_level_),
-                ProtoField::MakeVarint(2, 100000LL),
-                ProtoField::MakeVarint(3, 1LL),
-            }),
-        }));
+        if (!has_stamina_currency) {
+            user_fields.push_back(ProtoField::MakeGroup(59, {
+                ProtoField::MakeVarint(1, kCurrencyStamina),
+                ProtoField::MakeVarint(2, 100LL),
+                ProtoField::MakeGroup(3, {
+                    ProtoField::MakeVarint(1, 100LL),
+                    ProtoField::MakeVarint(2, 600LL),
+                    ProtoField::MakeVarint(3, 1LL),
+                    ProtoField::MakeVarint(4, static_cast<int64_t>(NowEpochMs() / 1000ULL)),
+                }),
+            }));
+        }
         for (auto& other : kept_other_currencies) {
             user_fields.push_back(std::move(other));
         }
     }
 
-    std::string BuildRichUserLoadLocked() const {
+    std::vector<ProtoField> BuildRichUserFieldsForUidLocked(int64_t target_uid = kDefaultUserId) const {
         std::vector<ProtoField> fields;
         const std::string tpl = FindTemplateLocked("game/user/load", "game/user/load");
         if (!tpl.empty()) {
             pb::ParseMessage(tpl, fields);
         }
-        PatchUserFieldsLocked(fields);
-        return pb::SerializeMessage(fields);
+        PatchUserFieldsLocked(fields, target_uid);
+        return fields;
+    }
+
+    std::string BuildRichUserLoadLocked() const {
+        return pb::SerializeMessage(BuildRichUserFieldsForUidLocked(kDefaultUserId));
+    }
+
+    std::string HandleUserLoadListLocked(const std::string& query) const {
+        // LoadUsers.hx -> game/user/load/list?uid=<id1>&uid=<id2> expecting UserList { repeated f1 GROUP: User, f2: _uid }
+        std::vector<int64_t> requested_uids;
+        std::set<int64_t> seen;
+        size_t pos = 0;
+        while (pos < query.size()) {
+            size_t amp = query.find('&', pos);
+            if (amp == std::string::npos) amp = query.size();
+            const std::string pair = query.substr(pos, amp - pos);
+            const size_t eq = pair.find('=');
+            if (eq != std::string::npos) {
+                const std::string k = pair.substr(0, eq);
+                if (k == "uid" || k == "uids") {
+                    const std::string vals = pair.substr(eq + 1);
+                    size_t cpos = 0;
+                    while (cpos <= vals.size()) {
+                        size_t comma = vals.find(',', cpos);
+                        if (comma == std::string::npos) comma = vals.size();
+                        const std::string tok = vals.substr(cpos, comma - cpos);
+                        if (!tok.empty()) {
+                            try {
+                                const int64_t u = std::stoll(tok);
+                                if (u != 0 && seen.insert(u).second) requested_uids.push_back(u);
+                            } catch (...) {
+                            }
+                        }
+                        if (comma == vals.size()) break;
+                        cpos = comma + 1;
+                    }
+                }
+            }
+            if (amp == query.size()) break;
+            pos = amp + 1;
+        }
+        if (requested_uids.empty()) {
+            requested_uids.push_back(kDefaultUserId);
+        }
+
+        std::vector<ProtoField> user_list_fields;
+        user_list_fields.reserve(requested_uids.size() + 1);
+        for (int64_t uid : requested_uids) {
+            user_list_fields.push_back(ProtoField::MakeGroup(1, BuildRichUserFieldsForUidLocked(uid)));
+        }
+        user_list_fields.push_back(ProtoField::MakeVarint(2, kDefaultUserId));
+        return pb::SerializeMessage(user_list_fields);
+    }
+
+    std::string HandleDivisionRivalGetInfoLocked(const std::string& query) const {
+        int64_t req_uid = kDefaultUserId;
+        const size_t upos = query.find("uid=");
+        if (upos != std::string::npos) {
+            try {
+                const int64_t parsed = std::stoll(query.substr(upos + 4));
+                if (parsed != 0) req_uid = parsed;
+            } catch (...) {
+            }
+        }
+        const std::string tpl = FindTemplateLocked("game/divisionrivalmode/getInfo", "game/divisionrivalmode/getInfo");
+        std::vector<ProtoField> fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, fields)) {
+            pb::UpsertVarint(fields, 1, req_uid);
+            return pb::SerializeMessage(fields);
+        }
+        return pb::SerializeMessage({ProtoField::MakeVarint(1, req_uid)});
+    }
+
+    std::string HandleProfileMatchHistoryLocked(const std::string& path) const {
+        int64_t req_uid = kDefaultUserId;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            const std::string tail = path.substr(sl + 1);
+            if (IsSignedNumericIdSegment(tail)) {
+                try {
+                    req_uid = std::stoll(tail);
+                } catch (...) {
+                }
+            }
+        }
+        // MatchHistory# (sid=19367): { repeated f1 GROUP: _entriesList, f5: _uid }
+        return pb::SerializeMessage({ProtoField::MakeVarint(5, req_uid)});
     }
 
     // ------------------------------------------------------------------------
@@ -2871,15 +3092,20 @@ private:
                 }
             }
 
-            if (j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
+            // Only import persisted runtime unlock keys from schema >= 2.0.3; purge legacy 796-key v2.0.2 bloat!
+            const std::string disk_schema = j.value("schema_version", std::string(""));
+            unlocked_keys_ = baseline_unlock_keys_;
+            EnsureMandatoryUnlockKeysLocked();
+            if (disk_schema == "2.0.3" && j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
                     if (uk.is_string()) {
                         const std::string ks = uk.get<std::string>();
-                        if (!IsForbiddenReverseLockKey(ks)) unlocked_keys_.insert(ks);
+                        if (!IsForbiddenReverseLockKey(ks) && ks.size() <= 96) {
+                            unlocked_keys_.insert(ks);
+                        }
                     }
                 }
             }
-            // Purge any stale reverse *_LOCK keys from older sessions
             for (auto it = unlocked_keys_.begin(); it != unlocked_keys_.end();) {
                 if (IsForbiddenReverseLockKey(*it)) it = unlocked_keys_.erase(it);
                 else ++it;
@@ -2943,7 +3169,7 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.2";
+            j["schema_version"] = "2.0.3";
             j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
             j["team_id"] = team_id_;
             j["coins"] = coins_;
@@ -3012,6 +3238,12 @@ private:
                 sold_arr.push_back(sid);
             }
             j["sold_card_ids"] = std::move(sold_arr);
+
+            nlohmann::json uk_arr = nlohmann::json::array();
+            for (const auto& uk : unlocked_keys_) {
+                if (!IsForbiddenReverseLockKey(uk)) uk_arr.push_back(uk);
+            }
+            j["unlocked_keys"] = std::move(uk_arr);
             j["credit"] = "Tran Trong";
 
             std::ofstream ofs(state_path_, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -3035,6 +3267,7 @@ private:
     std::unordered_map<int64_t, std::vector<int64_t>> offer_reward_packs_;
     std::set<int64_t> starpass_offer_ids_;
     std::set<std::string> unlocked_keys_;
+    std::set<std::string> baseline_unlock_keys_;
 
     std::string club_name_{"TranTrong FC"};
     int64_t team_id_{243LL};

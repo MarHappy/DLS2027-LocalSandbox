@@ -486,7 +486,7 @@ private:
 };
 
 struct RuntimeConfig {
-    std::string schema_version = "2.0.2";
+    std::string schema_version = "2.0.3";
     std::string network_mode = "local_sandbox"; // "local_sandbox" | "passthrough_capture"
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30
@@ -502,7 +502,7 @@ struct RuntimeConfig {
         "fcm23.prod.eacn.ea.com"
     };
     std::vector<std::string> capture_domains = {
-        "ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com", "akamaized.net", "cloudfront.net"
+        "ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com"
     };
     std::vector<std::string> skip_static_extensions = {
         ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".mp4", ".wav", ".ogg", ".ttf", ".otf"
