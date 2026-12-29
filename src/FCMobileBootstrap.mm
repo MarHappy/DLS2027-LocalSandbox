@@ -126,9 +126,13 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
                   }
                   ex.request.target = pathAndQuery.UTF8String;
                   ex.request.http_version = "HTTP/1.1";
-                  [strongSelf.request.allHTTPHeaderFields enumerateKeysAndObjectsUsingBlock:^(NSString* k, NSString* v, BOOL*) {
-                      ex.request.headers[fcmobile::util::ToLowerAscii(k.UTF8String)] = v.UTF8String;
-                  }];
+                  NSDictionary<NSString*, NSString*>* reqHdrs = strongSelf.request.allHTTPHeaderFields;
+                  for (NSString* k in reqHdrs) {
+                      NSString* v = reqHdrs[k];
+                      if (k && v) {
+                          ex.request.headers[fcmobile::util::ToLowerAscii(k.UTF8String)] = v.UTF8String;
+                      }
+                  }
                   if (strongSelf.request.HTTPBody.length > 0) {
                       ex.request.raw_body.assign(
                           static_cast<const char*>(strongSelf.request.HTTPBody.bytes),
@@ -138,11 +142,15 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
                   ex.response.is_request = false;
                   ex.response.status_code = static_cast<int>(httpResp.statusCode);
                   ex.response.http_version = "HTTP/1.1";
-                  [httpResp.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL*) {
-                      NSString* ks = [k description];
-                      NSString* vs = [v description];
-                      ex.response.headers[fcmobile::util::ToLowerAscii(ks.UTF8String)] = vs.UTF8String;
-                  }];
+                  NSDictionary* respHdrs = httpResp.allHeaderFields;
+                  for (id k in respHdrs) {
+                      id v = respHdrs[k];
+                      if (k && v) {
+                          NSString* ks = [k description];
+                          NSString* vs = [v description];
+                          ex.response.headers[fcmobile::util::ToLowerAscii(ks.UTF8String)] = vs.UTF8String;
+                      }
+                  }
                   if (data.length > 0) {
                       ex.response.raw_body.assign(static_cast<const char*>(data.bytes), data.length);
                   }
