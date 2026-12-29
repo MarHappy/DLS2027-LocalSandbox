@@ -90,11 +90,11 @@ static NSString* const kFCMobileHandledKey = @"FCMobileSandboxURLProtocolHandled
     [NSURLProtocol setProperty:@YES forKey:kFCMobileHandledKey inRequest:mutableReq];
     self.capturedBody = [NSMutableData data];
 
-    __weak typeof(self) weakSelf = self;
+    __weak FCMobileCaptureURLProtocol* weakSelf = self;
     self.forwardTask = [[FCMobileCaptureURLProtocol passthroughSession]
         dataTaskWithRequest:mutableReq
           completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
-              __strong typeof(weakSelf) strongSelf = weakSelf;
+              FCMobileCaptureURLProtocol* strongSelf = weakSelf;
               if (!strongSelf) return;
               if (error != nil) {
                   [strongSelf.client URLProtocol:strongSelf didFailWithError:error];
