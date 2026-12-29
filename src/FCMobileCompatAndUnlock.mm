@@ -173,12 +173,12 @@ void SwizzleLocaleClusterClass(Class cls, std::unordered_set<Method>& patched_me
                 if ([key isKindOfClass:[NSString class]]) {
                     if ([(NSString*)key isEqualToString:NSLocaleCountryCode] &&
                         IsVietnamRegionString(origVal)) {
-                        return @"US";
+                        return @"SG";
                     }
                     if ([(NSString*)key isEqualToString:NSLocaleIdentifier] &&
                         [origVal isKindOfClass:[NSString class]] &&
                         ([(NSString*)origVal hasSuffix:@"_VN"] || [(NSString*)origVal hasSuffix:@"-VN"])) {
-                        return @"en_US";
+                        return @"en_SG";
                     }
                 }
                 return origVal;
@@ -197,7 +197,7 @@ void SwizzleLocaleClusterClass(Class cls, std::unordered_set<Method>& patched_me
                 IMP newImp = imp_implementationWithBlock(^NSString*(id _self) {
                     NSString* origVal = origFn ? origFn(_self, sel) : nil;
                     if (IsVietnamRegionString(origVal)) {
-                        return @"US";
+                        return @"SG";
                     }
                     return origVal;
                 });
@@ -216,7 +216,7 @@ void SwizzleLocaleClusterClass(Class cls, std::unordered_set<Method>& patched_me
                 if ([origVal isKindOfClass:[NSString class]] &&
                     ([origVal hasSuffix:@"_VN"] || [origVal hasSuffix:@"-VN"] ||
                      [origVal isEqualToString:@"vi"])) {
-                    return @"en_US";
+                    return @"en_SG";
                 }
                 return origVal;
             });
@@ -243,34 +243,34 @@ void InstallRegionLockBypassHooks() {
         SwizzleLocaleClusterClass(object_getClass(autoLoc), patched_methods);
     }
 
-    // +[NSLocale preferredLanguages]: replace vi-VN / en-VN country suffix with en-US
+    // +[NSLocale preferredLanguages]: replace vi-VN / en-VN country suffix with en-SG
     if (Method m = class_getClassMethod([NSLocale class], @selector(preferredLanguages))) {
         using PrefLangsFn = NSArray<NSString*>* (*)(id, SEL);
         PrefLangsFn origFn = reinterpret_cast<PrefLangsFn>(method_getImplementation(m));
         IMP newImp = imp_implementationWithBlock(^NSArray<NSString*>*(id _self) {
-            NSArray<NSString*>* orig = origFn ? origFn(_self, @selector(preferredLanguages)) : @[ @"en-US" ];
+            NSArray<NSString*>* orig = origFn ? origFn(_self, @selector(preferredLanguages)) : @[ @"en-SG" ];
             NSMutableArray<NSString*>* out = [NSMutableArray arrayWithCapacity:orig.count + 1];
             for (NSString* lang in orig) {
                 NSString* upper = [lang uppercaseString];
                 if ([upper hasSuffix:@"-VN"] || [upper hasSuffix:@"_VN"] || [upper isEqualToString:@"VI"]) {
-                    [out addObject:@"en-US"];
+                    [out addObject:@"en-SG"];
                 } else {
                     [out addObject:lang];
                 }
             }
-            return out.count > 0 ? out : @[ @"en-US" ];
+            return out.count > 0 ? out : @[ @"en-SG" ];
         });
         method_setImplementation(m, newImp);
     }
 
-    // CoreTelephony CTCarrier (Vietnam SIM MCC 452 / ISO "vn" -> "310" / "us")
+    // CoreTelephony CTCarrier (Vietnam SIM MCC 452 / ISO "vn" -> "525" / "sg")
     if (Class carrierCls = NSClassFromString(@"CTCarrier")) {
         if (Method m = class_getInstanceMethod(carrierCls, NSSelectorFromString(@"isoCountryCode"))) {
             using StrGetterFn = NSString* (*)(id, SEL);
             StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
             method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
                 NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"isoCountryCode")) : nil;
-                return IsVietnamRegionString(v) ? @"us" : v;
+                return IsVietnamRegionString(v) ? @"sg" : v;
             }));
         }
         if (Method m = class_getInstanceMethod(carrierCls, NSSelectorFromString(@"mobileCountryCode"))) {
@@ -278,25 +278,25 @@ void InstallRegionLockBypassHooks() {
             StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
             method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
                 NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"mobileCountryCode")) : nil;
-                return IsVietnamRegionString(v) ? @"310" : v;
+                return IsVietnamRegionString(v) ? @"525" : v;
             }));
         }
     }
 
-    // StoreKit SKStorefront (Vietnam App Store "VNM" -> "USA")
+    // StoreKit SKStorefront (Vietnam App Store "VNM" -> "SGP")
     if (Class sfCls = NSClassFromString(@"SKStorefront")) {
         if (Method m = class_getInstanceMethod(sfCls, NSSelectorFromString(@"countryCode"))) {
             using StrGetterFn = NSString* (*)(id, SEL);
             StrGetterFn origFn = reinterpret_cast<StrGetterFn>(method_getImplementation(m));
             method_setImplementation(m, imp_implementationWithBlock(^NSString*(id _self) {
                 NSString* v = origFn ? origFn(_self, NSSelectorFromString(@"countryCode")) : nil;
-                return IsVietnamRegionString(v) ? @"USA" : v;
+                return IsVietnamRegionString(v) ? @"SGP" : v;
             }));
         }
     }
 
     BootTraceLogger::Instance().Log(
-        "RegionBypass", "Spoofed NSLocale/CTCarrier/SKStorefront VN/VNM/452 -> US/USA/310");
+        "RegionBypass", "Spoofed NSLocale/CTCarrier/SKStorefront VN/VNM/452 -> SG/SGP/525");
 }
 
 // ============================================================================

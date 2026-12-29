@@ -320,6 +320,15 @@ inline void RemoveField(std::vector<ProtoField>& fields, uint32_t fn) {
         fields.end());
 }
 
+// Protobuf sint64 ZigZag encoding/decoding (CRITICAL for Variant.longValue f7 in game/system/getServerTime!)
+inline uint64_t EncodeZigZag64(int64_t v) {
+    return (static_cast<uint64_t>(v) << 1) ^ static_cast<uint64_t>(v >> 63);
+}
+
+inline int64_t DecodeZigZag64(uint64_t u) {
+    return static_cast<int64_t>((u >> 1) ^ (~(u & 1ULL) + 1ULL));
+}
+
 } // namespace pb
 
 // ============================================================================
@@ -452,6 +461,16 @@ public:
             duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
     }
 
+    // Anchors ServerTimeService into the verified Dec 2026 APAC active window whenever wall-clock
+    // falls outside [2026-12-27, 2026-12-30] so WW27 (Noel), WS27, RTAC (AU/TH/JP), BoxGacha &
+    // PlayerItemPool static DB windows NEVER expire while still advancing smoothly in real time!
+    static uint64_t EffectiveSandboxEpochMs(uint64_t raw_now_ms = NowEpochMs()) {
+        if (raw_now_ms >= 1798340000000ULL && raw_now_ms <= 1798660000000ULL) {
+            return raw_now_ms;
+        }
+        return 1798538400000ULL + (raw_now_ms % 43200000ULL);
+    }
+
     bool LoadBaselineFromMemory(const std::string& raw_or_gzip) {
         std::string raw;
         if (!util::TryDecompressBody(raw_or_gzip, "gzip", raw, 32 * 1024 * 1024)) {
@@ -474,6 +493,10 @@ public:
         template_roster_ids_.clear();
         template_starter_ids_.clear();
         template_starter_slots_.clear();
+        offer_reward_packs_.clear();
+        starpass_offer_ids_.clear();
+        box_gacha_states_.clear();
+        pool_draw_counts_.clear();
         unlocked_keys_.clear();
         baseline_unlock_keys_.clear();
 
@@ -637,7 +660,7 @@ public:
             out_status = 200;
             out_content_type = "application/json; charset=utf-8";
             out_body = "{\"code\":0,\"msg\":\"success\",\"data\":{\"serverTime\":" +
-                       std::to_string(NowEpochMs()) + "}}";
+                       std::to_string(EffectiveSandboxEpochMs()) + "}}";
             return;
         }
         {
@@ -675,11 +698,28 @@ public:
             return;
         }
 
+        if (path_only == "/livebox/c/boxGacha/getInfo") {
+            out_status = 200;
+            out_content_type = "application/x.binary";
+            out_body = HandleBoxGachaGetInfo(req_body);
+            BootTraceLogger::Instance().Log("HTTP", "POST /livebox/c/boxGacha/getInfo");
+            return;
+        }
+
+        if (path_only == "/livebox/c/boxGacha/removeReward") {
+            out_status = 200;
+            out_content_type = "application/x.binary";
+            out_body = HandleBoxGachaRemoveReward(req_body);
+            BootTraceLogger::Instance().Log("HTTP", "POST /livebox/c/boxGacha/removeReward");
+            return;
+        }
+
         if (path_only == "/livebox/c/boxGacha/purchase" ||
             path_only.rfind("/livebox/c/auction/buy", 0) == 0) {
             out_status = 200;
             out_content_type = "application/x.binary";
-            out_body = HandleBoxGachaPurchase();
+            out_body = HandleBoxGachaPurchase(req_body);
+            BootTraceLogger::Instance().Log("HTTP", "POST " + path_only);
             return;
         }
 
@@ -761,7 +801,7 @@ public:
 
             ++handled_rpcs_;
             ++call_count;
-            if (call_count <= 4 &&
+            if (call_count <= 8 &&
                 plain_uri.rfind("game/notification/unread/", 0) != 0 &&
                 plain_uri.rfind("game/notification/mark/", 0) != 0 &&
                 plain_uri != "game/rpc/stats/log") {
@@ -784,11 +824,11 @@ public:
             resp_collection.push_back(ProtoField::MakeGroup(1, std::move(resp_entry)));
         }
 
-        if (!trace_summary.empty() && traced_batches_.fetch_add(1) < 120) {
+        if (!trace_summary.empty() && traced_batches_.fetch_add(1) < 250) {
             BootTraceLogger::Instance().Log(
                 "RPC",
                 "Batch(" + std::to_string(call_count) + "): " + trace_summary +
-                    (call_count > 4 ? " ..." : ""));
+                    (call_count > 8 ? " ..." : ""));
         }
 
         return pb::SerializeMessage(resp_collection);
@@ -825,66 +865,65 @@ private:
         return false;
     }
 
-    static std::string StripBatchChecksumTrueFlag(std::string raw) {
-        auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
-            size_t pos = 0;
-            while ((pos = s.find(from, pos)) != std::string::npos) {
-                s.replace(pos, from.size(), to);
-                pos += to.size();
-            }
+    static std::string StripBatchChecksumTrueFlag(const std::string& raw) {
+        static const std::map<std::string, std::string> kForcedSettings = {
+            {"batch_checksum_enabled",           "false"},
+            {"batch_retry_enabled",              "false"},
+            {"durable_rpc_outbox_enabled",       "false"},
+            {"http2_connection_manager_enabled", "false"},
+            {"http2_server_enabled",             "false"},
+            {"country_code",                     "SG"},
+            {"team_badge_enabled",               "true"},
+            {"mmpvp_division_rival",             "true"},
+            {"locker_room_enabled",              "true"},
+            {"player_exchange_enabled",          "true"},
+            {"trade_market_enabled",             "true"},
+            {"store_enabled",                    "true"},
+            {"objectives_enabled",               "true"},
+            {"rtpvp_division_rival",             "true"},
+            {"sas_division_rival",               "true"},
+            {"user_rename_enabled",              "true"},
+            {"disableTutorials",                 "true"},
         };
-        static const std::string kChecksumTrue("\x0b\n\x16" "batch_checksum_enabled\x12\x04true\x0c", 31);
-        static const std::string kChecksumFalse("\x0b\n\x16" "batch_checksum_enabled\x12\x05" "false\x0c", 32);
-        static const std::string kRetryTrue("\x0b\n\x13" "batch_retry_enabled\x12\x04true\x0c", 28);
-        static const std::string kRetryFalse("\x0b\n\x13" "batch_retry_enabled\x12\x05" "false\x0c", 29);
-        static const std::string kDurableTrue("\x0b\n\x1a" "durable_rpc_outbox_enabled\x12\x04true\x0c", 35);
-        static const std::string kDurableFalse("\x0b\n\x1a" "durable_rpc_outbox_enabled\x12\x05" "false\x0c", 36);
-        replace_all(raw, kChecksumTrue, kChecksumFalse);
-        replace_all(raw, kRetryTrue, kRetryFalse);
-        replace_all(raw, kDurableTrue, kDurableFalse);
 
-        if (!raw.empty()) {
-            // Ensure all HubConfig CondType 92 feature switches & native TutorialService disableTutorials switch are enabled
-            static const char* const kRequiredTrueFlags[] = {
-                "team_badge_enabled",
-                "mmpvp_division_rival",
-                "locker_room_enabled",
-                "player_exchange_enabled",
-                "trade_market_enabled",
-                "store_enabled",
-                "objectives_enabled",
-                "rtpvp_division_rival",
-                "sas_division_rival",
-                "user_rename_enabled",
-                "disableTutorials",
-            };
-            static const char* const kRequiredFalseFlags[] = {
-                "batch_checksum_enabled",
-                "batch_retry_enabled",
-                "durable_rpc_outbox_enabled",
-            };
-            std::vector<ProtoField> extra;
-            for (const char* flag_name : kRequiredTrueFlags) {
-                if (raw.find(flag_name) == std::string::npos) {
-                    extra.push_back(ProtoField::MakeGroup(1, {
-                        ProtoField::MakeString(1, flag_name),
-                        ProtoField::MakeString(2, "true"),
+        std::vector<ProtoField> fields;
+        if (!raw.empty() && pb::ParseMessage(raw, fields)) {
+            std::set<std::string> seen_keys;
+            for (auto& f : fields) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    std::string k;
+                    for (const auto& sf : f.group_fields) {
+                        if (sf.field_num == 1 && sf.wire_type == 2) k = sf.bytes_val;
+                    }
+                    if (!k.empty()) {
+                        seen_keys.insert(k);
+                        auto ov = kForcedSettings.find(k);
+                        if (ov != kForcedSettings.end()) {
+                            pb::UpsertString(f.group_fields, 2, ov->second);
+                        }
+                    }
+                }
+            }
+            for (const auto& [fk, fv] : kForcedSettings) {
+                if (seen_keys.count(fk) == 0) {
+                    fields.push_back(ProtoField::MakeGroup(1, {
+                        ProtoField::MakeString(1, fk),
+                        ProtoField::MakeString(2, fv),
                     }));
                 }
             }
-            for (const char* flag_name : kRequiredFalseFlags) {
-                if (raw.find(flag_name) == std::string::npos) {
-                    extra.push_back(ProtoField::MakeGroup(1, {
-                        ProtoField::MakeString(1, flag_name),
-                        ProtoField::MakeString(2, "false"),
-                    }));
-                }
-            }
-            if (!extra.empty()) {
-                raw.append(pb::SerializeMessage(extra));
-            }
+            return pb::SerializeMessage(fields);
         }
-        return raw;
+
+        // Clean fallback settings when raw template is absent
+        std::vector<ProtoField> fallback;
+        for (const auto& [fk, fv] : kForcedSettings) {
+            fallback.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeString(1, fk),
+                ProtoField::MakeString(2, fv),
+            }));
+        }
+        return pb::SerializeMessage(fallback);
     }
 
     std::string GetPatchedHttpSystemSettings() {
@@ -893,25 +932,198 @@ private:
         if (it != http_templates_.end()) {
             return StripBatchChecksumTrueFlag(it->second);
         }
-        // Minimal valid fallback settings with batch_checksum_enabled = false
-        std::vector<ProtoField> entry = {
-            ProtoField::MakeString(1, "batch_checksum_enabled"),
-            ProtoField::MakeString(2, "false"),
-        };
-        return pb::SerializeMessage({ProtoField::MakeGroup(1, std::move(entry))});
+        return StripBatchChecksumTrueFlag({});
     }
 
-    std::string HandleBoxGachaPurchase() {
+    struct BoxGachaRuntimeState {
+        std::vector<int64_t> all_rewards;
+        std::vector<int64_t> claimed;
+        std::vector<int64_t> unclaimed;
+        std::vector<int64_t> removed;
+    };
+
+    static std::vector<int64_t> BuildDefaultBoxGachaRewardList(int64_t box_id) {
+        // Verified exact Java String.hashCode("{boxName}_reward{1..N}") from golden captures seq=2568 & seq=3613!
+        struct KnownBoxDef {
+            const char* name;
+            int count;
+        };
+        static const KnownBoxDef kKnownBoxes[] = {
+            {"BoxGacha_WW27_01", 12},
+            {"BoxGacha_WW27_02", 12},
+            {"BoxGacha_WW27_03", 12},
+            {"BoxGacha_WW27_04", 12},
+            {"BoxGacha_WW27_05", 12},
+            {"BoxGacha_WW27_06", 12},
+            {"BoxGacha_WS27_01", 15},
+            {"BoxGacha_WS27_02", 15},
+            {"BoxGacha_WS27_03", 15},
+        };
+        for (const auto& kb : kKnownBoxes) {
+            if (ComputeJavaStringHashCode(kb.name) == box_id) {
+                std::vector<int64_t> ids;
+                ids.reserve(static_cast<size_t>(kb.count));
+                for (int i = 1; i <= kb.count; ++i) {
+                    ids.push_back(ComputeJavaStringHashCode(std::string(kb.name) + "_reward" + std::to_string(i)));
+                }
+                return ids;
+            }
+        }
+        // Fallback 12-slot reward pool if an unindexed BoxGacha ID is queried
+        std::vector<int64_t> fallback;
+        for (int i = 1; i <= 12; ++i) {
+            fallback.push_back(ComputeJavaStringHashCode("BoxGacha_WW27_02_reward" + std::to_string(i)));
+        }
+        return fallback;
+    }
+
+    BoxGachaRuntimeState& GetOrCreateBoxGachaStateLocked(int64_t box_id) {
+        auto it = box_gacha_states_.find(box_id);
+        if (it == box_gacha_states_.end()) {
+            BoxGachaRuntimeState st;
+            st.all_rewards = BuildDefaultBoxGachaRewardList(box_id);
+            st.unclaimed = st.all_rewards;
+            it = box_gacha_states_.emplace(box_id, std::move(st)).first;
+        }
+        return it->second;
+    }
+
+    static std::vector<ProtoField> BuildUserBoxGachaDataFields(int64_t box_id, const BoxGachaRuntimeState& st) {
+        std::vector<ProtoField> u = {ProtoField::MakeVarint(1, box_id)};
+        for (int64_t cid : st.claimed)   u.push_back(ProtoField::MakeVarint(2, cid));
+        for (int64_t uid : st.unclaimed) u.push_back(ProtoField::MakeVarint(3, uid));
+        for (int64_t rid : st.removed)   u.push_back(ProtoField::MakeVarint(4, rid));
+        u.push_back(ProtoField::MakeString(5, "livebox-boxgacha-10848c8a3a78a000"));
+        return u;
+    }
+
+    static std::vector<ProtoField> ParseRawHttpProtoBody(const std::string& raw_body) {
+        std::string dec;
+        const std::string* src = &raw_body;
+        if (raw_body.size() >= 2) {
+            const uint8_t b0 = static_cast<uint8_t>(raw_body[0]);
+            const uint8_t b1 = static_cast<uint8_t>(raw_body[1]);
+            if ((b0 == 0x1FU && b1 == 0x8BU) ||
+                (b0 == 0x78U && (b1 == 0x01U || b1 == 0x5EU || b1 == 0x9CU || b1 == 0xDAU))) {
+                if (util::TryDecompressBody(raw_body, "gzip", dec, 4 * 1024 * 1024)) {
+                    src = &dec;
+                }
+            }
+        }
+        std::vector<ProtoField> fields;
+        if (!pb::ParseMessage(*src, fields)) {
+            fields = pb::ParseRequestPayload(*src);
+        }
+        return fields;
+    }
+
+    std::string HandleBoxGachaGetInfo(const std::string& req_body) {
         std::lock_guard<std::mutex> lk(mtx_);
-        const int64_t star_cid = NextSuperstarCardDefIdLocked();
-        const OwnedPlayerCard added = AddCardToRosterLocked(star_cid, 3);
-        QueuePackRewardNotificationLocked(8800001LL, {added});
+        int64_t box_id = 635136825LL; // Default BoxGacha_WS27_03
+        for (const auto& f : ParseRawHttpProtoBody(req_body)) {
+            if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() != 0) {
+                box_id = f.SignedVarint();
+            }
+        }
+        auto& st = GetOrCreateBoxGachaStateLocked(box_id);
+        if (st.unclaimed.empty()) {
+            st.claimed.clear();
+            st.removed.clear();
+            st.unclaimed = st.all_rewards;
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeGroup(1, BuildUserBoxGachaDataFields(box_id, st)),
+        });
+    }
+
+    std::string HandleBoxGachaRemoveReward(const std::string& req_body) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        int64_t box_id = 635136825LL;
+        std::vector<int64_t> req_remove;
+        for (const auto& f : ParseRawHttpProtoBody(req_body)) {
+            if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() != 0) {
+                box_id = f.SignedVarint();
+            } else if (f.field_num == 2 && f.wire_type == 0 && f.SignedVarint() != 0) {
+                req_remove.push_back(f.SignedVarint());
+            }
+        }
+        auto& st = GetOrCreateBoxGachaStateLocked(box_id);
+        for (int64_t rid : req_remove) {
+            auto uit = std::find(st.unclaimed.begin(), st.unclaimed.end(), rid);
+            if (uit != st.unclaimed.end() && st.unclaimed.size() > 1) {
+                st.unclaimed.erase(uit);
+                if (std::find(st.removed.begin(), st.removed.end(), rid) == st.removed.end()) {
+                    st.removed.push_back(rid);
+                }
+            }
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, box_id),
+            ProtoField::MakeGroup(2, BuildUserBoxGachaDataFields(box_id, st)),
+        });
+    }
+
+    std::string HandleBoxGachaPurchase(const std::string& req_body = {}) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        int64_t box_id = 635136825LL;
+        int64_t purchase_type = 1LL; // 1 = single draw, 2 = multi/ten draw
+        for (const auto& f : ParseRawHttpProtoBody(req_body)) {
+            if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() != 0) {
+                box_id = f.SignedVarint();
+            } else if (f.field_num == 2 && f.wire_type == 0 && f.SignedVarint() > 0) {
+                purchase_type = f.SignedVarint();
+            }
+        }
+
+        auto& st = GetOrCreateBoxGachaStateLocked(box_id);
+        if (st.unclaimed.empty()) {
+            st.claimed.clear();
+            st.removed.clear();
+            st.unclaimed = st.all_rewards;
+        }
+
+        const size_t draw_n = (purchase_type >= 2)
+            ? std::min<size_t>(st.unclaimed.size(), 10U)
+            : 1U;
+
+        std::vector<int64_t> won_reward_ids;
+        std::vector<std::vector<OwnedPlayerCard>> per_pack_cards;
+        won_reward_ids.reserve(draw_n);
+        per_pack_cards.reserve(draw_n);
+
+        for (size_t i = 0; i < draw_n && !st.unclaimed.empty(); ++i) {
+            const int64_t won_id = st.unclaimed.front();
+            st.unclaimed.erase(st.unclaimed.begin());
+            st.claimed.push_back(won_id);
+            won_reward_ids.push_back(won_id);
+            per_pack_cards.push_back({AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4)});
+        }
+
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        fc_points_ = kRichCurrencyCap;
+        QueueMultiPackRewardNotificationLocked(won_reward_ids, per_pack_cards, 256LL);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
-        auto it = http_templates_.find("/livebox/c/boxGacha/purchase");
-        if (it != http_templates_.end()) return it->second;
-        return {};
+        // Auto-refill box state for next visit once the final prize in the box has been pulled
+        const BoxGachaRuntimeState snapshot_for_resp = st;
+        if (st.unclaimed.empty()) {
+            st.claimed.clear();
+            st.removed.clear();
+            st.unclaimed = st.all_rewards;
+        }
+
+        const int64_t primary_won = won_reward_ids.empty() ? 1313119189LL : won_reward_ids.front();
+        std::vector<ProtoField> resp = {
+            ProtoField::MakeVarint(1, box_id),
+            ProtoField::MakeGroup(2, BuildUserBoxGachaDataFields(box_id, snapshot_for_resp)),
+            ProtoField::MakeVarint(3, primary_won),
+        };
+        for (int64_t wid : won_reward_ids) {
+            resp.push_back(ProtoField::MakeVarint(4, wid));
+        }
+        return pb::SerializeMessage(resp);
     }
 
     std::string DispatchSingleBatchRpc(const std::string& full_uri, const std::string& plain_req) {
@@ -925,9 +1137,12 @@ private:
 
         std::lock_guard<std::mutex> lk(mtx_);
 
-        // 1. Dynamic Server Time
+        // 1. Dynamic Server Time (MUST be ZigZag-encoded sint64 on Variant.longValue f7!)
+        //    Raw un-ZigZagged ms previously decoded to July 1998 on even ms (hiding all 2026/2027 Live Events!)
+        //    and decoded to negative year 1941 on odd ms (crashing Date.fromTime -> infinite boot spinner!).
         if (path == "game/system/getServerTime") {
-            return pb::SerializeMessage({ProtoField::MakeVarint(7, static_cast<int64_t>(NowEpochMs()))});
+            const uint64_t zz = pb::EncodeZigZag64(static_cast<int64_t>(EffectiveSandboxEpochMs()));
+            return pb::SerializeMessage({ProtoField::MakeVarint(7, static_cast<int64_t>(zz))});
         }
 
         // 2. System Settings (ensure batch_checksum_enabled = false in batch RPC too!)
@@ -1027,10 +1242,13 @@ private:
         if (path == "game/user/age/set" ||
             path == "game/user/adultVerified/set" ||
             path == "game/user/getLimitToken" ||
+            path == "game/user/currencies/free/get" ||
             path == "game/user/logout" ||
             path == "game/user/screen-share" ||
             path == "game/objectives/share" ||
-            path == "game/store/limited_offers") {
+            path == "game/store/limited_offers" ||
+            path.rfind("game/store/purchase/start/", 0) == 0 ||
+            path.rfind("game/store/purchase/clear", 0) == 0) {
             return {};
         }
         if (path == "game/user/team/set") {
@@ -1115,6 +1333,15 @@ private:
         if (path == "game/campaign/get") {
             return BuildUnlockedCampaignsLocked();
         }
+        if (path.rfind("game/campaign/getMegaForCampaign/", 0) == 0) {
+            return HandleCampaignGetMegaForCampaignLocked(full_uri, path);
+        }
+        if (path.rfind("game/campaign/", 0) == 0 &&
+            path.find("/chapter/") != std::string::npos &&
+            path.size() > 8 &&
+            path.compare(path.size() - 8, 8, "/getMega") == 0) {
+            return HandleCampaignChapterGetMegaLocked(path);
+        }
         if (path == "game/featureban/list") {
             return pb::SerializeMessage({ProtoField::MakeVarint(5, kDefaultUserId)});
         }
@@ -1139,8 +1366,14 @@ private:
 
         // 7. Store Purchases, Gacha Pools, Selectable Packs & Objectives Claim
         if (path.rfind("game/store/buy/", 0) == 0 ||
-            path.rfind("game/store/buy_with_wildcard/", 0) == 0) {
+            path.rfind("game/store/buy_with_wildcard/", 0) == 0 ||
+            path.rfind("game/store/purchase_custom_item/", 0) == 0 ||
+            path.rfind("game/store/buy_mtx/", 0) == 0 ||
+            path.rfind("game/store/buy_mtx_consume/", 0) == 0) {
             return HandleStoreBuyLocked(path, query);
+        }
+        if (path == "game/playerItemPool/getData") {
+            return HandlePlayerItemPoolGetDataLocked();
         }
         if (path == "game/playerItemPool/purchase") {
             return HandlePlayerItemPoolPurchaseLocked(plain_req);
@@ -1491,11 +1724,15 @@ private:
             pb::UpsertVarint(fields, 3, 1LL); // _lowSpecWarningPopupShown = true
             pb::UpsertVarint(fields, 4, 1LL); // _isDeviceAboveMinSpec = true
             bool has_vn = false;
+            bool has_sg = false;
             for (const auto& f : fields) {
-                if (f.field_num == 110 && f.wire_type == 2 && f.bytes_val == "VN") {
-                    has_vn = true;
-                    break;
+                if (f.field_num == 110 && f.wire_type == 2) {
+                    if (f.bytes_val == "VN") has_vn = true;
+                    if (f.bytes_val == "SG") has_sg = true;
                 }
+            }
+            if (!has_sg) {
+                fields.push_back(ProtoField::MakeString(110, "SG"));
             }
             if (!has_vn) {
                 fields.push_back(ProtoField::MakeString(110, "VN"));
@@ -1507,7 +1744,8 @@ private:
             ProtoField::MakeVarint(2, 0LL),
             ProtoField::MakeVarint(3, 1LL),
             ProtoField::MakeVarint(4, 1LL),
-            ProtoField::MakeString(6, "NA"),
+            ProtoField::MakeString(6, "AP"),
+            ProtoField::MakeString(110, "SG"),
             ProtoField::MakeString(110, "US"),
             ProtoField::MakeString(110, "VN"),
         });
@@ -1620,6 +1858,112 @@ private:
         return pb::SerializeMessage(top);
     }
 
+    void UnlockCampaignChapterMegaGroupLocked(std::vector<ProtoField>& chapter_mega_fields) {
+        // ChapterMega structure:
+        //   f1 GROUP: ChapterDef/State { f1=campId, f2=campName, f3=chapId, f4=chapName, repeated f5 GROUP=Stanza }
+        //   f2 GROUP: StanzaProgressList
+        //   repeated f3 GROUP: Embedded Campaign Store Offers!
+        for (auto& cf : chapter_mega_fields) {
+            if (cf.field_num == 1 && cf.wire_type == 3) {
+                for (auto& sf : cf.group_fields) {
+                    if (sf.field_num == 5 && sf.wire_type == 3) {
+                        pb::UpsertVarint(sf.group_fields, 10, 1LL); // Stanza._isUnlocked = true
+                        pb::RemoveField(sf.group_fields, 14);       // Remove stanza lock reason text
+                    }
+                }
+            }
+        }
+        TransformStoreOffersRecursiveLocked(chapter_mega_fields);
+    }
+
+    std::string HandleCampaignGetMegaForCampaignLocked(const std::string& full_uri, const std::string& path) {
+        const std::string tpl = FindTemplateLocked(full_uri, path);
+        std::vector<ProtoField> top;
+        if (tpl.empty() || !pb::ParseMessage(tpl, top)) return tpl;
+
+        for (auto& f : top) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                UnlockCampaignChapterMegaGroupLocked(f.group_fields);
+            }
+        }
+        return pb::SerializeMessage(top);
+    }
+
+    std::string HandleCampaignChapterGetMegaLocked(const std::string& path) {
+        // Exact match first (e.g. game/campaign/1482622710/chapter/-630425033/getMega)
+        auto exact_it = rpc_templates_.find(path);
+        if (exact_it != rpc_templates_.end()) {
+            std::vector<ProtoField> ch_fields;
+            if (pb::ParseMessage(exact_it->second, ch_fields)) {
+                UnlockCampaignChapterMegaGroupLocked(ch_fields);
+                return pb::SerializeMessage(ch_fields);
+            }
+            return exact_it->second;
+        }
+
+        // Parse game/campaign/<campId>/chapter/<chapId>/getMega and extract exact ChapterMega from getMegaForCampaign/<campId>!
+        const std::string pfx = "game/campaign/";
+        const size_t ch_pos = path.find("/chapter/");
+        const size_t gm_pos = path.rfind("/getMega");
+        if (path.rfind(pfx, 0) == 0 && ch_pos != std::string::npos && gm_pos != std::string::npos && ch_pos < gm_pos) {
+            const std::string camp_str = path.substr(pfx.size(), ch_pos - pfx.size());
+            const std::string chap_str = path.substr(ch_pos + std::strlen("/chapter/"),
+                                                     gm_pos - (ch_pos + std::strlen("/chapter/")));
+            int64_t target_chap_id = 0;
+            bool has_chap_id = false;
+            try {
+                target_chap_id = std::stoll(chap_str);
+                has_chap_id = true;
+            } catch (...) {
+            }
+
+            const std::string mega_key = "game/campaign/getMegaForCampaign/" + camp_str;
+            auto mit = rpc_templates_.find(mega_key);
+            if (mit != rpc_templates_.end()) {
+                std::vector<ProtoField> mega_top;
+                if (pb::ParseMessage(mit->second, mega_top)) {
+                    std::vector<ProtoField>* first_chapter = nullptr;
+                    for (auto& f : mega_top) {
+                        if (f.field_num == 1 && f.wire_type == 3) {
+                            if (!first_chapter) first_chapter = &f.group_fields;
+                            if (has_chap_id) {
+                                for (const auto& cf : f.group_fields) {
+                                    if (cf.field_num == 1 && cf.wire_type == 3) {
+                                        for (const auto& hdr : cf.group_fields) {
+                                            if (hdr.field_num == 3 && hdr.wire_type == 0 &&
+                                                hdr.SignedVarint() == target_chap_id) {
+                                                auto matched = f.group_fields;
+                                                UnlockCampaignChapterMegaGroupLocked(matched);
+                                                return pb::SerializeMessage(matched);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (first_chapter != nullptr) {
+                        auto copy = *first_chapter;
+                        UnlockCampaignChapterMegaGroupLocked(copy);
+                        return pb::SerializeMessage(copy);
+                    }
+                }
+            }
+        }
+
+        // Final safe fallback if an unknown campaign has no multi-chapter template
+        auto fb_it = rpc_templates_.find("game/campaign/1482622710/chapter/-630425033/getMega");
+        if (fb_it != rpc_templates_.end()) {
+            std::vector<ProtoField> fb_fields;
+            if (pb::ParseMessage(fb_it->second, fb_fields)) {
+                UnlockCampaignChapterMegaGroupLocked(fb_fields);
+                return pb::SerializeMessage(fb_fields);
+            }
+            return fb_it->second;
+        }
+        return {};
+    }
+
     std::string BuildUnlockedCampaignsLocked() const {
         const std::string tpl = FindTemplateLocked("game/campaign/get", "game/campaign/get");
         std::vector<ProtoField> top;
@@ -1674,16 +2018,16 @@ private:
         pb::UpsertVarint(user_fields, 121, 1LL);            // _allowedInRTPVP = true
         pb::UpsertVarint(user_fields, 126, 1LL);            // _mtxAllowed = true
         pb::UpsertVarint(user_fields, 136, 1LL);            // _adultVerified = true
-        pb::UpsertString(user_fields, 280, "US");           // _countryCode
+        pb::UpsertString(user_fields, 280, "SG");           // _countryCode (aligned with APAC golden baseline)
         pb::UpsertVarint(user_fields, 294, 1LL);            // _vipVisible = true
-        pb::UpsertString(user_fields, 298, "US");           // _loginGeoIpCountryCode
+        pb::UpsertString(user_fields, 298, "SG");           // _loginGeoIpCountryCode
         pb::UpsertVarint(user_fields, 299, 5LL);            // _lineupTacticSlotCount = 5
         pb::UpsertVarint(user_fields, 1000, 209LL);         // Completeness bitmask so User.hasAllFields() == true!
 
-        // Ensure User.f7 region is "US", f25 kits use selected team_id_, and f91 store offer chain locks are cleared
+        // Ensure User.f7 region is "SG", f25 kits use selected team_id_, and f91 store offer chain locks are cleared
         for (auto& f : user_fields) {
             if (f.field_num == 7 && f.wire_type == 3) {
-                pb::UpsertString(f.group_fields, 4, "US");
+                pb::UpsertString(f.group_fields, 4, "SG");
             } else if (f.field_num == 25 && f.wire_type == 3) {
                 pb::UpsertVarint(f.group_fields, 2, team_id_);
             } else if (f.field_num == 91 && f.wire_type == 3) {
@@ -1693,7 +2037,8 @@ private:
             }
         }
 
-        // Rebuild User.f59 GenericCurrency groups cleanly while keeping template Stamina (-1179361713) drip group intact!
+        // Rebuild User.f59 GenericCurrency groups with 999,999,999 main currencies + 9,999,999 of ALL
+        // Live Event tokens (WW27 Noel, RTAC Australia/Thailand/Japan, Center27), BoxGacha tokens & Pool draw tickets!
         const std::vector<std::pair<int64_t, int64_t>> rich_currencies = {
             {kCurrencyFifaVoucher, fc_points_},
             {kCurrencyCashGems,    gems_},
@@ -1702,6 +2047,30 @@ private:
             {kCurrencyTransferTok, kRichTokenCap},
             {kCurrencyGachaToken,  kRichTokenCap},
             {kCurrencyXp,          88888LL},
+            // PlayerItemPool Draw Tickets & BoxGacha Tokens
+            {-1579921728LL,        kRichTokenCap}, // Kickoff / Standard Pool Draw Ticket
+            {1822894268LL,         kRichTokenCap}, // WW27 / WS27 / STELLAR Pool Draw Ticket
+            {-1082607864LL,        kRichTokenCap}, // STELLAR26 Secondary Pool Draw Ticket
+            {-1485540700LL,        kRichTokenCap}, // WW27 BoxGacha Token
+            {1409733032LL,         kRichTokenCap}, // WS27 BoxGacha Token
+            {671078650LL,          kRichTokenCap}, // Event Gacha Token A
+            {-216476881LL,         kRichTokenCap}, // Event Gacha Token B
+            {-592620570LL,         kRichTokenCap}, // Event Gacha Token C
+            {-755027055LL,         kRichTokenCap}, // STAR_SHARD (Auction / Scout / Exchange)
+            {-155923511LL,         kRichTokenCap}, // LEAGUE_TOKEN
+            // WW27 (Noel / Winter Wonders 27) & Stellar Currencies
+            {-1232482753LL,        kRichTokenCap}, // WW27_TOKEN
+            {1007779149LL,         kRichTokenCap}, // WW27_GOODS_BELLS
+            {1394163410LL,         kRichTokenCap}, // WW27_GOODS_CANDY_CANE
+            {-572649560LL,         kRichTokenCap}, // WW27_GOODS_GINGERBREAD_MAN
+            {-1387533480LL,        kRichTokenCap}, // WW27_GOODS_TOY_BEAR
+            {-1419418891LL,        kRichTokenCap}, // STE27_SIGILS
+            // Road to Asian Cup (Australia, Thailand, Japan) & Center27 Currencies
+            {746659594LL,          kRichTokenCap}, // RTAC_AUS_TEAM_POINTS
+            {-1706012744LL,        kRichTokenCap}, // RTAC_THA_TEAM_POINTS
+            {-463796380LL,         kRichTokenCap}, // RTAC_JAP_TEAM_POINTS
+            {-770691834LL,         kRichTokenCap}, // CENTER_POINT
+            {-847554819LL,         kRichTokenCap}, // FBC27_POINT
         };
 
         std::set<int64_t> overridden_ids;
@@ -1935,7 +2304,7 @@ private:
     std::string BuildAllUnlockKeysResponseLocked() const {
         std::vector<ProtoField> out;
         out.reserve(unlocked_keys_.size() + 1);
-        const int64_t ts_ms = static_cast<int64_t>(NowEpochMs());
+        const int64_t ts_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
         for (const auto& k : unlocked_keys_) {
             if (IsForbiddenReverseLockKey(k)) continue;
             // CRITICAL: UnlockKey.f10 (_hashedId) MUST equal Java String.hashCode(k)!
@@ -2006,16 +2375,24 @@ private:
                     if (is_starpass_offer) starpass_offer_ids_.insert(pid);
                 }
 
-                // Remove purchase count limits (f6=0, f12=0) and extend end date (f9)
+                // Remove purchase count/period/slot limits & buyable conditions, and extend end date (f9)
                 pb::UpsertVarint(grp, 6, 0);
                 pb::UpsertVarint(grp, 12, 0);
+                pb::UpsertVarint(grp, 14, 0); // _slotsCompletionLimit = 0
+                pb::UpsertVarint(grp, 18, 0); // _hideOnLimitReached = 0
+                pb::UpsertVarint(grp, 29, 0); // _periodLimit = 0
+                pb::RemoveField(grp, 21);     // Clear _conditionsUnLockList
+                pb::RemoveField(grp, 30);     // Clear _periodInterval (e.g. "168h")
+                pb::RemoveField(grp, 54);     // Clear _conditionsBuyableList
                 for (auto& gf : grp) {
                     if (gf.field_num == 9 && gf.wire_type == 2 && gf.bytes_val.size() >= 10) {
                         gf.bytes_val = "2030/12/31 23:59";
                     }
                 }
 
-                // Check if primary price (f11) is real-money (e.g. 3PP_SILVER / MTX)
+                // Check if primary price (f11) is real-money / ad-currency (e.g. 3PP_SILVER / IOS_ANDROID_MTX_* / ADCURRENCY)
+                // Keep legitimate in-game event currencies (WW27_*, RTAC_*, STE27_*, etc., which we pre-fill to 9,999,999!)
+                // OR convert MTX/3PP_SILVER/ADCURRENCY to 100 COIN!
                 bool is_real_money = false;
                 for (auto& gf : grp) {
                     if (gf.field_num == 11 && gf.wire_type == 3) {
@@ -2023,7 +2400,13 @@ private:
                         for (const auto& pf : gf.group_fields) {
                             if (pf.field_num == 4 && pf.wire_type == 2) cname = pf.bytes_val;
                         }
-                        if (!IsInGameCurrencyName(cname)) {
+                        const bool is_mtx_or_ad =
+                            cname.empty() ||
+                            cname == "3PP_SILVER" ||
+                            cname == "ADCURRENCY" ||
+                            cname.rfind("IOS_ANDROID_MTX_", 0) == 0 ||
+                            cname.rfind("MTX_", 0) == 0;
+                        if (is_mtx_or_ad && !IsInGameCurrencyName(cname)) {
                             is_real_money = true;
                             gf.group_fields = {
                                 ProtoField::MakeVarint(1, kCurrencyCoin),
@@ -2059,7 +2442,10 @@ private:
 
     void IndexStoreOfferRewardsLocked() {
         for (const auto& kv : rpc_templates_) {
-            if (kv.first.rfind("game/store/get_config", 0) == 0 && !kv.second.empty()) {
+            if ((kv.first.rfind("game/store/get_config", 0) == 0 ||
+                 kv.first.rfind("game/campaign/getMegaForCampaign/", 0) == 0 ||
+                 (kv.first.rfind("game/campaign/", 0) == 0 && kv.first.find("/getMega") != std::string::npos)) &&
+                !kv.second.empty()) {
                 std::vector<ProtoField> parsed;
                 if (pb::ParseMessage(kv.second, parsed)) {
                     TransformStoreOffersRecursiveLocked(parsed);
@@ -2095,7 +2481,7 @@ private:
             ProtoField::MakeVarint(4, 0),
             ProtoField::MakeVarint(5, c.level),
             ProtoField::MakeVarint(6, c.rank),
-            ProtoField::MakeVarint(7, 1),  // _isNew / active card flag matching golden captures
+            ProtoField::MakeVarint(7, 0),  // PlayerCard._isLocked = false (0) so packed/bought cards can immediately equip/rankup/sell!
             ProtoField::MakeVarint(10, 1), // tradeable = true
         };
         if (include_lineup_chem) {
@@ -2120,7 +2506,7 @@ private:
         card.card_def_id = card_def_id;
         card.rank = std::clamp<int32_t>(rank, 0, 5);
         card.level = 0;
-        card.obtained_ms = static_cast<int64_t>(NowEpochMs());
+        card.obtained_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
         extra_cards_.push_back(card);
         return card;
     }
@@ -2176,25 +2562,45 @@ private:
     }
 
     // Verified from golden captures (seq=2168, 3383, 3566, 3632):
-    //   f64 (DisplayPackItems) wraps PackItemViewList inside outer f1 GROUP -> inner f1 GROUP,
-    //   plus f2 GROUP (_currencyDelta) and f3 GROUP (_addedPlayerCards -> syncs client RosterService immediately!)
-    void QueuePackRewardNotificationLocked(int64_t pack_id,
-                                           const std::vector<OwnedPlayerCard>& cards,
-                                           int64_t notif_type = 256LL) {
-        const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+    //   f64 (DisplayPackItems) MUST emit ONE outer f1 GROUP -> inner f1 GROUP (PackItemViewList with f14 = pid)
+    //   for EVERY SINGLE returned packId in multi-pack Store bundles (e.g. WS27_DAILY_OFFER / MTX bundles),
+    //   plus f2 GROUP (_currencyDelta) and f3 GROUP (_addedPlayerCards -> syncs client RosterService immediately)!
+    //   Missing the second PackItemViewList previously left StoreView InputLock waiting -> "unexpected error"!
+    void QueueMultiPackRewardNotificationLocked(const std::vector<int64_t>& pack_ids,
+                                                const std::vector<std::vector<OwnedPlayerCard>>& per_pack_cards,
+                                                int64_t notif_type = 256LL) {
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         std::vector<ProtoField> display_pack_items;
-        display_pack_items.push_back(ProtoField::MakeGroup(1, {
-            ProtoField::MakeGroup(1, BuildPackItemViewListFieldsLocked(cards, pack_id, {})),
-        }));
+        std::vector<OwnedPlayerCard> all_cards;
+
+        const size_t n_packs = std::max<size_t>(1U, pack_ids.size());
+        for (size_t i = 0; i < n_packs; ++i) {
+            const int64_t pid = (i < pack_ids.size()) ? pack_ids[i] : 0LL;
+            const std::vector<OwnedPlayerCard> empty_cards;
+            const auto& cards_for_pack = (i < per_pack_cards.size()) ? per_pack_cards[i] : empty_cards;
+            for (const auto& c : cards_for_pack) {
+                all_cards.push_back(c);
+            }
+            display_pack_items.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeGroup(1, BuildPackItemViewListFieldsLocked(cards_for_pack, pid, {})),
+            }));
+        }
+
         display_pack_items.push_back(ProtoField::MakeGroup(2, {
             ProtoField::MakeVarint(1, kCurrencyCashGems),
             ProtoField::MakeVarint(2, gems_),
             ProtoField::MakeVarint(3, gems_),
         }));
-        if (!cards.empty()) {
+        display_pack_items.push_back(ProtoField::MakeGroup(2, {
+            ProtoField::MakeVarint(1, kCurrencyCoin),
+            ProtoField::MakeVarint(2, coins_),
+            ProtoField::MakeVarint(3, coins_),
+        }));
+
+        if (!all_cards.empty()) {
             std::vector<ProtoField> added_cards_grp;
-            added_cards_grp.reserve(cards.size());
-            for (const auto& c : cards) {
+            added_cards_grp.reserve(all_cards.size());
+            for (const auto& c : all_cards) {
                 added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
             }
             display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_cards_grp)));
@@ -2209,10 +2615,16 @@ private:
         }));
     }
 
+    void QueuePackRewardNotificationLocked(int64_t pack_id,
+                                           const std::vector<OwnedPlayerCard>& cards,
+                                           int64_t notif_type = 256LL) {
+        QueueMultiPackRewardNotificationLocked({pack_id}, {cards}, notif_type);
+    }
+
     // Syncs newly obtained PlayerCards into client RosterService without playing a duplicate pack animation
     void QueueCardsAddedOnlyNotificationLocked(const std::vector<OwnedPlayerCard>& cards) {
         if (cards.empty()) return;
-        const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         std::vector<ProtoField> added_cards_grp;
         added_cards_grp.reserve(cards.size());
         for (const auto& c : cards) {
@@ -2236,7 +2648,7 @@ private:
     }
 
     void QueueUserSnapshotNotificationLocked() {
-        const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         std::vector<ProtoField> user_fields;
         const std::string tpl = FindTemplateLocked("game/user/load", "game/user/load");
         if (!tpl.empty()) {
@@ -2265,17 +2677,23 @@ private:
     }
 
     std::string HandleStoreBuyLocked(const std::string& path, const std::string& query) {
-        // Parse buyId from game/store/buy/<buyId> or game/store/buy_with_wildcard/<buyId>/...
+        // Parse buyId from game/store/buy/<buyId>, buy_with_wildcard/<buyId>/..., purchase_custom_item/<buyId>, buy_mtx/<buyId>
         int64_t buy_id = -1115862184LL;
-        const std::string p1 = "game/store/buy/";
-        const std::string p2 = "game/store/buy_with_wildcard/";
+        static const char* const kBuyPrefixes[] = {
+            "game/store/buy/",
+            "game/store/buy_with_wildcard/",
+            "game/store/purchase_custom_item/",
+            "game/store/buy_mtx_consume/",
+            "game/store/buy_mtx/",
+        };
         std::string id_tok;
-        if (path.rfind(p1, 0) == 0) {
-            id_tok = path.substr(p1.size());
-        } else if (path.rfind(p2, 0) == 0) {
-            id_tok = path.substr(p2.size());
-            const size_t sl = id_tok.find('/');
-            if (sl != std::string::npos) id_tok.resize(sl);
+        for (const char* pfx : kBuyPrefixes) {
+            if (path.rfind(pfx, 0) == 0) {
+                id_tok = path.substr(std::strlen(pfx));
+                const size_t sl = id_tok.find('/');
+                if (sl != std::string::npos) id_tok.resize(sl);
+                break;
+            }
         }
         try {
             if (!id_tok.empty()) buy_id = std::stoll(id_tok);
@@ -2301,26 +2719,34 @@ private:
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
 
-        std::vector<int64_t> pack_ids;
+        std::vector<int64_t> base_pack_ids;
         auto it = offer_reward_packs_.find(buy_id);
         if (it != offer_reward_packs_.end() && !it->second.empty()) {
-            pack_ids = it->second;
+            base_pack_ids = it->second;
         } else {
-            pack_ids.push_back(buy_id);
+            base_pack_ids.push_back(buy_id);
         }
 
-        std::vector<OwnedPlayerCard> awarded_cards;
-        awarded_cards.reserve(static_cast<size_t>(count));
-        for (int i = 0; i < count; ++i) {
-            awarded_cards.push_back(AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3));
+        // Expand pack_ids `count` times so store/buy response entries and Notification 256 PackItemViewLists match 1:1!
+        std::vector<int64_t> expanded_pack_ids;
+        std::vector<std::vector<OwnedPlayerCard>> per_pack_cards;
+        expanded_pack_ids.reserve(base_pack_ids.size() * static_cast<size_t>(count));
+        per_pack_cards.reserve(base_pack_ids.size() * static_cast<size_t>(count));
+
+        for (int c = 0; c < count; ++c) {
+            for (int64_t pid : base_pack_ids) {
+                expanded_pack_ids.push_back(pid);
+                per_pack_cards.push_back({AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3)});
+            }
         }
 
-        QueuePackRewardNotificationLocked(pack_ids.front(), awarded_cards);
+        QueueMultiPackRewardNotificationLocked(expanded_pack_ids, per_pack_cards, 256LL);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
         std::vector<ProtoField> resp;
-        for (int64_t pid : pack_ids) {
+        resp.reserve(expanded_pack_ids.size());
+        for (int64_t pid : expanded_pack_ids) {
             resp.push_back(ProtoField::MakeGroup(1, {ProtoField::MakeVarint(3, pid)}));
         }
         return pb::SerializeMessage(resp);
@@ -2408,20 +2834,112 @@ private:
         return BuildPackItemViewListResponseLocked({added}, 0, {});
     }
 
+    struct StaticPoolScheduleEntry {
+        int64_t pool_id;
+        int64_t draw_limit;
+        int64_t begin_sec;
+        int64_t end_sec;
+        int64_t draw_rule_id;
+        int64_t ticket_curr_id;
+        int64_t alt_ticket_curr_id;
+    };
+
+    static const std::vector<StaticPoolScheduleEntry>& GetActivePlayerItemPools() {
+        static const std::vector<StaticPoolScheduleEntry> kPools = {
+            // Active S11 WW27 (Noel), WS27 (Winter Sale), STELLAR26 & Kickoff Pools verified from seq=246, 2061, 3465!
+            { 1116976264LL, 999LL, 1789002000LL, 1924991999LL,  270298059LL, -1579921728LL,           0LL},
+            { -396589400LL, 999LL, 1797469200LL, 1924991999LL,  402858832LL,  1822894268LL,           0LL}, // cardpool_S11_WW27_C
+            { -396589399LL, 999LL, 1797469200LL, 1924991999LL,  402858832LL,  1822894268LL,           0LL}, // cardpool_S11_WW27_D
+            { -396589398LL, 999LL, 1797469200LL, 1924991999LL,  402858832LL,  1822894268LL,           0LL}, // cardpool_S11_WW27_E
+            { -396589397LL, 999LL, 1797469200LL, 1924991999LL,  402858832LL,  1822894268LL,           0LL}, // cardpool_S11_WW27_F
+            { 1901218930LL, 999LL, 1797469200LL, 1924991999LL,  596589822LL,  1822894268LL,           0LL}, // cardpool_s11_WS27_1
+            { 1901218931LL, 999LL, 1797469200LL, 1924991999LL,  596589822LL,  1822894268LL,           0LL}, // cardpool_s11_WS27_2
+            {-1532274196LL, 999LL, 1797469200LL, 1924991999LL, 1082333038LL,  1822894268LL, -1082607864LL}, // cardpool_S11_STELLAR26_CAPRICORN
+            {-1977187489LL, 999LL, 1789002000LL, 1924991999LL, -194867669LL, -1579921728LL,           0LL}, // cardpool_s10_wd0910_kickoff
+            { 1862563689LL, 999LL, 1768266000LL, 1924991999LL,-1380885411LL, -1579921728LL,           0LL}, // cardpool_s10_kickoff
+        };
+        return kPools;
+    }
+
+    static int64_t LookupDrawRuleIdForPool(int64_t pool_id) {
+        for (const auto& p : GetActivePlayerItemPools()) {
+            if (p.pool_id == pool_id) return p.draw_rule_id;
+        }
+        return 402858832LL;
+    }
+
+    std::string HandlePlayerItemPoolGetDataLocked() const {
+        const auto& pools = GetActivePlayerItemPools();
+        std::vector<ProtoField> out;
+        std::map<int64_t, int32_t> rule_totals;
+
+        for (const auto& p : pools) {
+            int32_t drawn = 0;
+            auto dit = pool_draw_counts_.find(p.pool_id);
+            if (dit != pool_draw_counts_.end()) {
+                drawn = dit->second % 500;
+            }
+            rule_totals[p.draw_rule_id] += drawn;
+            out.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, p.pool_id),
+                ProtoField::MakeVarint(2, drawn),
+            }));
+        }
+
+        for (const auto& [rule_id, r_cnt] : rule_totals) {
+            if (r_cnt > 0) {
+                out.push_back(ProtoField::MakeGroup(2, {
+                    ProtoField::MakeVarint(1, rule_id),
+                    ProtoField::MakeVarint(2, r_cnt),
+                    ProtoField::MakeVarint(3, r_cnt),
+                    ProtoField::MakeVarint(3, 0LL),
+                    ProtoField::MakeVarint(3, 0LL),
+                }));
+            }
+        }
+
+        for (const auto& p : pools) {
+            std::vector<ProtoField> def_grp = {
+                ProtoField::MakeVarint(1, p.pool_id),
+                ProtoField::MakeVarint(2, p.draw_limit),
+                ProtoField::MakeVarint(3, p.begin_sec),
+                ProtoField::MakeVarint(4, p.end_sec),
+                ProtoField::MakeVarint(5, p.draw_rule_id),
+                ProtoField::MakeVarint(6, p.ticket_curr_id),
+            };
+            if (p.alt_ticket_curr_id != 0) {
+                def_grp.push_back(ProtoField::MakeVarint(7, p.alt_ticket_curr_id));
+            }
+            out.push_back(ProtoField::MakeGroup(3, std::move(def_grp)));
+        }
+        return pb::SerializeMessage(out);
+    }
+
     std::string HandlePlayerItemPoolPurchaseLocked(const std::string& plain_req) {
         // Verified from golden captures (seq=2168, 3566, 3830):
-        // Request has poolId (f1) and drawCount (f2 or f3). Delivers Superstar cards via Notification 13003 + 256!
+        //   Request: { f1: poolId, f2: drawType (1 = PLAYER_ITEM_POOL_ONE -> 1 card, 2 = PLAYER_ITEM_POOL_TEN -> 10 cards!), f3: backCurrencyId }
+        //   Response: { f1 GROUP: { f1: poolId, f2: totalDrawn }, f2 GROUP: { f1: drawRuleId, f2: total, repeated f3: tierCounts }, repeated f3: tierPerCard }
         int64_t pool_id = 1116976264LL;
         int32_t draw_count = 1;
         for (const auto& f : pb::ParseRequestPayload(plain_req)) {
             if (f.field_num == 1 && f.wire_type == 0 && f.SignedVarint() != 0) {
                 pool_id = f.SignedVarint();
-            } else if ((f.field_num == 2 || f.field_num == 3) && f.wire_type == 0 &&
-                       f.SignedVarint() >= 1 && f.SignedVarint() <= 20) {
-                draw_count = static_cast<int32_t>(f.SignedVarint());
+            } else if (f.field_num == 2 && f.wire_type == 0) {
+                const int64_t dt = f.SignedVarint();
+                if (dt == 2LL || dt == 10LL) {
+                    draw_count = 10;
+                } else if (dt > 2LL && dt <= 20LL) {
+                    draw_count = static_cast<int32_t>(dt);
+                } else {
+                    draw_count = 1;
+                }
             }
         }
-        const int32_t new_total = (pool_draw_counts_[pool_id] += draw_count);
+        int32_t& slot_cnt = pool_draw_counts_[pool_id];
+        if (slot_cnt + draw_count >= 900) slot_cnt = 0; // Keep below 999 limit for infinite drawing!
+        const int32_t new_total = (slot_cnt += draw_count);
+        const int64_t rule_id = LookupDrawRuleIdForPool(pool_id);
+
         std::vector<OwnedPlayerCard> awarded;
         awarded.reserve(static_cast<size_t>(draw_count));
         for (int32_t i = 0; i < draw_count; ++i) {
@@ -2441,7 +2959,7 @@ private:
                 ProtoField::MakeVarint(2, new_total),
             }),
             ProtoField::MakeGroup(2, {
-                ProtoField::MakeVarint(1, 270298059LL),
+                ProtoField::MakeVarint(1, rule_id),
                 ProtoField::MakeVarint(2, new_total),
                 ProtoField::MakeVarint(3, new_total),
                 ProtoField::MakeVarint(3, 0LL),
@@ -2469,7 +2987,7 @@ private:
     // Full Premium Star Pass (StarPass10005)
     // ------------------------------------------------------------------------
     std::vector<ProtoField> BuildStarPassRecordFieldsLocked() const {
-        const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         const int64_t exp_sec = now_sec + 90LL * 86400LL;
         return {
             ProtoField::MakeVarint(1, 10005LL),                     // StarPass10005 (WW27)
@@ -3957,7 +4475,7 @@ private:
             const std::string disk_schema = j.value("schema_version", std::string(""));
             unlocked_keys_ = baseline_unlock_keys_;
             EnsureMandatoryUnlockKeysLocked();
-            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4") &&
+            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4" || disk_schema == "2.0.5") &&
                 j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
                     if (uk.is_string()) {
@@ -4053,7 +4571,7 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.4";
+            j["schema_version"] = "2.0.5";
             j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
             j["team_id"] = team_id_;
             j["lineup_name"] = util::SanitizeUtf8(lineup_name_);
@@ -4210,6 +4728,7 @@ private:
     std::unordered_map<int64_t, int64_t> template_starter_slots_;
     std::unordered_map<int64_t, std::vector<int64_t>> pending_selectable_packs_;
     std::unordered_map<int64_t, int32_t> pool_draw_counts_;
+    std::unordered_map<int64_t, BoxGachaRuntimeState> box_gacha_states_;
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};

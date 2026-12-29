@@ -280,7 +280,10 @@ void TestConnectionCloseEofFlush() {
 void TestConfigDomainInterceptionAndRegionRewrite() {
     const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    assert(cfg.schema_version == "2.0.4");
+    assert(cfg.schema_version == "2.0.5");
+    assert(cfg.spoof_country_iso2 == "SG");
+    assert(cfg.spoof_country_iso3 == "SGP");
+    assert(cfg.spoof_mcc == "525");
     assert(cfg.IsLocalSandboxMode() == true);
     assert(cfg.log_all_requests == false);
     assert(cfg.ShouldInterceptForLocalSandbox("fcm23.prod.eacn.ea.com") == true);
@@ -297,16 +300,17 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
 
     assert(cfg.SaveToFile(temp_file.string()));
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.schema_version == "2.0.4");
+    assert(loaded.schema_version == "2.0.5");
+    assert(loaded.spoof_country_iso2 == "SG");
     assert(loaded.IsLocalSandboxMode() == true);
     assert(loaded.ShouldInterceptForLocalSandbox("fcm23-prod-webevent.prod.eacn.ea.com") == true);
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
 
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
-        "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm", "US");
-    assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=US&lang=en&countryCode=US");
-    std::cout << "[PASS]  7/24 RuntimeConfig v2.0.4 domain routing (fcm23 + WebEvents local, direct CDN passthrough)\n";
+        "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm");
+    assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=SG&lang=en&countryCode=SG");
+    std::cout << "[PASS]  7/28 RuntimeConfig v2.0.5 domain routing & SG APAC region rewrite verified\n";
 }
 
 // ============================================================================
@@ -1372,7 +1376,7 @@ void TestLegacyStateBloatMigrationAndWarmRestartBootCycle() {
     {
         std::ifstream ifs(state_file, std::ios::in | std::ios::binary);
         const auto migrated = nlohmann::json::parse(ifs);
-        assert(migrated["schema_version"] == "2.0.4");
+        assert(migrated["schema_version"] == "2.0.5");
         assert(migrated["unlocked_keys"].size() >= 145 && migrated["unlocked_keys"].size() <= 220);
     }
 
@@ -1715,7 +1719,424 @@ void TestAllUnmentionedInteractiveFeaturesEndToEnd() {
     assert(!feat_res[26].second.empty()); // user/search returned UserList!
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 24/24 All interactive features (PVE Match, Formation, Dismantle, StarScout, TeamBadge, LockerRoom, Stadiums, Watchlist, Daily/Inbox/Search) verified\n";
+    std::cout << "[PASS] 24/28 All interactive features (PVE Match, Formation, Dismantle, StarScout, TeamBadge, LockerRoom, Stadiums, Watchlist, Daily/Inbox/Search) verified\n";
+}
+
+void TestServerTimeZigZagSint64OddEvenMsAndActiveWindow() {
+    // 1. Verify ZigZag sint64 round-trip on both EVEN (.172) and ODD (.393) millisecond timestamps
+    //    matching exact timestamps from user's LocalSandbox_(3).zip Session 1 & Session 2!
+    constexpr int64_t kSession1EvenMs = 1798581170172LL; // 2026-12-29T21:52:50.172Z
+    constexpr int64_t kSession2OddMs  = 1798581210393LL; // 2026-12-29T21:53:30.393Z
+    constexpr int64_t kFuture2029Ms   = 1888888888999LL; // Odd ms years in the future
+
+    const uint64_t zz_even = pb::EncodeZigZag64(kSession1EvenMs);
+    const uint64_t zz_odd  = pb::EncodeZigZag64(kSession2OddMs);
+    assert((zz_even & 1ULL) == 0ULL);
+    assert((zz_odd & 1ULL) == 0ULL); // Positive sint64 ZigZag wire values are ALWAYS even!
+    assert(pb::DecodeZigZag64(zz_even) == kSession1EvenMs);
+    assert(pb::DecodeZigZag64(zz_odd) == kSession2OddMs);
+    assert(pb::DecodeZigZag64(pb::EncodeZigZag64(-123456789LL)) == -123456789LL);
+
+    // 2. Verify EffectiveSandboxEpochMs anchors out-of-window future timestamps into Dec 2026 APAC active window
+    const uint64_t clamped_future =
+        fcmobile::sandbox::FCMobileRichSandboxEngine::EffectiveSandboxEpochMs(static_cast<uint64_t>(kFuture2029Ms));
+    assert(clamped_future >= 1798340000000ULL && clamped_future <= 1798660000000ULL);
+
+    // 3. Call actual game/system/getServerTime RPC and decode f7 with client's exact ZigZag sint64 reader!
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    const auto res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/system/getServerTime", "", false},
+        })),
+        {false});
+    assert(res.size() == 1 && res[0].first == 200 && !res[0].second.empty());
+
+    std::vector<ProtoField> variant_fields;
+    assert(pb::ParseMessage(res[0].second, variant_fields));
+    bool found_f7 = false;
+    int64_t client_decoded_ms = 0;
+    for (const auto& f : variant_fields) {
+        if (f.field_num == 7 && f.wire_type == 0) {
+            found_f7 = true;
+            client_decoded_ms = pb::DecodeZigZag64(f.varint_val);
+        }
+    }
+    assert(found_f7);
+    // Client Date.fromTime(client_decoded_ms) MUST receive positive Dec 2026 epoch (never 1998, never negative 1941!)
+    assert(client_decoded_ms >= 1798340000000LL && client_decoded_ms <= 1798660000000LL);
+    const int64_t server_sec = client_decoded_ms / 1000LL;
+    // Verify active against RTAC (begin=1797469200, end=1818032400), WW27 Noel (end=1799888400) & WS27 Pool (end=1798678800)!
+    assert(server_sec >= 1798333200LL && server_sec < 1798678800LL);
+    std::cout << "[PASS] 25/28 game/system/getServerTime ZigZag sint64 (even+odd ms safe) & Dec 2026 active event window verified\n";
+}
+
+void TestMultiPackStoreBundlesAndCampaignEmbeddedOffers() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+
+    // 1. Purchase 2-pack converted MTX bundle IOS_ANDROID_MTX_WS26_123PLUS_PLAYER_OFFER (1030448832 -> [1535772336, 1358692958])
+    //    AND 2-pack WS27_DAILY_OFFER (-1115862184 -> [-1115862184, -1943612438]) with count=2!
+    const size_t cards_t0 = engine.OwnedExtraCardCount();
+    const auto res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/store/buy/1030448832?count=1&click_source=STORE", "", false},
+            {"game/notification/unread/101", "", false},
+            {"game/store/buy/-1115862184?count=2&click_source=STORE", "", false},
+            {"game/notification/unread/102", "", false},
+            {"game/store/buy_with_wildcard/1442975354/campaign/-26407988/chapter/343090628/stanza/1?count=1", "", false},
+            {"game/notification/unread/103", "", false},
+        })),
+        std::vector<bool>(6, false));
+    assert(res.size() == 6);
+    for (const auto& r : res) assert(r.first == 200 && !r.second.empty());
+
+    auto extract_buy_pids = [](const std::string& raw) {
+        std::vector<ProtoField> top;
+        assert(pb::ParseMessage(raw, top));
+        std::vector<int64_t> pids;
+        for (const auto& f : top) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                for (const auto& sf : f.group_fields) {
+                    if (sf.field_num == 3 && sf.wire_type == 0) pids.push_back(sf.SignedVarint());
+                }
+            }
+        }
+        return pids;
+    };
+
+    auto extract_notif_pack_f14s = [](const std::string& raw) {
+        std::vector<ProtoField> top;
+        assert(pb::ParseMessage(raw, top));
+        std::vector<int64_t> f14s;
+        for (const auto& nf : top) {
+            if (nf.field_num == 1 && nf.wire_type == 3) {
+                int64_t ntype = 0;
+                for (const auto& sf : nf.group_fields) {
+                    if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
+                }
+                if (ntype != 256LL) continue;
+                for (const auto& sf : nf.group_fields) {
+                    if (sf.field_num == 64 && sf.wire_type == 3) {
+                        for (const auto& df : sf.group_fields) {
+                            if (df.field_num == 1 && df.wire_type == 3) {
+                                for (const auto& pl : df.group_fields) {
+                                    if (pl.field_num == 1 && pl.wire_type == 3) {
+                                        for (const auto& lf : pl.group_fields) {
+                                            if (lf.field_num == 14 && lf.wire_type == 0) {
+                                                f14s.push_back(lf.SignedVarint());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return f14s;
+    };
+
+    // Buy #1: 2-pack MTX offer -> 2 returned pack IDs === 2 DisplayPackItems.f1 entries!
+    const auto buy1_pids = extract_buy_pids(res[0].second);
+    const auto notif1_pids = extract_notif_pack_f14s(res[1].second);
+    assert((buy1_pids == std::vector<int64_t>{1535772336LL, 1358692958LL}));
+    assert(notif1_pids == buy1_pids);
+
+    // Buy #2: 2-pack WS27_DAILY_OFFER with count=2 -> 4 returned pack IDs === 4 DisplayPackItems.f1 entries!
+    const auto buy2_pids = extract_buy_pids(res[2].second);
+    const auto notif2_pids = extract_notif_pack_f14s(res[3].second);
+    assert((buy2_pids == std::vector<int64_t>{-1115862184LL, -1943612438LL, -1115862184LL, -1943612438LL}));
+    assert(notif2_pids == buy2_pids);
+
+    // Buy #3: Embedded RTAC Australia reward offer -> 1 returned pack ID === 1 DisplayPackItems.f1 entry!
+    const auto buy3_pids = extract_buy_pids(res[4].second);
+    const auto notif3_pids = extract_notif_pack_f14s(res[5].second);
+    assert((buy3_pids == std::vector<int64_t>{1442975354LL}));
+    assert(notif3_pids == buy3_pids);
+
+    assert(engine.OwnedExtraCardCount() == cards_t0 + 2 + 4 + 1);
+    std::cout << "[PASS] 26/28 Multi-pack MTX/Store bundles & Campaign embedded offers match Notification 256 PackItemViewLists 1:1\n";
+}
+
+void TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+
+    // 1. Verify Road to Australia (343090628), Thailand (343108466), Japan (343098654) & Noel WW27 (2677029)
+    const auto camp_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/campaign/getMegaForCampaign/-26407988", "", false},
+            {"game/campaign/-26407988/chapter/343090628/getMega", "", false},
+            {"game/campaign/-26407988/chapter/343108466/getMega", "", false},
+            {"game/campaign/-26407988/chapter/343098654/getMega", "", false},
+            {"game/campaign/getMegaForCampaign/2677029", "", false},
+        })),
+        std::vector<bool>(5, false));
+    assert(camp_res.size() == 5);
+    for (const auto& r : camp_res) assert(r.first == 200 && !r.second.empty());
+
+    auto verify_single_chapter = [](const std::string& raw, int64_t expected_chap_id, const std::string& expected_chap_name) {
+        std::vector<ProtoField> ch;
+        assert(pb::ParseMessage(raw, ch));
+        int64_t got_chap_id = 0;
+        std::string got_chap_name;
+        size_t stanza_cnt = 0;
+        for (const auto& f : ch) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                for (const auto& sf : f.group_fields) {
+                    if (sf.field_num == 3 && sf.wire_type == 0) got_chap_id = sf.SignedVarint();
+                    else if (sf.field_num == 4 && sf.wire_type == 2) got_chap_name = sf.bytes_val;
+                    else if (sf.field_num == 5 && sf.wire_type == 3) {
+                        ++stanza_cnt;
+                        int64_t unl = 0;
+                        for (const auto& stf : sf.group_fields) {
+                            if (stf.field_num == 10 && stf.wire_type == 0) unl = stf.SignedVarint();
+                            assert(stf.field_num != 14); // lockText stripped
+                        }
+                        assert(unl == 1LL);
+                    }
+                }
+            }
+        }
+        assert(got_chap_id == expected_chap_id);
+        assert(got_chap_name == expected_chap_name);
+        assert(stanza_cnt >= 3);
+    };
+
+    verify_single_chapter(camp_res[1].second, 343090628LL, "RTAC_AUS");
+    verify_single_chapter(camp_res[2].second, 343108466LL, "RTAC_THA");
+    verify_single_chapter(camp_res[3].second, 343098654LL, "RTAC_JAP");
+    assert(camp_res[4].second.size() > 250000); // Full WW27 Noel MegaCampaign unlocked
+    assert(camp_res[4].second.find("3PP_SILVER") == std::string::npos);
+
+    // 2. Verify ALL 9 BoxGacha boxes (BoxGacha_WW27_01..06 & BoxGacha_WS27_01..03): getInfo -> removeReward -> single & 10x purchase!
+    const std::vector<std::pair<std::string, size_t>> all_boxes = {
+        {"BoxGacha_WW27_01", 12}, {"BoxGacha_WW27_02", 12}, {"BoxGacha_WW27_03", 12},
+        {"BoxGacha_WW27_04", 12}, {"BoxGacha_WW27_05", 12}, {"BoxGacha_WW27_06", 12},
+        {"BoxGacha_WS27_01", 15}, {"BoxGacha_WS27_02", 15}, {"BoxGacha_WS27_03", 15},
+    };
+    for (const auto& [bname, slot_cnt] : all_boxes) {
+        const int64_t bid = ClientJavaHashCode(bname);
+        const int64_t r1_hash = ClientJavaHashCode(bname + "_reward1");
+
+        int st = 0;
+        std::string ct, info_body;
+        engine.DispatchHttpRequest(
+            "POST", "/livebox/c/boxGacha/getInfo",
+            pb::SerializeMessage({ProtoField::MakeVarint(1, bid)}),
+            st, ct, info_body);
+        assert(st == 200 && !info_body.empty());
+        std::vector<ProtoField> info_pb;
+        assert(pb::ParseMessage(info_body, info_pb));
+        size_t f3_unclaimed = 0;
+        bool saw_r1 = false;
+        for (const auto& f : info_pb) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                for (const auto& uf : f.group_fields) {
+                    if (uf.field_num == 3 && uf.wire_type == 0) {
+                        ++f3_unclaimed;
+                        if (uf.SignedVarint() == r1_hash) saw_r1 = true;
+                    }
+                }
+            }
+        }
+        assert(f3_unclaimed == slot_cnt && saw_r1);
+
+        // Remove reward1, then draw single (purchaseType=1)
+        std::string rem_body, pur_body;
+        engine.DispatchHttpRequest(
+            "POST", "/livebox/c/boxGacha/removeReward",
+            pb::SerializeMessage({ProtoField::MakeVarint(1, bid), ProtoField::MakeVarint(2, r1_hash)}),
+            st, ct, rem_body);
+        assert(st == 200 && !rem_body.empty());
+
+        engine.DispatchHttpRequest(
+            "POST", "/livebox/c/boxGacha/purchase",
+            pb::SerializeMessage({ProtoField::MakeVarint(1, bid), ProtoField::MakeVarint(2, 1LL)}),
+            st, ct, pur_body);
+        assert(st == 200 && !pur_body.empty());
+        std::vector<ProtoField> pur_pb;
+        assert(pb::ParseMessage(pur_body, pur_pb));
+        int64_t won_f3 = 0;
+        for (const auto& f : pur_pb) {
+            if (f.field_num == 3 && f.wire_type == 0) won_f3 = f.SignedVarint();
+        }
+        assert(won_f3 == ClientJavaHashCode(bname + "_reward2")); // reward1 was removed, so reward2 won!
+    }
+
+    // Drain notifications before testing PlayerItemPool DrawType=2 (10-draw enum!)
+    (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/notification/unread/500", "", false}}));
+
+    // 3. Verify game/playerItemPool/getData & game/playerItemPool/purchase with DrawType=2 (PLAYER_ITEM_POOL_TEN -> MUST draw 10 cards!)
+    const size_t cards_before_pool = engine.OwnedExtraCardCount();
+    const std::string ws27_ten_draw_req = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, 1901218930LL), // cardpool_s11_WS27_1
+        ProtoField::MakeVarint(2, 2LL),          // DrawType.PLAYER_ITEM_POOL_TEN == 2 (enum, NOT 2 cards!)
+        ProtoField::MakeVarint(3, 0LL),
+    });
+    const auto pool_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/playerItemPool/getData", "", false},
+            {"game/playerItemPool/purchase", ws27_ten_draw_req, false},
+        })),
+        {false, false});
+    assert(pool_res.size() == 2);
+    assert(pool_res[0].first == 200 && !pool_res[0].second.empty());
+    assert(pool_res[1].first == 200 && !pool_res[1].second.empty());
+
+    // Must have awarded 10 Superstar cards (not 2!) and emitted 10 tier varints (f3) + drawRuleId == 596589822!
+    assert(engine.OwnedExtraCardCount() == cards_before_pool + 10);
+    std::vector<ProtoField> pool_pur_pb;
+    assert(pb::ParseMessage(pool_res[1].second, pool_pur_pb));
+    size_t f3_tiers = 0;
+    int64_t f2_rule_id = 0;
+    for (const auto& f : pool_pur_pb) {
+        if (f.field_num == 3 && f.wire_type == 0) ++f3_tiers;
+        if (f.field_num == 2 && f.wire_type == 3) {
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) f2_rule_id = sf.SignedVarint();
+            }
+        }
+    }
+    assert(f3_tiers == 10U);
+    assert(f2_rule_id == 596589822LL);
+    std::cout << "[PASS] 27/28 RTAC (AU/TH/JP), Noel WW27, all 9 BoxGacha pools & PlayerItemPool DrawType=2 (10-draw) verified\n";
+}
+
+void TestRealDeviceSnapshotV204WarmReEntryAndSystemSettingsDom() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v204_reentry";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    // 1. Write exact sandbox_state.json from user's LocalSandbox_(3).zip (v2.0.4 after buying 1 pack -> extra_card 50000)
+    {
+        nlohmann::json snap = {
+            {"account_level", 60},
+            {"active_gameplan_id", 0},
+            {"card_upgrades", nlohmann::json::object()},
+            {"club_name", "TranTrong FC"},
+            {"coins", 999999999},
+            {"credit", "Tran Trong"},
+            {"current_scout_card_def_id", 24055214},
+            {"equipped_badges", nlohmann::json::object()},
+            {"extra_cards", nlohmann::json::array({
+                {{"card_def_id", 24055214}, {"instance_id", 50000}, {"level", 0}, {"obtained_ms", 1798581186321LL}, {"rank", 3}}
+            })},
+            {"fc_points", 999999999},
+            {"gems", 999999999},
+            {"liked_card_ids", nlohmann::json::array()},
+            {"lineup_name", ""},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"locker_ball_id", 1015},
+            {"market_orders", nlohmann::json::array()},
+            {"next_card_instance_id", 50001},
+            {"next_order_id", 900001},
+            {"schema_version", "2.0.4"},
+            {"selected_stadium_id", 0},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"starpass_level", 100},
+            {"starpass_normal_claimed", 0},
+            {"starpass_premium", true},
+            {"starpass_premium_claimed", 0},
+            {"team_id", 243},
+            {"unlocked_keys", nlohmann::json::array({"W_TUT_WW27_C1_TUTORIAL_COMPLETE", "FEATURE_LIVEEVENT_KEY"})},
+            {"user_logo_id", 0},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << snap.dump(2);
+    }
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+
+    // 2. Verify clean DOM settings on /g/game/system/settings & game/system/settings/authenticated
+    int st = 0;
+    std::string ct, http_settings;
+    engine.DispatchHttpRequest("POST", "/g/game/system/settings", "", st, ct, http_settings);
+    assert(st == 200);
+    std::vector<ProtoField> settings_pb;
+    assert(pb::ParseMessage(http_settings, settings_pb));
+    std::map<std::string, std::string> kv_map;
+    for (const auto& f : settings_pb) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            std::string k, v;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 2) k = sf.bytes_val;
+                else if (sf.field_num == 2 && sf.wire_type == 2) v = sf.bytes_val;
+            }
+            if (!k.empty()) kv_map[k] = v;
+        }
+    }
+    assert(kv_map["batch_checksum_enabled"] == "false");
+    assert(kv_map["batch_retry_enabled"] == "false");
+    assert(kv_map["durable_rpc_outbox_enabled"] == "false");
+    assert(kv_map["http2_connection_manager_enabled"] == "false");
+    assert(kv_map["http2_server_enabled"] == "false");
+    assert(kv_map["country_code"] == "SG");
+    assert(kv_map["disableTutorials"] == "true");
+
+    // 3. Replay Session 2 warm re-entry batch and verify card 50000 is unlocked (f7 == 0), SG region & all 24+ event tokens present!
+    const auto warm_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/system/getServerTime", "", false},
+            {"game/user/load", "", false},
+            {"game/user/roster", "", false},
+            {"game/system/settings/authenticated", "", false},
+        })),
+        {false, false, false, false});
+    assert(warm_res.size() == 4);
+    for (const auto& r : warm_res) assert(r.first == 200 && !r.second.empty());
+
+    // Check User SG region & pre-filled WW27 + RTAC + Pool tokens
+    std::vector<ProtoField> u_pb;
+    assert(pb::ParseMessage(warm_res[1].second, u_pb));
+    std::string u_cc;
+    std::map<int64_t, int64_t> u_currs;
+    for (const auto& f : u_pb) {
+        if (f.field_num == 280 && f.wire_type == 2) u_cc = f.bytes_val;
+        else if (f.field_num == 59 && f.wire_type == 3) {
+            int64_t cid = 0, amt = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) cid = sf.SignedVarint();
+                else if (sf.field_num == 2 && sf.wire_type == 0) amt = sf.SignedVarint();
+            }
+            if (cid != 0) u_currs[cid] = amt;
+        }
+    }
+    assert(u_cc == "SG");
+    assert(u_currs[1822894268LL] == fcmobile::sandbox::kRichTokenCap);  // WW27/WS27 Pool Ticket
+    assert(u_currs[-1232482753LL] == fcmobile::sandbox::kRichTokenCap); // WW27_TOKEN
+    assert(u_currs[746659594LL] == fcmobile::sandbox::kRichTokenCap);   // RTAC_AUS_TEAM_POINTS
+    assert(u_currs[-1706012744LL] == fcmobile::sandbox::kRichTokenCap); // RTAC_THA_TEAM_POINTS
+    assert(u_currs[-463796380LL] == fcmobile::sandbox::kRichTokenCap);  // RTAC_JAP_TEAM_POINTS
+
+    // Check Roster card 50000 exists and has _isLocked (f7) == 0!
+    std::vector<ProtoField> r_pb;
+    assert(pb::ParseMessage(warm_res[2].second, r_pb));
+    bool found_50000_unlocked = false;
+    for (const auto& f : r_pb) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            for (const auto& cf : f.group_fields) {
+                if (cf.field_num == 1 && cf.wire_type == 3) {
+                    int64_t inst = 0, locked = -1;
+                    for (const auto& pf : cf.group_fields) {
+                        if (pf.field_num == 1 && pf.wire_type == 0) inst = pf.SignedVarint();
+                        else if (pf.field_num == 7 && pf.wire_type == 0) locked = pf.SignedVarint();
+                    }
+                    if (inst == 50000LL && locked == 0LL) found_50000_unlocked = true;
+                }
+            }
+        }
+    }
+    assert(found_50000_unlocked);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 28/28 Real-device LocalSandbox_(3).zip warm re-entry, DOM system/settings (H2=false, SG) & unlocked cards verified\n";
 }
 
 } // namespace
@@ -1746,7 +2167,11 @@ int main() {
     TestAll13WebEventEndpointsAndLiveEventGallery();
     Test24ConcurrentKeepAliveConnectionsAndAbruptCloses();
     TestAllUnmentionedInteractiveFeaturesEndToEnd();
+    TestServerTimeZigZagSint64OddEvenMsAndActiveWindow();
+    TestMultiPackStoreBundlesAndCampaignEmbeddedOffers();
+    TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools();
+    TestRealDeviceSnapshotV204WarmReEntryAndSystemSettingsDom();
 
-    std::cout << "ALL 24/24 FCMOBILE v2.0.4 RICH SANDBOX END-TO-END TESTS PASSED.\n";
+    std::cout << "ALL 28/28 FCMOBILE v2.0.5 RICH SANDBOX END-TO-END TESTS PASSED.\n";
     return 0;
 }

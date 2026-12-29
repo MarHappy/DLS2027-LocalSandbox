@@ -486,15 +486,15 @@ private:
 };
 
 struct RuntimeConfig {
-    std::string schema_version = "2.0.4";
+    std::string schema_version = "2.0.5";
     std::string network_mode = "local_sandbox"; // "local_sandbox" | "passthrough_capture"
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30
     bool ultra_graphics_unlock = true;
     bool bypass_region_lock = true;
-    std::string spoof_country_iso2 = "US";
-    std::string spoof_country_iso3 = "USA";
-    std::string spoof_mcc = "310";
+    std::string spoof_country_iso2 = "SG";
+    std::string spoof_country_iso3 = "SGP";
+    std::string spoof_mcc = "525";
     bool block_ads = true;
     bool log_all_requests = false;
     size_t max_capture_body_bytes = 4 * 1024 * 1024;
@@ -629,7 +629,7 @@ struct RuntimeConfig {
     }
 
     static std::string RewriteBlockedRegionQuery(const std::string& uri,
-                                                 const std::string& replacement_iso2 = "US") {
+                                                 const std::string& replacement_iso2 = "SG") {
         const size_t qpos = uri.find('?');
         if (qpos == std::string::npos) return uri;
         std::string out = uri.substr(0, qpos + 1);

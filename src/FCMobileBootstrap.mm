@@ -495,7 +495,7 @@ void InstallSecureTransportAndNSURLHooks(const fcmobile::RuntimeConfig& cfg) {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "NSURLSession v2.0.4 sandbox router active (CDN direct passthrough + WebEvents)");
+        "Network", "NSURLSession v2.0.5 sandbox router active (CDN direct passthrough + WebEvents)");
 }
 
 // ============================================================================
@@ -535,12 +535,12 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "logs" / "boot_trace.log").string();
         fcmobile::BootTraceLogger::Instance().Initialize(boot_log_path);
         fcmobile::BootTraceLogger::Instance().Log(
-            "BOOT", "FCMobileLocalSandbox v2.0.4 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
+            "BOOT", "FCMobileLocalSandbox v2.0.5 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
 
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.4 local_sandbox + WebEvents!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.5 local_sandbox + SG APAC region!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         const std::string user_baseline_override =
@@ -548,11 +548,14 @@ static void FCMobileSandboxConstructor() {
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.4") {
-                cfg.schema_version = "2.0.4";
+            if (cfg.schema_version != "2.0.5") {
+                cfg.schema_version = "2.0.5";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
+                cfg.spoof_country_iso2 = "SG";
+                cfg.spoof_country_iso3 = "SGP";
+                cfg.spoof_mcc = "525";
                 cfg.log_all_requests = false;
                 cfg.sandbox_intercept_domains = {
                     "fcm23.prod.eacn.ea.com",
@@ -568,7 +571,10 @@ static void FCMobileSandboxConstructor() {
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
                 cfg = fcmobile::RuntimeConfig::LoadFromFile(bundledCfg.UTF8String);
             }
-            cfg.schema_version = "2.0.4";
+            cfg.schema_version = "2.0.5";
+            cfg.spoof_country_iso2 = "SG";
+            cfg.spoof_country_iso3 = "SGP";
+            cfg.spoof_mcc = "525";
             cfg.sandbox_intercept_domains = {
                 "fcm23.prod.eacn.ea.com",
                 "fcm23-prod-webevent.prod.eacn.ea.com"
@@ -582,7 +588,8 @@ static void FCMobileSandboxConstructor() {
             NSString* libDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
             NSString* appSupDir = [libDir stringByAppendingPathComponent:@"Application Support"];
             NSString* cacheDir = [libDir stringByAppendingPathComponent:@"Caches"];
-            for (NSString* searchRoot in @[ docRoot, libDir, appSupDir, cacheDir ]) {
+            NSString* cacheFcmDir = [cacheDir stringByAppendingPathComponent:@"cache_fcm"];
+            for (NSString* searchRoot in @[ docRoot, libDir, appSupDir, cacheDir, cacheFcmDir ]) {
                 if (!searchRoot.length) continue;
                 const std::filesystem::path rootP(searchRoot.UTF8String);
                 if (!std::filesystem::exists(rootP, ec)) continue;
@@ -616,7 +623,7 @@ static void FCMobileSandboxConstructor() {
 
         fcmobile::BootTraceLogger::Instance().Log(
             "Sandbox",
-            std::string("RichSandboxEngine v2.0.4 ready (baseline=") +
+            std::string("RichSandboxEngine v2.0.5 ready (baseline=") +
                 (loaded_bl ? "OK" : "FALLBACK") +
                 ", mode=" + cfg.network_mode + ")");
 
