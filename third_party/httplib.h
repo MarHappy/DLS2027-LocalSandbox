@@ -6810,6 +6810,11 @@ inline bool Server::listen_internal() {
         tv.tv_usec = static_cast<decltype(tv.tv_usec)>(write_timeout_usec_);
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
                    reinterpret_cast<const void *>(&tv), sizeof(tv));
+#ifdef SO_NOSIGPIPE
+        int nosigpipe = 1;
+        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE,
+                   reinterpret_cast<const void *>(&nosigpipe), sizeof(nosigpipe));
+#endif
 #endif
       }
 

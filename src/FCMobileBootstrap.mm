@@ -495,7 +495,7 @@ void InstallSecureTransportAndNSURLHooks(const fcmobile::RuntimeConfig& cfg) {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "NSURLSession v2.0.3 sandbox router active (CDN direct passthrough)");
+        "Network", "NSURLSession v2.0.4 sandbox router active (CDN direct passthrough + WebEvents)");
 }
 
 // ============================================================================
@@ -520,6 +520,10 @@ void FCMobileUncaughtExceptionHandler(NSException* exception) {
 
 __attribute__((constructor))
 static void FCMobileSandboxConstructor() {
+#ifdef SIGPIPE
+    // Prevent fatal iOS SIGPIPE termination when DirtySDK closes idle loopback keep-alive sockets!
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     @autoreleasepool {
         NSArray<NSString*>* docs =
             NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -531,39 +535,54 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "logs" / "boot_trace.log").string();
         fcmobile::BootTraceLogger::Instance().Initialize(boot_log_path);
         fcmobile::BootTraceLogger::Instance().Log(
-            "BOOT", "FCMobileLocalSandbox v2.0 constructor initialized (com.ea.ios.fifamobile v28.0.01)");
+            "BOOT", "FCMobileLocalSandbox v2.0.4 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
 
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.3 local_sandbox!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.4 local_sandbox + WebEvents!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
+        const std::string user_baseline_override =
+            (std::filesystem::path(sandbox_root_cpp) / "fcmobile_baseline.bin").string();
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.3") {
-                cfg.schema_version = "2.0.3";
+            if (cfg.schema_version != "2.0.4") {
+                cfg.schema_version = "2.0.4";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
                 cfg.log_all_requests = false;
+                cfg.sandbox_intercept_domains = {
+                    "fcm23.prod.eacn.ea.com",
+                    "fcm23-prod-webevent.prod.eacn.ea.com"
+                };
                 cfg.capture_domains = {"ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com"};
                 cfg.SaveToFile(user_cfg_path);
+                std::error_code rm_ec;
+                std::filesystem::remove(user_baseline_override, rm_ec);
             }
         } else {
             NSString* bundledCfg = [[NSBundle mainBundle] pathForResource:@"fcmobile_config" ofType:@"json"];
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
                 cfg = fcmobile::RuntimeConfig::LoadFromFile(bundledCfg.UTF8String);
             }
-            cfg.schema_version = "2.0.3";
+            cfg.schema_version = "2.0.4";
+            cfg.sandbox_intercept_domains = {
+                "fcm23.prod.eacn.ea.com",
+                "fcm23-prod-webevent.prod.eacn.ea.com"
+            };
             cfg.SaveToFile(user_cfg_path);
         }
 
-        // Purge any stale rpc_durable_outbox_*.db files left by force-closed sessions so warm boot never stalls
+        // Purge any stale rpc_durable_outbox* files left by force-closed sessions so warm boot never stalls
         try {
             std::error_code ec;
-            for (NSString* searchRoot in @[ docRoot, [NSHomeDirectory() stringByAppendingPathComponent:@"Library"] ]) {
+            NSString* libDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
+            NSString* appSupDir = [libDir stringByAppendingPathComponent:@"Application Support"];
+            NSString* cacheDir = [libDir stringByAppendingPathComponent:@"Caches"];
+            for (NSString* searchRoot in @[ docRoot, libDir, appSupDir, cacheDir ]) {
                 if (!searchRoot.length) continue;
                 const std::filesystem::path rootP(searchRoot.UTF8String);
                 if (!std::filesystem::exists(rootP, ec)) continue;
@@ -582,8 +601,6 @@ static void FCMobileSandboxConstructor() {
         // 2. Load bundled golden baseline (fcmobile_baseline.bin) & persistent rich sandbox state
         auto& sbx_engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
         NSString* bundledBaseline = [[NSBundle mainBundle] pathForResource:@"fcmobile_baseline" ofType:@"bin"];
-        const std::string user_baseline_override =
-            (std::filesystem::path(sandbox_root_cpp) / "fcmobile_baseline.bin").string();
         bool loaded_bl = false;
         if (std::filesystem::exists(user_baseline_override)) {
             loaded_bl = sbx_engine.LoadBaselineFromFile(user_baseline_override);
@@ -599,7 +616,7 @@ static void FCMobileSandboxConstructor() {
 
         fcmobile::BootTraceLogger::Instance().Log(
             "Sandbox",
-            std::string("RichSandboxEngine v2.0.3 ready (baseline=") +
+            std::string("RichSandboxEngine v2.0.4 ready (baseline=") +
                 (loaded_bl ? "OK" : "FALLBACK") +
                 ", mode=" + cfg.network_mode + ")");
 

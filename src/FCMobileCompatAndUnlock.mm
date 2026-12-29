@@ -650,8 +650,8 @@ void InstallRuntimeObjCAndSwiftHooks() {
 
     ApplyNativeEngineFpsAndDeviceScores(cfg.target_fps, cfg.ultra_graphics_unlock);
 
-    // Re-apply after DeviceSettings finishes initial load (1.5s and 5.0s post-launch)
-    for (double delay_sec : {1.5, 5.0, 12.0}) {
+    // Re-apply once DeviceSettings finishes early engine initialization (1.0s and 3.5s post-launch; no late Main Hub timer!)
+    for (double delay_sec : {1.0, 3.5}) {
         dispatch_after(
             dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay_sec * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{

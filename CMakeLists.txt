@@ -45,6 +45,9 @@ target_include_directories(FCMobileSandbox SYSTEM PRIVATE
 target_compile_definitions(FCMobileSandbox PRIVATE
     JSON_USE_IMPLICIT_CONVERSIONS=1
     CPPHTTPLIB_ZLIB_SUPPORT=1
+    CPPHTTPLIB_USE_POLL=1
+    CPPHTTPLIB_THREAD_POOL_COUNT=32
+    CPPHTTPLIB_LISTEN_BACKLOG=128
 )
 
 target_compile_options(FCMobileSandbox PRIVATE

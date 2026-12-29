@@ -246,6 +246,22 @@ def build_baseline(zip_path: str, out_path: str) -> None:
         "/g/game/batch-retry/sync",
     }
 
+    webevent_http_keep = {
+        "/event/notification",
+        "/event/sidebar",
+        "/livestream/categories",
+        "/livestream/categories/content",
+        "/livestream/get-reddot",
+        "/livestream/mark-reddot",
+        "/multi-event/get-reddot",
+        "/multi-event/list",
+        "/system/game-client-login",
+        "/system/ping",
+        "/system/web-client-login",
+        "/system/web-client-logout",
+        "/tracking/enter",
+    }
+
     with zipfile.ZipFile(zip_path, "r") as z:
         names = set(z.namelist())
         cap_prefix = "LocalSandbox/captures/"
@@ -255,6 +271,7 @@ def build_baseline(zip_path: str, out_path: str) -> None:
             if not line.strip():
                 continue
             rec = json.loads(line)
+            host = rec.get("host", "")
             uri = rec.get("uri", "")
             path_only = uri.split("?", 1)[0]
             st = rec.get("status_code", 0)
@@ -265,6 +282,22 @@ def build_baseline(zip_path: str, out_path: str) -> None:
                 body = maybe_decompress(z.read(cap_prefix + pf))
                 if len(body) >= len(http_templates.get(path_only, b"")):
                     http_templates[path_only] = body
+
+            if st == 200 and ("webevent" in host or path_only in webevent_http_keep) and path_only in webevent_http_keep and pf and (cap_prefix + pf) in names:
+                body = maybe_decompress(z.read(cap_prefix + pf))
+                if path_only == "/multi-event/list" and body:
+                    try:
+                        jobj = json.loads(body.decode("utf-8"))
+                        if isinstance(jobj.get("data"), list):
+                            for ev in jobj["data"]:
+                                if isinstance(ev, dict) and "eventEnd" in ev:
+                                    ev["eventEnd"] = "1924991999000"
+                        body = json.dumps(jobj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    except Exception:
+                        pass
+                we_key = "webevent:" + path_only
+                if len(body) >= len(http_templates.get(we_key, b"")):
+                    http_templates[we_key] = body
 
             if "/g/game/batch" not in path_only or st != 200:
                 continue

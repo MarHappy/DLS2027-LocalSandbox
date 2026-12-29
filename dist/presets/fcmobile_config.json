@@ -1,0 +1,40 @@
+{
+  "schema_version": "2.0.4",
+  "app_bundle_id": "com.ea.ios.fifamobile",
+  "app_version": "28.0.01",
+  "network_mode": "local_sandbox",
+  "force_http1_for_capture": true,
+  "target_fps": 120,
+  "ultra_graphics_unlock": true,
+  "bypass_region_lock": true,
+  "spoof_country_iso2": "US",
+  "spoof_country_iso3": "USA",
+  "spoof_mcc": "310",
+  "block_ads": true,
+  "log_all_requests": false,
+  "max_capture_body_bytes": 4194304,
+  "sandbox_intercept_domains": [
+    "fcm23.prod.eacn.ea.com",
+    "fcm23-prod-webevent.prod.eacn.ea.com"
+  ],
+  "capture_domains": [
+    "ea.com",
+    "eafc.com",
+    "fifamobile.com",
+    "glu.com",
+    "glumobile.com"
+  ],
+  "skip_static_extensions": [
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".mp3",
+    ".mp4",
+    ".wav",
+    ".ogg",
+    ".ttf",
+    ".otf"
+  ],
+  "credit": "Tran Trong"
+}

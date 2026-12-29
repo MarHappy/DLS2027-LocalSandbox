@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.3",
+  "schema_version": "2.0.4",
   "app_bundle_id": "com.ea.ios.fifamobile",
   "app_version": "28.0.01",
   "network_mode": "local_sandbox",
@@ -14,7 +14,8 @@
   "log_all_requests": false,
   "max_capture_body_bytes": 4194304,
   "sandbox_intercept_domains": [
-    "fcm23.prod.eacn.ea.com"
+    "fcm23.prod.eacn.ea.com",
+    "fcm23-prod-webevent.prod.eacn.ea.com"
   ],
   "capture_domains": [
     "ea.com",

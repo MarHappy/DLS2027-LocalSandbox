@@ -486,7 +486,7 @@ private:
 };
 
 struct RuntimeConfig {
-    std::string schema_version = "2.0.3";
+    std::string schema_version = "2.0.4";
     std::string network_mode = "local_sandbox"; // "local_sandbox" | "passthrough_capture"
     bool force_http1_for_capture = true;
     int target_fps = 120; // 120, 60, or 30
@@ -499,7 +499,8 @@ struct RuntimeConfig {
     bool log_all_requests = false;
     size_t max_capture_body_bytes = 4 * 1024 * 1024;
     std::vector<std::string> sandbox_intercept_domains = {
-        "fcm23.prod.eacn.ea.com"
+        "fcm23.prod.eacn.ea.com",
+        "fcm23-prod-webevent.prod.eacn.ea.com"
     };
     std::vector<std::string> capture_domains = {
         "ea.com", "eafc.com", "fifamobile.com", "glu.com", "glumobile.com"

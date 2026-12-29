@@ -18,16 +18,29 @@
 #ifndef CPPHTTPLIB_ZLIB_SUPPORT
 #define CPPHTTPLIB_ZLIB_SUPPORT 1
 #endif
+#ifndef _WIN32
+#ifndef CPPHTTPLIB_USE_POLL
+#define CPPHTTPLIB_USE_POLL 1
+#endif
+#endif
+#ifndef CPPHTTPLIB_THREAD_POOL_COUNT
+#define CPPHTTPLIB_THREAD_POOL_COUNT 32
+#endif
+#ifndef CPPHTTPLIB_LISTEN_BACKLOG
+#define CPPHTTPLIB_LISTEN_BACKLOG 128
+#endif
 #include <httplib.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -561,7 +574,25 @@ public:
         SaveStateToDiskLocked();
     }
 
-    // HTTP-level dispatcher for fcm23.prod.eacn.ea.com
+    // Verified BatchResponseEntry.f3 CRC32 checksum:
+    //   CRC32(obf_payload || BATCH_CHECKSUM_SECRET) cast to signed int32_t and sign-extended to 64-bit varint.
+    //   Matches 12/12 real EA server responses (including Cold Boot seq=23, seq=318, seq=37, seq=155).
+    static int64_t ComputeBatchResponseCrc32(const std::string& obf_payload) {
+        static constexpr uint8_t kBatchChecksumSecret[8] = {
+            0x22U, 0xECU, 0xD0U, 0x2DU, 0x43U, 0x7FU, 0xDCU, 0x88U
+        };
+        uLong crc = ::crc32(0L, Z_NULL, 0);
+        if (!obf_payload.empty()) {
+            crc = ::crc32(crc,
+                          reinterpret_cast<const Bytef*>(obf_payload.data()),
+                          static_cast<uInt>(obf_payload.size()));
+        }
+        crc = ::crc32(crc, kBatchChecksumSecret, sizeof(kBatchChecksumSecret));
+        const int32_t signed_crc32 = static_cast<int32_t>(static_cast<uint32_t>(crc & 0xFFFFFFFFUL));
+        return static_cast<int64_t>(signed_crc32);
+    }
+
+    // HTTP-level dispatcher for fcm23.prod.eacn.ea.com & fcm23-prod-webevent.prod.eacn.ea.com
     void DispatchHttpRequest(const std::string& method,
                              const std::string& path_and_query,
                              const std::string& req_body,
@@ -601,6 +632,35 @@ public:
             return;
         }
 
+        // WebEventService endpoints (fcm23-prod-webevent.prod.eacn.ea.com)
+        if (path_only == "/system/ping") {
+            out_status = 200;
+            out_content_type = "application/json; charset=utf-8";
+            out_body = "{\"code\":0,\"msg\":\"success\",\"data\":{\"serverTime\":" +
+                       std::to_string(NowEpochMs()) + "}}";
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto we_it = http_templates_.find("webevent:" + path_only);
+            if (we_it != http_templates_.end()) {
+                out_status = 200;
+                out_content_type = "application/json; charset=utf-8";
+                out_body = we_it->second;
+                return;
+            }
+        }
+        if (path_only.rfind("/event/", 0) == 0 ||
+            path_only.rfind("/multi-event/", 0) == 0 ||
+            path_only.rfind("/livestream/", 0) == 0 ||
+            path_only.rfind("/system/", 0) == 0 ||
+            path_only.rfind("/tracking/", 0) == 0) {
+            out_status = 200;
+            out_content_type = "application/json; charset=utf-8";
+            out_body = "{\"code\":0,\"msg\":\"success\",\"data\":{}}";
+            return;
+        }
+
         if (path_only == "/g/game/batch-retry/sync") {
             out_status = 200;
             out_content_type = "application/x.binary";
@@ -615,10 +675,23 @@ public:
             return;
         }
 
-        if (path_only == "/livebox/c/boxGacha/purchase") {
+        if (path_only == "/livebox/c/boxGacha/purchase" ||
+            path_only.rfind("/livebox/c/auction/buy", 0) == 0) {
             out_status = 200;
             out_content_type = "application/x.binary";
             out_body = HandleBoxGachaPurchase();
+            return;
+        }
+
+        if (path_only.rfind("/livebox/c/auction/watchlist", 0) == 0 ||
+            path_only.rfind("/livebox/c/auction/sell", 0) == 0) {
+            out_status = 200;
+            out_content_type = "application/x.binary";
+            std::lock_guard<std::mutex> lk(mtx_);
+            coins_ = kRichCurrencyCap;
+            QueueUserSnapshotNotificationLocked();
+            auto it = http_templates_.find("/livebox/c/auction/info");
+            out_body = (it != http_templates_.end()) ? it->second : std::string();
             return;
         }
 
@@ -666,6 +739,9 @@ public:
         }
 
         std::vector<ProtoField> resp_collection;
+        std::string trace_summary;
+        size_t call_count = 0;
+
         for (const auto& item : batch_fields) {
             if (item.field_num != 1 || item.wire_type != 3) {
                 continue; // Ignore batchId (f2) / seqId (f3) on outer BatchCollection
@@ -684,13 +760,35 @@ public:
             const std::string plain_req = obfuscator::DecodeRequestBytes(wire_payload, is_plain_uri);
 
             ++handled_rpcs_;
+            ++call_count;
+            if (call_count <= 4 &&
+                plain_uri.rfind("game/notification/unread/", 0) != 0 &&
+                plain_uri.rfind("game/notification/mark/", 0) != 0 &&
+                plain_uri != "game/rpc/stats/log") {
+                if (!trace_summary.empty()) trace_summary += ", ";
+                const size_t q = plain_uri.find('?');
+                trace_summary += (q != std::string::npos) ? plain_uri.substr(0, q) : plain_uri;
+            }
+
             const std::string plain_resp = DispatchSingleBatchRpc(plain_uri, plain_req);
             const std::string obf_resp = obfuscator::EncodeResponseBytes(plain_resp, is_plain_uri);
 
             std::vector<ProtoField> resp_entry;
             resp_entry.push_back(ProtoField::MakeVarint(1, 200)); // HTTP/RPC 200 OK (eliminates 430 CountryBannedException!)
             resp_entry.push_back(ProtoField::MakeString(2, obf_resp));
+            if (!obf_resp.empty()) {
+                // Always attach verified BatchResponseEntry.f3 CRC32 checksum so _validateResponse passes 100%
+                // even during Cold Boot HotFix reload before system/settings disables _batchChecksumEnabled!
+                resp_entry.push_back(ProtoField::MakeVarint(3, ComputeBatchResponseCrc32(obf_resp)));
+            }
             resp_collection.push_back(ProtoField::MakeGroup(1, std::move(resp_entry)));
+        }
+
+        if (!trace_summary.empty() && traced_batches_.fetch_add(1) < 120) {
+            BootTraceLogger::Instance().Log(
+                "RPC",
+                "Batch(" + std::to_string(call_count) + "): " + trace_summary +
+                    (call_count > 4 ? " ..." : ""));
         }
 
         return pb::SerializeMessage(resp_collection);
@@ -847,18 +945,45 @@ private:
             return {};
         }
         if (path.rfind("game/user/getUserFromNucleusPersonaId/", 0) == 0) {
-            return {};
+            // CRITICAL for Warm Auto-Login (AutoLoginNode._onUserDataLoaded):
+            //   Checks `if (user.get_level() == 0) -> showLoginMenu else -> direct session/MainMenu`!
+            //   Returning our Lv.60 wealthy User makes warm re-entry proceed directly into Main Hub!
+            return BuildRichUserLoadLocked();
         }
 
-        // 4. User Profile Load, UserProfile2View (user/load/list, DivisionRivals, MatchHistory) & Customization
+        // 4. User Profile Load, UserProfile2View (user/load/list, DivisionRivals, MatchHistory), Search & Customization
         if (path == "game/user/load") {
             return BuildRichUserLoadLocked();
         }
         if (path == "game/user/load/list") {
             return HandleUserLoadListLocked(query);
         }
+        if (path == "game/user/search" ||
+            path == "game/user/search/exclude-friends" ||
+            path == "game/social/friends/recommended") {
+            return HandleUserSearchLocked();
+        }
+        if (path.rfind("game/social/add-friend/", 0) == 0 ||
+            path.rfind("game/social/accept-friendreq/", 0) == 0 ||
+            path.rfind("game/social/dismiss-friendreq/", 0) == 0 ||
+            path.rfind("game/social/remove-friend/", 0) == 0 ||
+            path.rfind("game/social/cancel-friendreq/", 0) == 0) {
+            return {};
+        }
         if (path == "game/divisionrivalmode/getInfo") {
             return HandleDivisionRivalGetInfoLocked(query);
+        }
+        if (path.rfind("game/divisionrivalmode/checkWeeklyStatus/", 0) == 0) {
+            return {};
+        }
+        if (path.rfind("game/divisionrivalmode/claim", 0) == 0) {
+            return HandleQuestOrBonusClaimLocked();
+        }
+        if (path == "game/leaderboard/group" || path == "game/leaderboard/global") {
+            return {};
+        }
+        if (path == "game/leaderboard/overall-rank") {
+            return FindTemplateLocked("game/leaderboard/overall-rank", "game/leaderboard/overall-rank");
         }
         if (path.rfind("game/sas/match/getHistory/", 0) == 0 ||
             path.rfind("game/rtpvp/match/getHistory/", 0) == 0 ||
@@ -877,12 +1002,34 @@ private:
             QueueUserSnapshotNotificationLocked();
             return {};
         }
+        if (path.rfind("game/user/logo/set/", 0) == 0) {
+            try {
+                const int64_t lid = std::stoll(path.substr(std::strlen("game/user/logo/set/")));
+                if (lid > 0) {
+                    user_logo_id_ = lid;
+                    SaveStateToDiskLocked();
+                }
+            } catch (...) {
+            }
+            QueueUserSnapshotNotificationLocked();
+            return {};
+        }
+        if (path.rfind("game/user/nameBoard/set/", 0) == 0 ||
+            path.rfind("game/user/backgroundBoard/set/", 0) == 0 ||
+            path.rfind("game/user/emote/set", 0) == 0 ||
+            path.rfind("game/user/nation/set", 0) == 0 ||
+            path == "game/user/image-url/set" ||
+            path.rfind("game/user/lastProgramId/set/", 0) == 0 ||
+            path.rfind("game/user/setLastCampaignViewed/", 0) == 0) {
+            QueueUserSnapshotNotificationLocked();
+            return {};
+        }
         if (path == "game/user/age/set" ||
             path == "game/user/adultVerified/set" ||
             path == "game/user/getLimitToken" ||
             path == "game/user/logout" ||
-            path == "game/user/search" ||
             path == "game/user/screen-share" ||
+            path == "game/objectives/share" ||
             path == "game/store/limited_offers") {
             return {};
         }
@@ -998,7 +1145,9 @@ private:
         if (path == "game/playerItemPool/purchase") {
             return HandlePlayerItemPoolPurchaseLocked(plain_req);
         }
-        if (path.rfind("game/card/pack/open2/", 0) == 0) {
+        if (path.rfind("game/card/pack/open2/", 0) == 0 ||
+            path.rfind("game/card/pack/open/", 0) == 0 ||
+            path.rfind("game/card/open/", 0) == 0) {
             return HandleCardPackOpen2Locked(path);
         }
         if (path == "game/card/pack/openmultiple") {
@@ -1007,10 +1156,55 @@ private:
         if (path.rfind("game/card/pack/applySelectablePack/", 0) == 0) {
             return HandleApplySelectablePackLocked(path, query);
         }
+        if (path == "game/card/lock/toggle") {
+            return {};
+        }
+        if (path == "game/card/sell") {
+            return HandleCardQuickSellLocked(plain_req);
+        }
         if (path.rfind("game/objectives/claim", 0) == 0 ||
             path.rfind("game/loginbonus/claim", 0) == 0 ||
-            path.rfind("game/dailyActivities/claim", 0) == 0) {
+            path.rfind("game/dailyActivities/claim", 0) == 0 ||
+            path == "game/dailycheckin/claimDayBonus" ||
+            path.rfind("game/dailycheckin/claimProgressBonus/", 0) == 0 ||
+            path.rfind("game/dailyQuests/claimObjectiveReward/", 0) == 0 ||
+            path.rfind("game/dailyQuests/claimRoundReward/", 0) == 0 ||
+            path.rfind("game/squad_challenge/claim/", 0) == 0 ||
+            (path.rfind("game/campaign/", 0) == 0 && path.find("/claimReward") != std::string::npos)) {
             return HandleQuestOrBonusClaimLocked();
+        }
+        if (path == "game/dailycheckin/data") {
+            return pb::SerializeMessage({
+                ProtoField::MakeVarint(1, kDefaultUserId),
+                ProtoField::MakeVarint(2, 1LL),
+                ProtoField::MakeVarint(3, static_cast<int64_t>(NowEpochMs() / 1000ULL)),
+                ProtoField::MakeVarint(4, 1LL),
+                ProtoField::MakeVarint(5, 7LL),
+                ProtoField::MakeVarint(7, 7LL),
+            });
+        }
+        if (path == "game/newDailyActivities/getData") {
+            return FindTemplateLocked("game/dailyActivities/getData", "game/dailyActivities/getData");
+        }
+        if (path == "game/newDailyActivities/getRedDot") {
+            return FindTemplateLocked("game/dailyActivities/getRedDot", "game/dailyActivities/getRedDot");
+        }
+        if (path.rfind("game/dailyQuests/refreshObjective/", 0) == 0) {
+            return FindTemplateLocked("game/dailyQuests/getData/-787280279", "game/dailyQuests/getData/-787280279");
+        }
+        if (path.rfind("game/cumulativeEvents/claimBonus/", 0) == 0) {
+            HandleQuestOrBonusClaimLocked();
+            return FindTemplateLocked("game/cumulativeEvents/claimBonus/-1368457400",
+                                      "game/cumulativeEvents/claimBonus/-1368457400");
+        }
+        if (path == "game/battlepass/claimall" ||
+            path == "game/battlepass/buy" ||
+            path == "game/battlepass/update") {
+            HandleQuestOrBonusClaimLocked();
+            return FindTemplateLocked("game/battlepass/get", "game/battlepass/get");
+        }
+        if (path == "game/inbox2/claim") {
+            return HandleInbox2ClaimLocked(plain_req);
         }
 
         // 8. Full Premium Star Pass (StarPass10005: Lv.100, Premium Unlocked, All Rewards Claimable)
@@ -1023,28 +1217,69 @@ private:
             return HandleStarPassClaimLocked();
         }
 
-        // 9. Roster, Lineup, Player Progression (Train / RankUp / Skill) & Player Exchange
-        if (path == "game/user/roster") {
+        // 9. Roster, Lineup, Formation, Substitutes, Tactics, SkillMoves, Progression & Exchange
+        if (path == "game/user/roster" ||
+            path.rfind("game/campaign/getRosterLineup/", 0) == 0 ||
+            path.rfind("game/cupmode/getRosterLineup/", 0) == 0 ||
+            path.rfind("game/authenticmode/getRosterLineup/", 0) == 0) {
             return BuildUserRosterResponseLocked();
         }
-        if (path.rfind("game/user/lineup/", 0) == 0) {
+        if (path.rfind("game/user/lineup/", 0) == 0 ||
+            path.rfind("game/authenticmode/getUserLineup/", 0) == 0) {
             return BuildClubLineupOnlyResponseLocked();
         }
         if (path.rfind("game/team/replaceCardOnLineup/", 0) == 0 ||
             path.rfind("game/authenticteam/replaceCardOnLineup/", 0) == 0 ||
-            path.rfind("game/campaignTeam/replaceCardOnLineup/", 0) == 0) {
+            path.rfind("game/campaignTeam/replaceCardOnLineup/", 0) == 0 ||
+            path.rfind("game/cupteam/replaceCardOnLineup/", 0) == 0) {
             return HandleReplaceCardOnLineupLocked(path);
         }
         if (path.rfind("game/team/swapLineupSlots/", 0) == 0 ||
             path.rfind("game/authenticteam/swapLineupSlots/", 0) == 0 ||
-            path.rfind("game/campaignTeam/swapLineupSlots/", 0) == 0) {
+            path.rfind("game/campaignTeam/swapLineupSlots/", 0) == 0 ||
+            path.rfind("game/cupteam/swapLineupSlots/", 0) == 0) {
             return HandleSwapLineupSlotsLocked(path);
         }
-        if ((path.rfind("game/team/lineup/", 0) == 0 && path.find("/applyBestLineup") != std::string::npos) ||
-            path.rfind("game/team/substitute/", 0) == 0 ||
+        if ((path.rfind("game/team/lineup/", 0) == 0 ||
+             path.rfind("game/authenticteam/lineup/", 0) == 0 ||
+             path.rfind("game/campaignTeam/lineup/", 0) == 0 ||
+             path.rfind("game/cupteam/lineup/", 0) == 0) &&
+            path.find("/gameplan/") != std::string::npos) {
+            return HandleSetLineupFormationLocked(path);
+        }
+        if (path.rfind("game/team/renameLineup/", 0) == 0) {
+            return HandleRenameLineupLocked(plain_req, query);
+        }
+        if (path == "game/team/createLineupV2" ||
+            path == "game/team/cloneLineupV2" ||
+            path.rfind("game/team/deleteLineupV2/", 0) == 0 ||
             path.rfind("game/team/setActiveLineup/", 0) == 0 ||
-            path.rfind("game/team/lineupTactic/", 0) == 0) {
+            path.rfind("game/team/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/authenticteam/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/campaignTeam/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/cupteam/refreshBestLineups/", 0) == 0 ||
+            path.find("/applyBestLineup") != std::string::npos ||
+            path.find("/autoFillRecommendOvr") != std::string::npos ||
+            path.find("/autoFillTopOvr") != std::string::npos ||
+            path.find("/updateLineupPlayerRoleSlots/") != std::string::npos ||
+            path.find("/lineupTactic/") != std::string::npos ||
+            path.find("/substitute/") != std::string::npos ||
+            path.find("/substitution/setStrategyOpen/") != std::string::npos) {
             return BuildUserRosterResponseLocked();
+        }
+        if (path.rfind("game/tactic/get/", 0) == 0) {
+            return saved_manager_tactic_;
+        }
+        if (path.rfind("game/tactic/update/", 0) == 0) {
+            if (plain_req.size() > 11) {
+                saved_manager_tactic_ = plain_req.substr(0, plain_req.size() - 11);
+            }
+            return saved_manager_tactic_;
+        }
+        if (path == "game/teamSkillMove/get" ||
+            path.rfind("game/teamSkillMove/set/", 0) == 0 ||
+            path.rfind("game/teamSkillMove/setAvailable/", 0) == 0) {
+            return HandleTeamSkillMoveLocked(path);
         }
         if (path == "game/player_leveling/train") {
             return HandlePlayerTrainLocked(plain_req);
@@ -1063,7 +1298,133 @@ private:
             return HandlePlayerExchangeLocked(plain_req);
         }
 
-        // 10. Instant Transfer Market (Buy Any Player -> Immediately COMPLETED & Claimable into Roster!)
+        // 9B. Item Dismantle, Star Scout, Squad Challenge, Team Badge, Locker Room & All-Unlocked Stadiums
+        if (path == "game/itemExchange/getDataList") {
+            return BuildItemExchangeDataListLocked();
+        }
+        if (path.rfind("game/itemExchange/getData/", 0) == 0) {
+            return HandleItemExchangeGetDataLocked(path);
+        }
+        if (path == "game/itemExchange/dismantle") {
+            return HandleItemExchangeDismantleLocked(plain_req);
+        }
+        if (path.rfind("game/starScout/", 0) == 0) {
+            return HandleStarScoutLocked(path);
+        }
+        if (path.rfind("game/teambadge/", 0) == 0) {
+            return HandleTeamBadgeLocked(path, plain_req);
+        }
+        if (path == "game/lockerRoom/init") {
+            return BuildLockerRoomInitLocked();
+        }
+        if (path.rfind("game/lockerRoom/ball/set/", 0) == 0) {
+            const size_t sl = path.rfind('/');
+            if (sl != std::string::npos) {
+                try {
+                    locker_ball_id_ = std::stoll(path.substr(sl + 1));
+                    SaveStateToDiskLocked();
+                } catch (...) {
+                }
+            }
+            return {};
+        }
+        if (path.rfind("game/lockerRoom/appearance/set/", 0) == 0 ||
+            path.rfind("game/lockerRoom/jerseynumber/set/", 0) == 0) {
+            return {};
+        }
+        if (path == "game/user/stadium/getUserStadiumList") {
+            return BuildUnlockedUserStadiumListLocked();
+        }
+        if (path.rfind("game/user/stadium/getStadiumList/", 0) == 0) {
+            return BuildUnlockedStadiumListForMatchTypeLocked(path);
+        }
+        if (path.rfind("game/user/stadium/set/", 0) == 0) {
+            return HandleSetHomeStadiumLocked(path);
+        }
+        if (path.rfind("game/squad_challenge/get_progress/", 0) == 0 ||
+            path.rfind("game/squad_challenge/update_progress/", 0) == 0 ||
+            path.rfind("game/squad_challenge/get_preview/", 0) == 0) {
+            return HandleSquadChallengeProgressLocked(path);
+        }
+
+        // 9C. PVE / Skill Game / Campaign / Season / ChallengeMode / CupMode / Gauntlet Match Lifecycle
+        if ((path.rfind("game/season/", 0) == 0 &&
+             (path.find("/week/") != std::string::npos || path.find("/game/") != std::string::npos)) ||
+            path.rfind("game/challengemode/seasonmatch/create", 0) == 0 ||
+            path.rfind("game/cupmode/match/create/", 0) == 0 ||
+            path.rfind("game/gauntlet/match/create/", 0) == 0 ||
+            path == "game/match/create") {
+            return HandlePveMatchCreateLocked(path);
+        }
+        if (path.rfind("game/season/challenge/update/", 0) == 0 ||
+            path.rfind("game/challengemode/seasonmatch/update/", 0) == 0 ||
+            path.rfind("game/cupmode/match/update/", 0) == 0 ||
+            path.rfind("game/gauntlet/match/update/", 0) == 0 ||
+            path == "game/match/update" ||
+            path == "game/match/quickupdate") {
+            return HandlePveMatchUpdateLocked(path);
+        }
+        if (path.find("/forfeit") != std::string::npos ||
+            path.rfind("game/challengemode/start/", 0) == 0 ||
+            path.rfind("game/challengemode/quit/", 0) == 0 ||
+            path.rfind("game/challengemode/buy/retry/", 0) == 0 ||
+            path.rfind("game/authenticmode/start/", 0) == 0 ||
+            path.rfind("game/authenticmode/quit/", 0) == 0 ||
+            path.rfind("game/authenticmode/buyRetryTime/", 0) == 0 ||
+            path.rfind("game/cupmode/start/", 0) == 0 ||
+            path.rfind("game/cupmode/quit/", 0) == 0 ||
+            path.rfind("game/cupmode/buyRetryTime/", 0) == 0 ||
+            path.rfind("game/cupmode/setDifficulty/", 0) == 0 ||
+            path.rfind("game/cupmode/clearCompleteProgress/", 0) == 0 ||
+            path.rfind("game/cupmode/draw/tournament/", 0) == 0 ||
+            path.rfind("game/gauntlet/node/reset/", 0) == 0 ||
+            path.rfind("game/gauntlet/lineup/switch/", 0) == 0 ||
+            path == "game/gauntlet/cleanupExpiredData" ||
+            (path.rfind("game/campaign/", 0) == 0 &&
+             (path.find("/complete") != std::string::npos ||
+              path.find("/SetDifficulty/") != std::string::npos ||
+              path.rfind("game/campaign/stanza/", 0) == 0))) {
+            return {};
+        }
+        if (path.rfind("game/gauntlet/reward/claim/", 0) == 0) {
+            int64_t ev_id = 200456508LL;
+            try {
+                ev_id = std::stoll(path.substr(std::strlen("game/gauntlet/reward/claim/")));
+            } catch (...) {
+            }
+            HandleQuestOrBonusClaimLocked();
+            return pb::SerializeMessage({
+                ProtoField::MakeVarint(1, ev_id),
+                ProtoField::MakeVarint(2, 1LL),
+            });
+        }
+        if (path.rfind("game/gauntlet/lineup/getSnapshot/", 0) == 0) {
+            std::vector<ProtoField> club_fields;
+            pb::ParseMessage(BuildClubLineupOnlyResponseLocked(), club_fields);
+            return pb::SerializeMessage({
+                ProtoField::MakeVarint(1, 200456508LL),
+                ProtoField::MakeVarint(2, 1LL),
+                ProtoField::MakeGroup(3, {
+                    ProtoField::MakeGroup(1, std::move(club_fields)),
+                    ProtoField::MakeVarint(2, 3LL),
+                }),
+            });
+        }
+
+        // 10. Instant Transfer Market, Watchlist & Price History (Buy Any Player -> Immediately COMPLETED!)
+        if (path == "game/user/like/info") {
+            return BuildLikedCardsResponseLocked();
+        }
+        if (path.rfind("game/user/like/set/", 0) == 0) {
+            return HandleToggleLikeCardLocked(path, query);
+        }
+        if (path == "game/trademarket/card/price/history") {
+            return HandleTradeMarketHistoryPriceLocked(plain_req);
+        }
+        if (path.rfind("game/trademarket/card/", 0) == 0 &&
+            path.find("/fire") != std::string::npos) {
+            return {};
+        }
         if (path == "game/trademarket/closed/check") {
             return pb::SerializeMessage({ProtoField::MakeVarint(1, 0)}); // TMClosed.isClosed = false (0)
         }
@@ -1296,6 +1657,9 @@ private:
         pb::UpsertVarint(user_fields, 1, target_uid);
         pb::UpsertString(user_fields, 10, eff_name);
         pb::UpsertVarint(user_fields, 20, team_id_);        // _teamId (243 Real Madrid instead of FTUE 113296)
+        if (user_logo_id_ > 0) {
+            pb::UpsertVarint(user_fields, 21, user_logo_id_);
+        }
         pb::UpsertVarint(user_fields, 50, coins_);          // _coins
         pb::UpsertVarint(user_fields, 51, gems_);           // _cash (Gems)
         pb::UpsertVarint(user_fields, 52, 100LL);           // _stamina
@@ -1964,9 +2328,12 @@ private:
 
     std::string HandleCardPackOpen2Locked(const std::string& path) {
         int64_t pack_id = 0;
-        try {
-            pack_id = std::stoll(path.substr(std::strlen("game/card/pack/open2/")));
-        } catch (...) {
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            try {
+                pack_id = std::stoll(path.substr(sl + 1));
+            } catch (...) {
+            }
         }
 
         // Extract any story unlock keys from captured pack template so quests never stall
@@ -2307,6 +2674,12 @@ private:
 
     void ApplyLineupSlotsToClubLineupLocked(std::vector<ProtoField>& club_lineup_fields,
                                             std::set<int64_t>& out_active_starters) const {
+        if (!lineup_name_.empty()) {
+            pb::UpsertString(club_lineup_fields, 11, lineup_name_);
+        }
+        if (active_gameplan_id_ > 0) {
+            pb::UpsertVarint(club_lineup_fields, 13, active_gameplan_id_);
+        }
         for (auto& slot_grp : club_lineup_fields) {
             if (slot_grp.field_num == 1 && slot_grp.wire_type == 3) {
                 int64_t orig_inst_id = -1;
@@ -3029,6 +3402,494 @@ private:
     }
 
     // ------------------------------------------------------------------------
+    // Extended Interactive Game Features (PVE Match, Formation, Dismantle, StarScout, TeamBadge, Stadiums, Watchlist)
+    // ------------------------------------------------------------------------
+    std::string HandleUserSearchLocked() const {
+        std::vector<ProtoField> user_list_fields;
+        for (int64_t uid : {int64_t{888000111222LL}, int64_t{888000333444LL}, kDefaultUserId}) {
+            user_list_fields.push_back(ProtoField::MakeGroup(1, BuildRichUserFieldsForUidLocked(uid)));
+        }
+        user_list_fields.push_back(ProtoField::MakeVarint(2, kDefaultUserId));
+        return pb::SerializeMessage(user_list_fields);
+    }
+
+    std::string HandleCardQuickSellLocked(const std::string& plain_req) {
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.wire_type == 0 && f.SignedVarint() > 0) {
+                sold_card_instance_ids_.insert(f.SignedVarint());
+            }
+        }
+        coins_ = kRichCurrencyCap;
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return {};
+    }
+
+    std::string HandleInbox2ClaimLocked(const std::string& plain_req) {
+        std::vector<ProtoField> results;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) {
+                results.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, f.SignedVarint()),
+                    ProtoField::MakeVarint(2, 0LL),
+                }));
+            }
+        }
+        HandleQuestOrBonusClaimLocked();
+        return pb::SerializeMessage(results);
+    }
+
+    std::string HandleSetLineupFormationLocked(const std::string& path) {
+        // Format: game/team/lineup/<lineupId>/gameplan/<gameplanId>
+        const size_t gp_pos = path.find("/gameplan/");
+        if (gp_pos != std::string::npos) {
+            std::string rest = path.substr(gp_pos + std::strlen("/gameplan/"));
+            const size_t sl = rest.find('/');
+            if (sl != std::string::npos) rest.resize(sl);
+            try {
+                const int64_t gp_id = std::stoll(rest);
+                if (gp_id > 0) {
+                    active_gameplan_id_ = gp_id;
+                    SaveStateToDiskLocked();
+                }
+            } catch (...) {
+            }
+        }
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandleRenameLineupLocked(const std::string& plain_req, const std::string& query) {
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.wire_type == 2 && !f.bytes_val.empty() && util::IsValidPrintableUtf8(f.bytes_val)) {
+                lineup_name_ = f.bytes_val;
+                SaveStateToDiskLocked();
+                break;
+            }
+        }
+        const size_t qpos = query.find("lineUpName=");
+        if (qpos != std::string::npos) {
+            std::string nm = query.substr(qpos + std::strlen("lineUpName="));
+            const size_t amp = nm.find('&');
+            if (amp != std::string::npos) nm.resize(amp);
+            if (!nm.empty() && util::IsValidPrintableUtf8(nm)) {
+                lineup_name_ = nm;
+                SaveStateToDiskLocked();
+            }
+        }
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandleTeamSkillMoveLocked(const std::string& path) {
+        // Default 4 equipped skill moves from golden baseline: 85, 44, 1, 84
+        if (skill_moves_.empty()) {
+            skill_moves_ = {85LL, 44LL, 1LL, 84LL};
+        }
+        if (path.rfind("game/teamSkillMove/set/", 0) == 0) {
+            // Format: game/teamSkillMove/set/<slotIdx>/<skillId> or game/teamSkillMove/set/<skillId>
+            const std::string rest = path.substr(std::strlen("game/teamSkillMove/set/"));
+            const size_t sl = rest.find('/');
+            try {
+                if (sl != std::string::npos) {
+                    const size_t slot_idx = static_cast<size_t>(std::max<int64_t>(0LL, std::stoll(rest.substr(0, sl))));
+                    const int64_t sk_id = std::stoll(rest.substr(sl + 1));
+                    if (sk_id > 0) {
+                        skill_moves_[slot_idx % skill_moves_.size()] = sk_id;
+                        SaveStateToDiskLocked();
+                    }
+                } else {
+                    const int64_t sk_id = std::stoll(rest);
+                    if (sk_id > 0) {
+                        skill_moves_[0] = sk_id;
+                        SaveStateToDiskLocked();
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        std::vector<ProtoField> out;
+        for (int64_t sk : skill_moves_) {
+            out.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, sk),
+                ProtoField::MakeVarint(2, 1LL),
+            }));
+        }
+        return pb::SerializeMessage(out);
+    }
+
+    std::string BuildItemExchangeDataListLocked() const {
+        const std::string tpl = FindTemplateLocked("game/itemExchange/getDataList", "game/itemExchange/getDataList");
+        std::vector<ProtoField> fields;
+        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        if (!tpl.empty() && pb::ParseMessage(tpl, fields)) {
+            for (auto& f : fields) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    pb::UpsertVarint(f.group_fields, 2, 0LL); // _value = 0 (unlimited quota remaining!)
+                    pb::UpsertVarint(f.group_fields, 3, next_ref);
+                }
+            }
+            return pb::SerializeMessage(fields);
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, 972661498LL),
+                ProtoField::MakeVarint(2, 0LL),
+                ProtoField::MakeVarint(3, next_ref),
+            }),
+        });
+    }
+
+    std::string HandleItemExchangeGetDataLocked(const std::string& path) const {
+        int64_t did = 972661498LL;
+        try {
+            did = std::stoll(path.substr(std::strlen("game/itemExchange/getData/")));
+        } catch (...) {
+        }
+        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, did),
+            ProtoField::MakeVarint(2, 0LL),
+            ProtoField::MakeVarint(3, next_ref),
+        });
+    }
+
+    std::string HandleItemExchangeDismantleLocked(const std::string& plain_req) {
+        // DismantleRequest { f1: _dismantleId, repeated f2: _itemIdList }
+        // DismantleResponse { f1 GROUP: _dismantleData, f2 GROUP: _rosterLineup (UserRoster) }
+        int64_t dismantle_id = 972661498LL;
+        for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+            if (f.field_num == 1 && f.wire_type == 0) {
+                dismantle_id = f.SignedVarint();
+            } else if (f.field_num == 2 && f.wire_type == 0 && f.SignedVarint() > 0) {
+                sold_card_instance_ids_.insert(f.SignedVarint());
+            }
+        }
+        const OwnedPlayerCard bonus_star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        QueuePackRewardNotificationLocked(dismantle_id, {bonus_star});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+
+        const int64_t next_ref = static_cast<int64_t>(NowEpochMs() / 1000ULL) + 86400LL;
+        return pb::SerializeMessage({
+            ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, dismantle_id),
+                ProtoField::MakeVarint(2, 0LL),
+                ProtoField::MakeVarint(3, next_ref),
+            }),
+            ProtoField::MakeGroup(2, BuildUserRosterFieldsLocked()),
+        });
+    }
+
+    std::string HandleStarScoutLocked(const std::string& path) {
+        if (current_scout_card_def_id_ <= 0) {
+            current_scout_card_def_id_ = top_superstar_pool_.empty() ? 24055214LL : top_superstar_pool_.front();
+        }
+        if (path == "game/starScout/refresh") {
+            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
+            SaveStateToDiskLocked();
+        } else if (path == "game/starScout/buyCard") {
+            const OwnedPlayerCard signed_star = AddCardToRosterLocked(current_scout_card_def_id_, 5);
+            coins_ = kRichCurrencyCap;
+            gems_ = kRichCurrencyCap;
+            fc_points_ = kRichCurrencyCap;
+            QueuePackRewardNotificationLocked(7700001LL, {signed_star});
+            QueueUserSnapshotNotificationLocked();
+            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
+            SaveStateToDiskLocked();
+        }
+        // StarScoutInfoResponse { f1 GROUP: StarScoutInfo { f2: _cardDefId, f3: _revealCount, f4: _buyCardCount, f5: _refreshCount }, f2: _refresh }
+        return pb::SerializeMessage({
+            ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(2, current_scout_card_def_id_),
+                ProtoField::MakeVarint(3, 4LL),
+                ProtoField::MakeVarint(4, 0LL),
+                ProtoField::MakeVarint(5, 0LL),
+            }),
+            ProtoField::MakeVarint(2, 1LL),
+        });
+    }
+
+    std::string HandleTeamBadgeLocked(const std::string& path, const std::string& plain_req) {
+        if (path == "game/teambadge/getInfo" || path == "game/teambadge/badge/active") {
+            return FindTemplateLocked("game/teambadge/getInfo", "game/teambadge/getInfo");
+        }
+        if (path == "game/teambadge/history/getInfo") {
+            return FindTemplateLocked("game/teambadge/history/getInfo", "game/teambadge/history/getInfo");
+        }
+        if (path == "game/teambadge/equipAction") {
+            // UserTeamBadgeEquipActionRequest { repeated f1 GROUP: TeamBadgeActionInfo { f1=action, f2=lineupId, f3=slotId, f4=badgeId } }
+            for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    int64_t act = 1, slot_id = 1, badge_id = 0;
+                    for (const auto& sf : f.group_fields) {
+                        if (sf.field_num == 1 && sf.wire_type == 0) act = sf.SignedVarint();
+                        else if (sf.field_num == 3 && sf.wire_type == 0) slot_id = sf.SignedVarint();
+                        else if (sf.field_num == 4 && sf.wire_type == 0) badge_id = sf.SignedVarint();
+                    }
+                    if (act == 0 || badge_id <= 0) equipped_badges_.erase(slot_id);
+                    else equipped_badges_[slot_id] = badge_id;
+                }
+            }
+            SaveStateToDiskLocked();
+        }
+        if (path == "game/teambadge/equipAction" || path.rfind("game/teambadge/get/equipstate/", 0) == 0) {
+            std::vector<ProtoField> out;
+            for (const auto& [slot_id, badge_id] : equipped_badges_) {
+                out.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, slot_id),
+                    ProtoField::MakeVarint(2, badge_id),
+                    ProtoField::MakeVarint(3, 3LL), // Max Level 3 badge!
+                }));
+            }
+            return pb::SerializeMessage(out);
+        }
+        if (path == "game/teambadge/season/group/claimReward") {
+            int64_t season_id = 5LL, badge_id = 1LL;
+            for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+                if (f.field_num == 1 && f.wire_type == 0) season_id = f.SignedVarint();
+                else if (f.field_num == 2 && f.wire_type == 0) badge_id = f.SignedVarint();
+            }
+            HandleQuestOrBonusClaimLocked();
+            return pb::SerializeMessage({
+                ProtoField::MakeVarint(1, season_id),
+                ProtoField::MakeVarint(2, badge_id),
+                ProtoField::MakeVarint(3, 1LL),
+            });
+        }
+        if (path == "game/teambadge/season/pass/claimReward") {
+            int64_t season_id = 5LL;
+            for (const auto& f : pb::ParseRequestPayload(plain_req)) {
+                if (f.field_num == 1 && f.wire_type == 0) season_id = f.SignedVarint();
+            }
+            HandleQuestOrBonusClaimLocked();
+            return pb::SerializeMessage({
+                ProtoField::MakeVarint(1, season_id),
+                ProtoField::MakeVarint(2, 100LL),
+            });
+        }
+        return FindTemplateLocked(path, path);
+    }
+
+    std::string BuildLockerRoomInitLocked() const {
+        const std::string tpl = FindTemplateLocked("game/lockerRoom/init", "game/lockerRoom/init");
+        std::vector<ProtoField> fields;
+        if (!tpl.empty() && pb::ParseMessage(tpl, fields)) {
+            if (locker_ball_id_ > 0) {
+                pb::UpsertVarint(fields, 2, locker_ball_id_);
+            }
+            return pb::SerializeMessage(fields);
+        }
+        return pb::SerializeMessage({ProtoField::MakeVarint(2, locker_ball_id_ > 0 ? locker_ball_id_ : 1015LL)});
+    }
+
+    void UnlockAllStadiumPreviewsInListLocked(std::vector<ProtoField>& preview_list_fields) const {
+        if (selected_stadium_id_ > 0) {
+            pb::UpsertVarint(preview_list_fields, 3, selected_stadium_id_);
+        }
+        for (auto& sf : preview_list_fields) {
+            if (sf.field_num == 4 && sf.wire_type == 3) {
+                pb::UpsertVarint(sf.group_fields, 3, 1LL); // HomeStadiumPreview._isUnlock = 1!
+            }
+        }
+    }
+
+    std::string BuildUnlockedUserStadiumListLocked() const {
+        const std::string tpl = FindTemplateLocked(
+            "game/user/stadium/getUserStadiumList", "game/user/stadium/getUserStadiumList");
+        std::vector<ProtoField> top;
+        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
+            for (auto& f : top) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    UnlockAllStadiumPreviewsInListLocked(f.group_fields);
+                }
+            }
+            return pb::SerializeMessage(top);
+        }
+        return tpl;
+    }
+
+    std::string BuildUnlockedStadiumListForMatchTypeLocked(const std::string& path) const {
+        int64_t req_mtype = 9LL;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos) {
+            try {
+                req_mtype = std::stoll(path.substr(sl + 1));
+            } catch (...) {
+            }
+        }
+        const std::string tpl = FindTemplateLocked(
+            "game/user/stadium/getUserStadiumList", "game/user/stadium/getUserStadiumList");
+        std::vector<ProtoField> top;
+        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
+            std::vector<ProtoField>* first_list = nullptr;
+            for (auto& f : top) {
+                if (f.field_num == 1 && f.wire_type == 3) {
+                    if (!first_list) first_list = &f.group_fields;
+                    int64_t mt = -1;
+                    for (const auto& sf : f.group_fields) {
+                        if (sf.field_num == 2 && sf.wire_type == 0) mt = sf.SignedVarint();
+                    }
+                    if (mt == req_mtype) {
+                        UnlockAllStadiumPreviewsInListLocked(f.group_fields);
+                        return pb::SerializeMessage(f.group_fields);
+                    }
+                }
+            }
+            if (first_list != nullptr) {
+                auto copy = *first_list;
+                pb::UpsertVarint(copy, 2, req_mtype);
+                UnlockAllStadiumPreviewsInListLocked(copy);
+                return pb::SerializeMessage(copy);
+            }
+        }
+        return {};
+    }
+
+    std::string HandleSetHomeStadiumLocked(const std::string& path) {
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            try {
+                const int64_t st_id = std::stoll(path.substr(sl + 1));
+                if (st_id > 0) {
+                    selected_stadium_id_ = st_id;
+                    SaveStateToDiskLocked();
+                }
+            } catch (...) {
+            }
+        }
+        return {};
+    }
+
+    std::string HandleSquadChallengeProgressLocked(const std::string& path) const {
+        int64_t sc_id = 1065829841LL;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            try {
+                sc_id = std::stoll(path.substr(sl + 1));
+            } catch (...) {
+            }
+        }
+        return pb::SerializeMessage({
+            ProtoField::MakeVarint(1, sc_id),
+            ProtoField::MakeVarint(2, 1LL),
+        });
+    }
+
+    std::string HandlePveMatchCreateLocked(const std::string& path) {
+        // Distinguish Skill Game (/team/) from full/half PVE match (/gameplan/ or match/create)
+        const bool is_skill_game = (path.find("/team/") != std::string::npos);
+        const char* tpl_key = is_skill_game
+            ? "game/season/744120574/week/1/challenge/1/team/800041/campaign/1482622710/chapter/-630425033/stanza/744120574"
+            : "game/season/2094809069/week/1/challenge/1/gameplan/53/lineup/1/campaign/1482622710/chapter/-630425033/stanza/2094809069";
+        auto it = rpc_templates_.find(tpl_key);
+        if (it == rpc_templates_.end()) {
+            return {};
+        }
+        std::vector<ProtoField> fields;
+        if (!pb::ParseMessage(it->second, fields)) {
+            return it->second;
+        }
+        pb::UpsertVarint(fields, 1, next_match_id_++);
+        pb::UpsertVarint(fields, 5, kDefaultUserId);
+        if (locker_ball_id_ > 0) {
+            pb::UpsertVarint(fields, 21, locker_ball_id_);
+        }
+        return pb::SerializeMessage(fields);
+    }
+
+    std::string HandlePveMatchUpdateLocked(const std::string& path) {
+        const char* tpl_key = (path.find("744120574") != std::string::npos)
+            ? "game/season/challenge/update/744120574/1/1"
+            : "game/season/challenge/update/2094809069/1/1";
+        std::string resp;
+        auto it = rpc_templates_.find(tpl_key);
+        if (it != rpc_templates_.end()) {
+            std::vector<ProtoField> fields;
+            if (pb::ParseMessage(it->second, fields)) {
+                const int64_t now_sec = static_cast<int64_t>(NowEpochMs() / 1000ULL);
+                pb::UpsertVarint(fields, 4, kDefaultUserId);
+                pb::UpsertVarint(fields, 6, team_id_);
+                pb::UpsertVarint(fields, 25, now_sec);
+                pb::UpsertVarint(fields, 26, now_sec);
+                resp = pb::SerializeMessage(fields);
+            } else {
+                resp = it->second;
+            }
+        }
+        // Grant match victory Superstar reward + full currency refill!
+        const OwnedPlayerCard win_star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
+        coins_ = kRichCurrencyCap;
+        gems_ = kRichCurrencyCap;
+        fc_points_ = kRichCurrencyCap;
+        QueuePackRewardNotificationLocked(8800777LL, {win_star});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
+        return resp;
+    }
+
+    std::string BuildLikedCardsResponseLocked() const {
+        const int64_t now_ms = static_cast<int64_t>(NowEpochMs());
+        std::vector<ProtoField> out;
+        for (int64_t cid : liked_card_ids_) {
+            out.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, cid),
+                ProtoField::MakeVarint(2, now_ms),
+            }));
+        }
+        return pb::SerializeMessage(out);
+    }
+
+    std::string HandleToggleLikeCardLocked(const std::string& path, const std::string& query) {
+        // Format: game/user/like/set/<cardId>?isLike=true|false (or game/user/like/set/<cardId>/<0|1>)
+        std::string rest = path.substr(std::strlen("game/user/like/set/"));
+        bool set_like = true;
+        const size_t sl = rest.find('/');
+        if (sl != std::string::npos) {
+            const std::string flag_tok = util::ToLowerAscii(rest.substr(sl + 1));
+            if (flag_tok == "0" || flag_tok == "false") set_like = false;
+            rest.resize(sl);
+        }
+        const std::string low_q = util::ToLowerAscii(query);
+        if (low_q.find("islike=false") != std::string::npos || low_q.find("islike=0") != std::string::npos) {
+            set_like = false;
+        }
+        try {
+            const int64_t cid = std::stoll(rest);
+            if (cid > 0) {
+                if (set_like) liked_card_ids_.insert(cid);
+                else liked_card_ids_.erase(cid);
+                SaveStateToDiskLocked();
+            }
+        } catch (...) {
+        }
+        return BuildLikedCardsResponseLocked();
+    }
+
+    std::string HandleTradeMarketHistoryPriceLocked(const std::string& plain_req) const {
+        std::vector<std::pair<int64_t, int32_t>> req_cards;
+        ExtractRequestedTradeCards(plain_req, req_cards);
+        if (req_cards.empty()) req_cards.emplace_back(24055214LL, 0);
+
+        std::vector<ProtoField> out;
+        for (const auto& [cid, rnk] : req_cards) {
+            const int64_t pr = LookupCardMarketPriceLocked(cid, rnk);
+            std::vector<ProtoField> entry = {
+                ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, cid),
+                    ProtoField::MakeVarint(2, rnk),
+                }),
+            };
+            static constexpr int64_t kPctSteps[7] = {94, 96, 95, 98, 100, 99, 100};
+            for (int64_t pct : kPctSteps) {
+                entry.push_back(ProtoField::MakeVarint(2, (pr * pct) / 100LL));
+            }
+            out.push_back(ProtoField::MakeGroup(1, std::move(entry)));
+        }
+        return pb::SerializeMessage(out);
+    }
+
+    // ------------------------------------------------------------------------
     // JSON Disk Persistence (Documents/LocalSandbox/sandbox_state.json)
     // ------------------------------------------------------------------------
     void LoadStateFromDiskLocked() {
@@ -3096,7 +3957,8 @@ private:
             const std::string disk_schema = j.value("schema_version", std::string(""));
             unlocked_keys_ = baseline_unlock_keys_;
             EnsureMandatoryUnlockKeysLocked();
-            if (disk_schema == "2.0.3" && j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
+            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4") &&
+                j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
                     if (uk.is_string()) {
                         const std::string ks = uk.get<std::string>();
@@ -3109,6 +3971,28 @@ private:
             for (auto it = unlocked_keys_.begin(); it != unlocked_keys_.end();) {
                 if (IsForbiddenReverseLockKey(*it)) it = unlocked_keys_.erase(it);
                 else ++it;
+            }
+
+            lineup_name_ = j.value("lineup_name", lineup_name_);
+            active_gameplan_id_ = j.value("active_gameplan_id", active_gameplan_id_);
+            selected_stadium_id_ = j.value("selected_stadium_id", selected_stadium_id_);
+            locker_ball_id_ = j.value("locker_ball_id", locker_ball_id_);
+            user_logo_id_ = j.value("user_logo_id", user_logo_id_);
+            current_scout_card_def_id_ = j.value("current_scout_card_def_id", current_scout_card_def_id_);
+            if (j.contains("liked_card_ids") && j["liked_card_ids"].is_array()) {
+                liked_card_ids_.clear();
+                for (const auto& lid : j["liked_card_ids"]) {
+                    if (lid.is_number_integer()) liked_card_ids_.insert(lid.get<int64_t>());
+                }
+            }
+            if (j.contains("equipped_badges") && j["equipped_badges"].is_object()) {
+                equipped_badges_.clear();
+                for (auto it = j["equipped_badges"].begin(); it != j["equipped_badges"].end(); ++it) {
+                    try {
+                        equipped_badges_[std::stoll(it.key())] = it.value().get<int64_t>();
+                    } catch (...) {
+                    }
+                }
             }
 
             if (j.contains("lineup_overrides") && j["lineup_overrides"].is_object()) {
@@ -3169,9 +4053,15 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.3";
+            j["schema_version"] = "2.0.4";
             j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
             j["team_id"] = team_id_;
+            j["lineup_name"] = util::SanitizeUtf8(lineup_name_);
+            j["active_gameplan_id"] = active_gameplan_id_;
+            j["selected_stadium_id"] = selected_stadium_id_;
+            j["locker_ball_id"] = locker_ball_id_;
+            j["user_logo_id"] = user_logo_id_;
+            j["current_scout_card_def_id"] = current_scout_card_def_id_;
             j["coins"] = coins_;
             j["gems"] = gems_;
             j["fc_points"] = fc_points_;
@@ -3239,6 +4129,18 @@ private:
             }
             j["sold_card_ids"] = std::move(sold_arr);
 
+            nlohmann::json liked_arr = nlohmann::json::array();
+            for (int64_t lid : liked_card_ids_) {
+                liked_arr.push_back(lid);
+            }
+            j["liked_card_ids"] = std::move(liked_arr);
+
+            nlohmann::json badge_obj = nlohmann::json::object();
+            for (const auto& [slot_id, badge_id] : equipped_badges_) {
+                badge_obj[std::to_string(slot_id)] = badge_id;
+            }
+            j["equipped_badges"] = std::move(badge_obj);
+
             nlohmann::json uk_arr = nlohmann::json::array();
             for (const auto& uk : unlocked_keys_) {
                 if (!IsForbiddenReverseLockKey(uk)) uk_arr.push_back(uk);
@@ -3271,6 +4173,17 @@ private:
 
     std::string club_name_{"TranTrong FC"};
     int64_t team_id_{243LL};
+    std::string lineup_name_;
+    int64_t active_gameplan_id_{0LL};
+    int64_t selected_stadium_id_{0LL};
+    int64_t locker_ball_id_{1015LL};
+    int64_t user_logo_id_{0LL};
+    int64_t current_scout_card_def_id_{24055214LL};
+    int64_t next_match_id_{1190250000000000001LL};
+    std::vector<int64_t> skill_moves_{85LL, 44LL, 1LL, 84LL};
+    std::set<int64_t> liked_card_ids_;
+    std::map<int64_t, int64_t> equipped_badges_;
+    std::string saved_manager_tactic_;
     int64_t coins_{kRichCurrencyCap};
     int64_t gems_{kRichCurrencyCap};
     int64_t fc_points_{kRichCurrencyCap};
@@ -3300,6 +4213,7 @@ private:
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};
+    std::atomic<uint64_t> traced_batches_{0};
 };
 
 // ============================================================================
@@ -3318,9 +4232,25 @@ public:
             return bound_port_;
         }
 
+#ifdef SIGPIPE
+        std::signal(SIGPIPE, SIG_IGN);
+#endif
+
         svr_ = std::make_unique<httplib::Server>();
+        svr_->set_tcp_nodelay(true);
         svr_->set_keep_alive_max_count(1024);
-        svr_->set_keep_alive_timeout(30);
+        // Recycle idle DirtySDK keep-alive sockets within 5s so parallel channels never starve the 32-thread pool!
+        svr_->set_keep_alive_timeout(5);
+        svr_->set_read_timeout(5, 0);
+        svr_->set_write_timeout(5, 0);
+        svr_->set_socket_options([](auto sock) {
+            httplib::default_socket_options(sock);
+#ifdef SO_NOSIGPIPE
+            int yes = 1;
+            setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE,
+                       reinterpret_cast<const void*>(&yes), sizeof(yes));
+#endif
+        });
 
         auto handler = [](const httplib::Request& req, httplib::Response& res) {
             std::string full_target = req.path;
@@ -3349,6 +4279,7 @@ public:
         svr_->Get(".*", handler);
         svr_->Post(".*", handler);
         svr_->Put(".*", handler);
+        svr_->Patch(".*", handler);
         svr_->Delete(".*", handler);
         svr_->Options(".*", handler);
 
