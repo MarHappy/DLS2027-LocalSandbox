@@ -1,0 +1,128 @@
+name: Build iOS arm64 FCMobileSandbox Dylib
+
+on:
+  push:
+    branches: [ "main", "master", "develop", "fcmobile-*" ]
+  pull_request:
+    branches: [ "main", "master", "fcmobile-*" ]
+  workflow_dispatch:
+
+jobs:
+  verify-cpp17-suite:
+    name: Fast C++17 Protobuf & Stream Capture Regression Suite (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify Single-Header Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "third_party/httplib.h"
+          test -s "third_party/nlohmann/json.hpp"
+
+      - name: Compile & Run C++17 Regression Tests (Clang -Werror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -Ithird_party \
+            tests/test_fcmobile_engine.cpp \
+            -lz -o /tmp/test_fcmobile_engine
+          /tmp/test_fcmobile_engine
+
+  build-ios-arm64:
+    name: Cross-Compile arm64 libFCMobileSandbox.dylib (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-15-intel, macos-15, macos-14, macos-latest ]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Print Xcode & iphoneos SDK Environment
+        shell: bash
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile & Run Native C++17 Regression Suite on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Isrc -Ithird_party \
+            tests/test_fcmobile_engine.cpp \
+            -lz -o /tmp/test_fcmobile_engine
+          /tmp/test_fcmobile_engine
+
+      - name: Configure & Build arm64 Companion Dylib via CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          IOS_SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_CC="$(xcrun --sdk iphoneos -f clang)"
+          IOS_CXX="$(xcrun --sdk iphoneos -f clang++)"
+          echo "Resolved iphoneos SDK: ${IOS_SDK_PATH}"
+          cmake -B build_ios \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_C_COMPILER="${IOS_CC}" \
+            -DCMAKE_CXX_COMPILER="${IOS_CXX}" \
+            -DCMAKE_OBJC_COMPILER="${IOS_CC}" \
+            -DCMAKE_OBJCXX_COMPILER="${IOS_CXX}" \
+            -DCMAKE_OSX_SYSROOT="${IOS_SDK_PATH}" \
+            -DCMAKE_FIND_ROOT_PATH="${IOS_SDK_PATH}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
+          cmake --build build_ios --config Release --parallel -- VERBOSE=1
+
+      - name: Normalize @rpath Install Name, Strip Symbols & Audit Mach-O Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          DYLIB_FILE="$(find build_ios -name 'libFCMobileSandbox.dylib' | head -n 1)"
+          if [ -z "${DYLIB_FILE}" ] || [ ! -f "${DYLIB_FILE}" ]; then
+            echo "ERROR: libFCMobileSandbox.dylib not produced!"
+            exit 1
+          fi
+
+          install_name_tool -id "@rpath/libFCMobileSandbox.dylib" "${DYLIB_FILE}"
+          xcrun --sdk iphoneos strip -x "${DYLIB_FILE}"
+
+          echo "=== Architecture Audit (lipo -info) ==="
+          xcrun --sdk iphoneos lipo -info "${DYLIB_FILE}"
+          xcrun --sdk iphoneos lipo -info "${DYLIB_FILE}" | grep -q "arm64"
+
+          echo "=== Dynamic Linkage Audit (otool -L) ==="
+          OTOOL_OUT="$(xcrun --sdk iphoneos otool -L "${DYLIB_FILE}")"
+          echo "${OTOOL_OUT}"
+
+          BAD_DEPS="$(echo "${OTOOL_OUT}" | tail -n +2 | awk '{print $1}' | grep -vE '^(@rpath/libFCMobileSandbox\.dylib|/System/Library/|/usr/lib/)' || true)"
+          if [ -n "${BAD_DEPS}" ]; then
+            echo "ERROR: Unexpected external dynamic library dependencies detected:"
+            echo "${BAD_DEPS}"
+            exit 1
+          fi
+
+          mkdir -p dist/presets
+          cp -f "${DYLIB_FILE}" dist/libFCMobileSandbox.dylib
+          cp -f presets/fcmobile_config.json dist/presets/fcmobile_config.json
+          (cd dist && shasum -a 256 libFCMobileSandbox.dylib presets/*.json > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Self-Contained LCSign Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FCMobile-LocalSandbox-arm64-LCSign-Bundle-${{ matrix.os }}
+          path: |
+            dist/libFCMobileSandbox.dylib
+            dist/presets/fcmobile_config.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
