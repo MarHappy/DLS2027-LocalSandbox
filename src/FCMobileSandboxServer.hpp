@@ -3520,7 +3520,7 @@ private:
                 }
                 display_pack_items.push_back(ProtoField::MakeGroup(1, {
                     ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked(
-                        rolled_cards, spec.currencies, 0LL, vpack != 0 ? vpack : pid, {}, skip_opening_popup)),
+                        rolled_cards, spec.currencies, 0LL, pid != 0 ? pid : vpack, {}, skip_opening_popup)),
                 }));
             }
         }
