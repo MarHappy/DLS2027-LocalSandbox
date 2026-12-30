@@ -785,11 +785,30 @@ public:
             std::vector<ProtoField> pf;
             if (!pb::ParseMessage(blob, pf)) continue;
 
+            std::string pname;
+            auto nit = live_cardpack_names_.find(pid);
+            if (nit != live_cardpack_names_.end()) pname = nit->second;
+            std::string pname_up = pname;
+            for (char& ch : pname_up) {
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+            }
+            const bool is_ticket_or_voucher_pack =
+                !pname_up.empty() &&
+                (pname_up.find("DRAFT") != std::string::npos ||
+                 pname_up.find("VOUCHER") != std::string::npos ||
+                 pname_up.find("TICKET") != std::string::npos ||
+                 pname_up.find("STARPASS") != std::string::npos);
+
             ExactPackRewardSpec spec;
             std::vector<int32_t> explicit_cids;
             uint8_t explicit_rank = 0;
             for (const auto& f : pf) {
-                if (f.field_num != 2 || (f.wire_type != 2 && f.wire_type != 3)) continue;
+                // Parse f2 (_previewGuaranteedItemsList), f3 (_previewPossibleItemsList),
+                // f11 (_selectableGuaranteedItemsList), f12 (_selectablePossibleItemsList).
+                if ((f.field_num != 2 && f.field_num != 3 && f.field_num != 11 && f.field_num != 12) ||
+                    (f.wire_type != 2 && f.wire_type != 3)) {
+                    continue;
+                }
                 std::vector<ProtoField> sub_storage;
                 const std::vector<ProtoField>* sub_ptr = &f.group_fields;
                 if (f.wire_type == 2) {
@@ -806,16 +825,17 @@ public:
                     else if (sf.field_num == 6 && sf.wire_type == 0) f6_cnt = sf.SignedVarint();
                     else if (sf.field_num == 14 && sf.wire_type == 0) f14_rnk = sf.SignedVarint();
                 }
-                if (f3_type == 3 && !f2_name.empty()) {
+                // Only take guaranteed currencies from f2/f11 (never treat possible bonus f3 currencies as guaranteed).
+                if (f3_type == 3 && !f2_name.empty() && (f.field_num == 2 || f.field_num == 11)) {
                     const int64_t curr_id = ResolveCurrencyIdByNameLocked(f2_name);
                     const int64_t amt = std::max<int64_t>(1LL, f4_amt > 0 ? f4_amt : f6_cnt);
                     spec.currencies.emplace_back(curr_id, amt);
                 } else if (f3_type == 2 && f1_id >= 10000000LL && f1_id < 89000000LL) {
-                    if (explicit_cids.size() < 24U) {
+                    if (explicit_cids.size() < 48U) {
                         explicit_cids.push_back(static_cast<int32_t>(f1_id));
                         explicit_rank = static_cast<uint8_t>(std::clamp<int64_t>(f14_rnk, 0LL, 5LL));
                     }
-                } else if (f3_type == 7 && !f2_name.empty()) {
+                } else if (f3_type == 7 && !f2_name.empty() && !is_ticket_or_voucher_pack) {
                     std::string up = f2_name;
                     for (char& ch : up) {
                         if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
@@ -838,7 +858,7 @@ public:
                     }
                 }
             }
-            if (!explicit_cids.empty()) {
+            if (!explicit_cids.empty() && !is_ticket_or_voucher_pack) {
                 RewardPlayerSlotSpec sl;
                 sl.draw_count = 1;
                 sl.min_ovr = 85;
@@ -848,9 +868,17 @@ public:
                 spec.player_slots.push_back(std::move(sl));
             }
             if (!spec.currencies.empty() || !spec.player_slots.empty()) {
-                std::string pname;
-                auto nit = live_cardpack_names_.find(pid);
-                if (nit != live_cardpack_names_.end()) pname = nit->second;
+                auto existing_it = reward_specs_.find(pid);
+                if (existing_it != reward_specs_.end()) {
+                    // Never let a sparse live preview row erase player_slots from a known player pack,
+                    // or overwrite a verified Draft/Ticket/Voucher pack with misc bonus items!
+                    if (is_ticket_or_voucher_pack && !existing_it->second.currencies.empty()) {
+                        continue;
+                    }
+                    if (!existing_it->second.player_slots.empty() && spec.player_slots.empty()) {
+                        continue;
+                    }
+                }
                 spec.visual_pack_id = spec.player_slots.empty()
                     ? 0LL
                     : PickVerifiedCoverPackLocked(pid, pname);
@@ -1387,7 +1415,7 @@ private:
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        DeliverExactPacksViaNotification256Locked(won_reward_ids, true);
+        DeliverExactPacksViaNotification256Locked(won_reward_ids, false, true);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -2163,14 +2191,45 @@ private:
     void UnlockCampaignChapterMegaGroupLocked(std::vector<ProtoField>& chapter_mega_fields) {
         // ChapterMega structure:
         //   f1 GROUP: ChapterDef/State { f1=campId, f2=campName, f3=chapId, f4=chapName, repeated f5 GROUP=Stanza }
-        //   f2 GROUP: StanzaProgressList
+        //   f2 GROUP: StanzaProgressList { repeated f1 GROUP=StanzaProgress { f1=stanzaId, f2=completedCount/state } }
         //   repeated f3 GROUP: Embedded Campaign Store Offers!
+        std::unordered_set<int64_t> stanza_ids_in_chapter;
         for (auto& cf : chapter_mega_fields) {
             if (cf.field_num == 1 && cf.wire_type == 3) {
                 for (auto& sf : cf.group_fields) {
                     if (sf.field_num == 5 && sf.wire_type == 3) {
                         pb::UpsertVarint(sf.group_fields, 10, 1LL); // Stanza._isUnlocked = true
                         pb::RemoveField(sf.group_fields, 14);       // Remove stanza lock reason text
+                        for (const auto& stf : sf.group_fields) {
+                            if (stf.field_num == 1 && stf.wire_type == 0 && stf.SignedVarint() != 0) {
+                                stanza_ids_in_chapter.insert(stf.SignedVarint());
+                            }
+                        }
+                    }
+                }
+            } else if (cf.field_num == 2 && cf.wire_type == 3) {
+                // Mark any one-time completed stanzas as completed in StanzaProgressList
+                std::unordered_set<int64_t> seen_prog;
+                for (auto& pf : cf.group_fields) {
+                    if (pf.field_num == 1 && pf.wire_type == 3) {
+                        int64_t sid = 0;
+                        for (const auto& spf : pf.group_fields) {
+                            if (spf.field_num == 1 && spf.wire_type == 0) sid = spf.SignedVarint();
+                        }
+                        if (sid != 0) {
+                            seen_prog.insert(sid);
+                            if (completed_stanzas_.count(sid) > 0) {
+                                pb::UpsertVarint(pf.group_fields, 2, 1LL);
+                            }
+                        }
+                    }
+                }
+                for (int64_t sid : completed_stanzas_) {
+                    if (stanza_ids_in_chapter.count(sid) > 0 && seen_prog.count(sid) == 0) {
+                        cf.group_fields.push_back(ProtoField::MakeGroup(1, {
+                            ProtoField::MakeVarint(1, sid),
+                            ProtoField::MakeVarint(2, 1LL),
+                        }));
                     }
                 }
             }
@@ -3352,33 +3411,29 @@ private:
     std::vector<ProtoField> BuildExactPackItemViewListFieldsLocked(
         const std::vector<OwnedPlayerCard>& cards,
         const std::vector<std::pair<int64_t, int64_t>>& currencies,
-        int64_t unopened_visual_pack_id,
+        int64_t /*unopened_visual_pack_id*/,
         int64_t outer_pack_id,
-        const std::vector<std::string>& unlock_keys_in_pack) const {
+        const std::vector<std::string>& unlock_keys_in_pack,
+        bool skip_opening_popup = false) const {
         std::vector<ProtoField> out;
 
-        if (unopened_visual_pack_id != 0) {
+        // ALWAYS deliver real PlayerCard (f1=2, f2=PlayerCard) and GenericCurrency (f1=3, f3={id,amt})!
+        // Never emit f1=4, f6=packId — Cppia PackItemView# defines f1=4/f6 as PACKITEM_USERLOGO!
+        for (const auto& c : cards) {
             out.push_back(ProtoField::MakeGroup(1, {
-                ProtoField::MakeVarint(1, 4),
-                ProtoField::MakeVarint(6, unopened_visual_pack_id),
+                ProtoField::MakeVarint(1, 2),
+                ProtoField::MakeGroup(2, BuildPlayerCardFields(c, false, false)),
             }));
-        } else {
-            for (const auto& c : cards) {
-                out.push_back(ProtoField::MakeGroup(1, {
-                    ProtoField::MakeVarint(1, 2),
-                    ProtoField::MakeGroup(2, BuildPlayerCardFields(c, false, false)),
-                }));
-            }
-            for (const auto& [curr_id, amt] : currencies) {
-                if (curr_id == 0 || amt <= 0) continue;
-                out.push_back(ProtoField::MakeGroup(1, {
-                    ProtoField::MakeVarint(1, 3),
-                    ProtoField::MakeGroup(3, {
-                        ProtoField::MakeVarint(1, curr_id),
-                        ProtoField::MakeVarint(2, amt),
-                    }),
-                }));
-            }
+        }
+        for (const auto& [curr_id, amt] : currencies) {
+            if (curr_id == 0 || amt <= 0) continue;
+            out.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, 3),
+                ProtoField::MakeGroup(3, {
+                    ProtoField::MakeVarint(1, curr_id),
+                    ProtoField::MakeVarint(2, amt),
+                }),
+            }));
         }
 
         for (const auto& uk : unlock_keys_in_pack) {
@@ -3389,7 +3444,7 @@ private:
             }));
         }
         out.push_back(ProtoField::MakeVarint(2, 0));
-        out.push_back(ProtoField::MakeVarint(3, 0));
+        out.push_back(ProtoField::MakeVarint(3, skip_opening_popup ? 1 : 0));
         out.push_back(ProtoField::MakeVarint(4, 0));
         if (outer_pack_id != 0) {
             out.push_back(ProtoField::MakeVarint(14, outer_pack_id));
@@ -3404,11 +3459,12 @@ private:
         int64_t pack_id,
         const std::vector<std::string>& unlock_keys_in_pack) const {
         return pb::SerializeMessage(
-            BuildExactPackItemViewListFieldsLocked(cards, currencies, 0LL, pack_id, unlock_keys_in_pack));
+            BuildExactPackItemViewListFieldsLocked(cards, currencies, 0LL, pack_id, unlock_keys_in_pack, false));
     }
 
     void DeliverExactPacksViaNotification256Locked(const std::vector<int64_t>& pack_ids,
-                                                   bool use_two_stage_cover_for_players = true) {
+                                                   bool /*use_two_stage_cover_for_players*/ = false,
+                                                   bool skip_opening_popup = false) {
         if (pack_ids.empty()) return;
         const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         std::vector<ProtoField> display_pack_items;
@@ -3441,7 +3497,7 @@ private:
                     deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
                 }
                 display_pack_items.push_back(ProtoField::MakeGroup(1, {
-                    ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, currs, 0LL, pid, {})),
+                    ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, currs, 0LL, pid, {}, skip_opening_popup)),
                 }));
             } else {
                 std::vector<OwnedPlayerCard> rolled_cards;
@@ -3455,29 +3511,17 @@ private:
                     spec.visual_pack_id != 0 ? spec.visual_pack_id : pid,
                     live_cardpack_names_.count(pid) ? live_cardpack_names_.at(pid) : "");
 
-                if (use_two_stage_cover_for_players && vpack != 0) {
-                    PendingUnopenedPack pending;
-                    pending.source_pack_id = pid;
-                    pending.visual_pack_id = vpack;
-                    pending.cards = std::move(rolled_cards);
-                    pending.currencies = spec.currencies;
-                    pending_unopened_packs_[vpack].push_back(std::move(pending));
-
-                    display_pack_items.push_back(ProtoField::MakeGroup(1, {
-                        ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, {}, vpack, pid, {})),
-                    }));
-                } else {
-                    for (const auto& rc : rolled_cards) {
-                        extra_cards_.push_back(rc);
-                        immediately_added_cards.push_back(rc);
-                    }
-                    for (const auto& [cid, amt] : spec.currencies) {
-                        deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
-                    }
-                    display_pack_items.push_back(ProtoField::MakeGroup(1, {
-                        ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked(rolled_cards, spec.currencies, 0LL, pid, {})),
-                    }));
+                for (const auto& rc : rolled_cards) {
+                    extra_cards_.push_back(rc);
+                    immediately_added_cards.push_back(rc);
                 }
+                for (const auto& [cid, amt] : spec.currencies) {
+                    deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+                }
+                display_pack_items.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked(
+                        rolled_cards, spec.currencies, 0LL, vpack != 0 ? vpack : pid, {}, skip_opening_popup)),
+                }));
             }
         }
 
@@ -3695,7 +3739,7 @@ private:
             }
         }
 
-        DeliverExactPacksViaNotification256Locked(expanded_pack_ids, true);
+        DeliverExactPacksViaNotification256Locked(expanded_pack_ids, false, false);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -3979,18 +4023,29 @@ private:
 
         RewardPlayerSlotSpec pool_slot;
         pool_slot.draw_count = static_cast<uint8_t>(std::clamp<int32_t>(draw_count, 1, 20));
+        int64_t pool_cover_pack = kCoverPackWw27;
+        int32_t tier1_min_ovr = 121;
         if (pool_id == 1116976264LL || pool_id == -1977187489LL || pool_id == 1862563689LL) {
             pool_slot.min_ovr = 108;
             pool_slot.max_ovr = 123;
-            pool_slot.program_mask = 0U;
+            pool_slot.program_mask = kProgBase | kProgEvent;
+            pool_cover_pack = kCoverPackWelcome;
+            tier1_min_ovr = 115;
         } else if (pool_id == -1532274196LL) {
             pool_slot.min_ovr = 115;
             pool_slot.max_ovr = 125;
-            pool_slot.program_mask = kProgStellar | kProgWw27 | kProgWs27;
-        } else {
-            pool_slot.min_ovr = 115;
+            pool_slot.program_mask = kProgStellar;
+            pool_cover_pack = kCoverPackStellar;
+        } else if (pool_id == 1901218930LL || pool_id == 1901218931LL) {
+            pool_slot.min_ovr = 112;
             pool_slot.max_ovr = 125;
-            pool_slot.program_mask = kProgWw27 | kProgWs27 | kProgIcon;
+            pool_slot.program_mask = kProgWs27;
+            pool_cover_pack = kCoverPackWw27;
+        } else {
+            pool_slot.min_ovr = 112;
+            pool_slot.max_ovr = 125;
+            pool_slot.program_mask = kProgWw27;
+            pool_cover_pack = kCoverPackWw27;
         }
         const auto drawn_cids = DrawCardDefIdsForSlotLocked(pool_slot);
 
@@ -4002,7 +4057,7 @@ private:
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueueDirectPlayerRevealNotificationLocked(pool_id, awarded, 13003LL);
+        QueueDirectPlayerRevealNotificationLocked(pool_cover_pack, awarded, 13003LL);
         QueueCardsAddedOnlyNotificationLocked(awarded);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
@@ -4026,7 +4081,7 @@ private:
                                        ? player_catalog_.at(awarded[static_cast<size_t>(i)].card_def_id).ovr
                                        : 118)
                 : 118;
-            resp.push_back(ProtoField::MakeVarint(3, (ovr_i >= 121) ? 1LL : 2LL));
+            resp.push_back(ProtoField::MakeVarint(3, (ovr_i >= tier1_min_ovr) ? 1LL : 2LL));
         }
         return pb::SerializeMessage(resp);
     }
@@ -4817,10 +4872,20 @@ private:
             }
         }
 
+        bool is_current_best = false;
         if (populate_best_lineup_f16 && !slot_f6_order.empty()) {
             std::unordered_map<int64_t, int64_t> best_starters;
             std::vector<int64_t> best_bench;
             ComputeBestLineupAssignmentLocked(slot_f6_order, best_starters, best_bench);
+
+            is_current_best = !best_starters.empty();
+            for (const auto& [sf6, best_inst] : best_starters) {
+                auto ait = active_slot_to_inst.find(sf6);
+                if (ait == active_slot_to_inst.end() || ait->second != best_inst) {
+                    is_current_best = false;
+                    break;
+                }
+            }
 
             std::vector<ProtoField> best_lu = std::move(raw_template_snapshot);
             pb::RemoveField(best_lu, 9);
@@ -4845,6 +4910,13 @@ private:
             if (!replaced_f16) {
                 club_lineup_fields.push_back(ProtoField::MakeGroup(16, std::move(best_lu)));
             }
+            // CRITICAL for StartLineupView._updateLineupAutoBuild:
+            //   _autoButton.set_isInteractive(!lineup.get_isBestLineup());
+            // Only mark f8=1 when the active XI actually matches the computed best XI!
+            pb::UpsertVarint(club_lineup_fields, 8, is_current_best ? 1LL : 0LL);
+            pb::UpsertVarint(club_lineup_fields, 17, 1LL);
+            pb::UpsertVarint(club_lineup_fields, 34, is_current_best ? 1LL : 0LL);
+            pb::UpsertVarint(club_lineup_fields, 35, is_current_best ? 1LL : 0LL);
         }
     }
 
@@ -6062,10 +6134,43 @@ private:
         if (locker_ball_id_ > 0) {
             pb::UpsertVarint(fields, 21, locker_ball_id_);
         }
+        // Inject the user's actual live club lineup into the match so in-game squad matches My Team!
+        if (!is_skill_game) {
+            std::vector<ProtoField> live_lu;
+            const std::string lu_bin = BuildClubLineupOnlyResponseLocked();
+            if (!lu_bin.empty() && pb::ParseMessage(lu_bin, live_lu)) {
+                bool replaced_lu = false;
+                for (auto& f : fields) {
+                    if (f.field_num == 3 && f.wire_type == 3) {
+                        for (auto& sub : f.group_fields) {
+                            if (sub.field_num == 1 && sub.wire_type == 3) {
+                                sub.group_fields = live_lu;
+                                replaced_lu = true;
+                                break;
+                            }
+                        }
+                        if (replaced_lu) break;
+                    }
+                }
+            }
+        }
         return pb::SerializeMessage(fields);
     }
 
     std::string HandlePveMatchUpdateLocked(const std::string& path) {
+        // Extract stanza/challenge ID from path (e.g. game/season/challenge/update/<stanzaId>/1/1)
+        const std::string pfx = "game/season/challenge/update/";
+        if (path.rfind(pfx, 0) == 0) {
+            std::string rest = path.substr(pfx.size());
+            const size_t sl = rest.find('/');
+            if (sl != std::string::npos) rest.resize(sl);
+            if (IsSignedNumericIdSegment(rest)) {
+                try {
+                    completed_stanzas_.insert(std::stoll(rest));
+                } catch (...) {
+                }
+            }
+        }
         const char* tpl_key = (path.find("744120574") != std::string::npos)
             ? "game/season/challenge/update/744120574/1/1"
             : "game/season/challenge/update/2094809069/1/1";
@@ -6616,6 +6721,7 @@ private:
     std::unordered_map<int64_t, int32_t> pool_draw_counts_;
     std::unordered_map<int64_t, BoxGachaRuntimeState> box_gacha_states_;
     std::set<int64_t> claimed_cumulative_objectives_;
+    std::unordered_set<int64_t> completed_stanzas_;
     std::vector<ProtoField> pending_notifications_;
 
     std::atomic<uint64_t> handled_rpcs_{0};

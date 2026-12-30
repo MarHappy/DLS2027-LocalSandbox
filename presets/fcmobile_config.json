@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.7",
+  "schema_version": "2.0.8",
   "app_bundle_id": "com.ea.ios.fifamobile",
   "app_version": "28.0.01",
   "network_mode": "local_sandbox",

@@ -673,16 +673,18 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     assert(buy_res.size() == 2);
     assert(buy_res[0].first == 200 && !buy_res[0].second.empty());
     assert(buy_res[1].first == 200 && !buy_res[1].second.empty());
-    assert(engine.OwnedExtraCardCount() == cards_before);
-    assert(engine.PendingUnopenedPackCount() == 1U);
+    // v2.0.8: Player cards MUST be delivered immediately inside Notification 256 (f1=2, f2=PlayerCard) + f3!
+    // Never withhold players behind PackItemView f1=4/f6 (which Cppia defines as PACKITEM_USERLOGO).
+    assert(engine.OwnedExtraCardCount() == cards_before + 1U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
 
     std::vector<ProtoField> notifs;
     assert(pb::ParseMessage(buy_res[1].second, notifs));
     bool saw_display_pack_256 = false;
-    bool saw_unopened_cover_type_4 = false;
+    bool saw_direct_player_type_2 = false;
     bool saw_bonus_currency_type_3 = false;
     bool saw_user_260 = false;
-    int64_t unopened_visual_pid = 0;
+    int64_t drawn_123_cid = 0;
     int64_t top_cursor_f2 = -1;
     for (const auto& nf : notifs) {
         if (nf.field_num == 2 && nf.wire_type == 0) top_cursor_f2 = nf.SignedVarint();
@@ -699,15 +701,17 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
                                 if (pl.field_num == 1 && pl.wire_type == 3) {
                                     for (const auto& piv : pl.group_fields) {
                                         if (piv.field_num == 1 && piv.wire_type == 3) {
-                                            int64_t itype = 0, vpid = 0;
+                                            int64_t itype = 0;
                                             for (const auto& ivf : piv.group_fields) {
                                                 if (ivf.field_num == 1 && ivf.wire_type == 0) itype = ivf.SignedVarint();
-                                                if (ivf.field_num == 6 && ivf.wire_type == 0) vpid = ivf.SignedVarint();
+                                                if (ivf.field_num == 2 && ivf.wire_type == 3) {
+                                                    for (const auto& pf : ivf.group_fields) {
+                                                        if (pf.field_num == 2 && pf.wire_type == 0) drawn_123_cid = pf.SignedVarint();
+                                                    }
+                                                }
                                             }
-                                            if (itype == 4LL && vpid != 0) {
-                                                saw_unopened_cover_type_4 = true;
-                                                unopened_visual_pid = vpid;
-                                            }
+                                            assert(itype != 4LL);
+                                            if (itype == 2LL) saw_direct_player_type_2 = true;
                                             if (itype == 3LL) saw_bonus_currency_type_3 = true;
                                         }
                                     }
@@ -723,55 +727,16 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
         }
     }
     assert(top_cursor_f2 == 778LL);
-    assert(saw_display_pack_256 && saw_unopened_cover_type_4 && saw_bonus_currency_type_3 && saw_user_260);
-    assert(engine.IsVerifiedAnimatedCoverPack(unopened_visual_pid));
-
-    // Stage 2: User taps "Mở gói" -> game/card/pack/open2/<visual_pack_id> reveals 123+ OVR player walkout!
-    const auto open_res = DecodeServerBatchWireResponse(
-        engine.HandleBatchRequest(BuildClientBatchWireRequest({
-            {"game/card/pack/open2/" + std::to_string(unopened_visual_pid), "", false},
-            {"game/notification/unread/779", "", false},
-        })),
-        {false, false});
-    assert(open_res.size() == 2 && open_res[0].first == 200 && open_res[1].first == 200);
-    assert(engine.OwnedExtraCardCount() == cards_before + 1U);
-    assert(engine.PendingUnopenedPackCount() == 0U);
-
-    std::vector<ProtoField> opened_list;
-    assert(pb::ParseMessage(open_res[0].second, opened_list));
-    int64_t drawn_123_cid = 0;
-    for (const auto& f : opened_list) {
-        if (f.field_num == 1 && f.wire_type == 3) {
-            int64_t itype = 0;
-            for (const auto& sf : f.group_fields) {
-                if (sf.field_num == 1 && sf.wire_type == 0) itype = sf.SignedVarint();
-                if (sf.field_num == 2 && sf.wire_type == 3) {
-                    for (const auto& pf : sf.group_fields) {
-                        if (pf.field_num == 2 && pf.wire_type == 0) drawn_123_cid = pf.SignedVarint();
-                    }
-                }
-            }
-            if (drawn_123_cid != 0) assert(itype == 2LL);
-        }
-    }
+    assert(saw_display_pack_256 && saw_direct_player_type_2 && saw_bonus_currency_type_3 && saw_user_260);
     assert(drawn_123_cid != 0 && engine.LookupCardCatalogOvr(drawn_123_cid) >= 123);
 
     // 4. Test Box Gacha (/livebox/c/boxGacha/purchase on BoxGacha_WS27_03):
-    //    - Draw #1 wins reward1 (-2035851300 = 121+ Rank-3 Player Pack -> 2-stage "Mở gói" cover 1426284143)
+    //    - Draw #1 wins reward1 (-2035851300 = 121+ Rank-3 Player Pack -> IMMEDIATE player card in Notification 256!)
     //    - Draw #2 wins reward2 (-2035851299 = 250 exact RankUp Tokens -805509279, ZERO random player cards!)
     int bst = 0;
     std::string bct, bbody;
     engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
     assert(bst == 200 && !bbody.empty());
-    assert(engine.OwnedExtraCardCount() == cards_before + 1U);
-    assert(engine.PendingUnopenedPackCount() == 1U);
-
-    const auto bg_open_res = DecodeServerBatchWireResponse(
-        engine.HandleBatchRequest(BuildClientBatchWireRequest({
-            {"game/card/pack/open2/" + std::to_string(fcmobile::sandbox::kCoverPackWw27), "", false},
-        })),
-        {false});
-    assert(bg_open_res.size() == 1U && bg_open_res[0].first == 200);
     assert(engine.OwnedExtraCardCount() == cards_before + 2U);
     assert(engine.PendingUnopenedPackCount() == 0U);
 
@@ -782,7 +747,7 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     assert(engine.PendingUnopenedPackCount() == 0U);
     assert(engine.LookupCustomCurrencyAdded(-805509279LL) == rankup_before_bg2 + 250LL);
     (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/notification/unread/780", "", false}}));
-    std::cout << "[PASS] 11/33 Store 100-Coin offers, 2-stage 'Mo goi' 123+ pack walkout & exact BoxGacha player+token prizes verified\n";
+    std::cout << "[PASS] 11/33 Store 100-Coin offers, direct f1=2 123+ pack drop & exact BoxGacha player+token prizes verified\n";
 }
 
 void TestFullPremiumStarPassUnlockAndClaimAll() {
@@ -1947,21 +1912,11 @@ void TestMultiPackStoreBundlesAndCampaignEmbeddedOffers() {
     assert((buy3_pids == std::vector<int64_t>{1442975354LL}));
     assert(notif3_pids == buy3_pids);
 
-    // Exactly 4 player sub-packs (1535772336 + 2x -1115862184 + 1442975354) are staged for "Mở gói",
-    // while the 3 currency bonus sub-packs (1358692958 + 2x -1943612438) delivered pure currencies (0 extra cards before open)!
-    assert(engine.OwnedExtraCardCount() == cards_t0);
-    assert(engine.PendingUnopenedPackCount() == 4U);
-
-    const auto open_all_res = DecodeServerBatchWireResponse(
-        engine.HandleBatchRequest(BuildClientBatchWireRequest({
-            {"game/card/pack/openmultiple", "", false},
-            {"game/notification/unread/104", "", false},
-        })),
-        {false, false});
-    assert(open_all_res.size() == 2 && open_all_res[0].first == 200 && open_all_res[1].first == 200);
+    // v2.0.8: All 4 player sub-packs (1535772336 + 2x -1115862184 + 1442975354) are delivered immediately!
+    // The 3 currency bonus sub-packs (1358692958 + 2x -1943612438) delivered pure currencies (0 extra cards).
     assert(engine.OwnedExtraCardCount() == cards_t0 + 4U);
     assert(engine.PendingUnopenedPackCount() == 0U);
-    std::cout << "[PASS] 26/33 Multi-pack MTX/Store bundles & Campaign embedded offers match Notification 256 1:1 + openmultiple verified\n";
+    std::cout << "[PASS] 26/33 Multi-pack MTX/Store bundles & Campaign embedded offers match Notification 256 1:1 (direct f1=2) verified\n";
 }
 
 void TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools() {
@@ -2817,7 +2772,7 @@ void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
 
     const size_t cards_t0 = engine.OwnedExtraCardCount();
 
-    // Step 1: Buy RTAC Australia Player Offer (1442975354) -> Stage 1 queues unopened cover PackItemView { f1=4, f6=1442975354 }
+    // Step 1: Buy RTAC Australia Player Offer (1442975354) -> v2.0.8 immediately delivers PackItemView { f1=2, f2=PlayerCard }!
     const auto stage1 = DecodeServerBatchWireResponse(
         engine.HandleBatchRequest(BuildClientBatchWireRequest({
             {"game/store/buy_with_wildcard/1442975354/campaign/-26407988/chapter/343090628/stanza/1?count=1", "", false},
@@ -2825,13 +2780,14 @@ void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
         })),
         {false, false});
     assert(stage1.size() == 2U && stage1[0].first == 200 && stage1[1].first == 200);
-    assert(engine.OwnedExtraCardCount() == cards_t0);
-    assert(engine.PendingUnopenedPackCount() == 1U);
+    assert(engine.OwnedExtraCardCount() == cards_t0 + 1U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
 
-    // Strictly validate Notification 256 Stage-1 Cppia schema
+    // Strictly validate Notification 256 delivers f1=2 PlayerCard + f3 _addedPlayerCards (never f1=4 PACKITEM_USERLOGO!)
     std::vector<ProtoField> n1;
     assert(pb::ParseMessage(stage1[1].second, n1));
-    int64_t cover_pid = 0;
+    bool saw_f1_type2_player = false;
+    bool saw_f3_added_cards = false;
     for (const auto& nf : n1) {
         if (nf.field_num != 1 || nf.wire_type != 3) continue;
         int64_t ntype = 0;
@@ -2843,20 +2799,18 @@ void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
             if (sf.field_num == 64 && sf.wire_type == 3) {
                 AssertStrictProtoSchema(sf.group_fields, {{1U, 3U}, {2U, 3U}, {3U, 3U}});
                 for (const auto& df : sf.group_fields) {
-                    assert(df.field_num != 3U); // Cards not added to roster yet before tapping "Mở gói"!
+                    if (df.field_num == 3U) saw_f3_added_cards = true;
                     if (df.field_num == 1U) {
                         for (const auto& pl : df.group_fields) {
                             if (pl.field_num == 1U && pl.wire_type == 3U) {
                                 for (const auto& piv : pl.group_fields) {
                                     if (piv.field_num == 1U && piv.wire_type == 3U) {
-                                        AssertStrictProtoSchema(piv.group_fields, {{1U, 0U}, {6U, 0U}});
-                                        int64_t t = 0, vp = 0;
+                                        int64_t t = 0;
                                         for (const auto& ivf : piv.group_fields) {
                                             if (ivf.field_num == 1U) t = ivf.SignedVarint();
-                                            if (ivf.field_num == 6U) vp = ivf.SignedVarint();
                                         }
-                                        assert(t == 4LL && engine.IsVerifiedAnimatedCoverPack(vp));
-                                        cover_pid = vp;
+                                        assert(t != 4LL);
+                                        if (t == 2LL) saw_f1_type2_player = true;
                                     }
                                 }
                             }
@@ -2866,45 +2820,15 @@ void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
             }
         }
     }
-    assert(cover_pid == 1442975354LL);
+    assert(saw_f1_type2_player && saw_f3_added_cards);
 
-    // Step 2: Simulate cold reload from sandbox_state.json BEFORE tapping "Mở gói" -> pending unopened pack MUST survive!
+    // Step 2: Simulate cold reload from sandbox_state.json -> newly granted player card MUST survive!
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
     engine.InitializePersistence(state_file);
-    assert(engine.PendingUnopenedPackCount() == 1U);
-
-    // Step 3: Tap "Mở gói" -> game/card/pack/open2/1442975354 reveals player walkout & emits f2+f3-only Notification 256!
-    const auto stage2 = DecodeServerBatchWireResponse(
-        engine.HandleBatchRequest(BuildClientBatchWireRequest({
-            {"game/card/pack/open2/1442975354", "", false},
-            {"game/notification/unread/4002", "", false},
-        })),
-        {false, false});
-    assert(stage2.size() == 2U && stage2[0].first == 200 && stage2[1].first == 200);
     assert(engine.OwnedExtraCardCount() == cards_t0 + 1U);
-    assert(engine.PendingUnopenedPackCount() == 0U);
-
-    std::vector<ProtoField> n2;
-    assert(pb::ParseMessage(stage2[1].second, n2));
-    bool saw_f3_cards_only_256 = false;
-    for (const auto& nf : n2) {
-        if (nf.field_num != 1 || nf.wire_type != 3) continue;
-        int64_t ntype = 0;
-        for (const auto& sf : nf.group_fields) {
-            if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
-        }
-        if (ntype != 256LL) continue;
-        for (const auto& sf : nf.group_fields) {
-            if (sf.field_num == 64 && sf.wire_type == 3) {
-                AssertStrictProtoSchema(sf.group_fields, {{2U, 3U}, {3U, 3U}}); // Strictly NO f1 (no duplicate popup)!
-                saw_f3_cards_only_256 = true;
-            }
-        }
-    }
-    assert(saw_f3_cards_only_256);
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 32/33 2-stage 'Mo goi' animated pack cover (PackItemView f1=4 -> open2 walkout) & persistence verified\n";
+    std::cout << "[PASS] 32/33 Direct f1=2 PlayerCard pack delivery (animated cover f14, no bogus f1=4 logo) & persistence verified\n";
 }
 
 void TestAutoBuildApplyBestLineupRefreshBestLineupsAndBioDeduplication() {
