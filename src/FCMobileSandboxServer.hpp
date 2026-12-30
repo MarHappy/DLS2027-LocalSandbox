@@ -4731,65 +4731,54 @@ private:
             }
         }
 
-        for (auto& slot_grp : club_lineup_fields) {
-            if (slot_grp.field_num == 26 && slot_grp.wire_type == 3) {
-                int64_t orig_sub_id = -1;
-                for (const auto& sf : slot_grp.group_fields) {
-                    if (sf.field_num == 2 && sf.wire_type == 3) {
-                        for (const auto& pf : sf.group_fields) {
-                            if (pf.field_num == 1 && pf.wire_type == 0) orig_sub_id = pf.SignedVarint();
-                        }
-                    }
-                }
-                int64_t eff_sub_id = (bench_idx < bench_overrides_.size())
-                    ? bench_overrides_[bench_idx]
-                    : orig_sub_id;
-                ++bench_idx;
-
-                OwnedCardEvalMeta sub_meta;
-                const bool sub_conflict =
-                    eff_sub_id <= 0 ||
-                    sold_card_instance_ids_.count(eff_sub_id) > 0 ||
-                    out_active_starters.count(eff_sub_id) > 0 ||
-                    out_active_bench.count(eff_sub_id) > 0 ||
-                    (GetOwnedCardEvalMetaLocked(eff_sub_id, sub_meta) &&
-                     sub_meta.player_bio_id != 0 &&
-                     starter_bios.count(sub_meta.player_bio_id) > 0);
-
-                if (sub_conflict) {
-                    eff_sub_id = -1;
-                    for (const auto& kv : template_cards_) {
-                        if (sold_card_instance_ids_.count(kv.first) > 0 ||
-                            out_active_starters.count(kv.first) > 0 ||
-                            out_active_bench.count(kv.first) > 0) continue;
-                        OwnedCardEvalMeta cand;
-                        if (GetOwnedCardEvalMetaLocked(kv.first, cand) &&
-                            (cand.player_bio_id == 0 || starter_bios.count(cand.player_bio_id) == 0)) {
-                            eff_sub_id = kv.first;
-                            sub_meta = cand;
-                            break;
-                        }
-                    }
-                }
-
-                if (eff_sub_id > 0) {
-                    std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_sub_id, true, false);
-                    if (!resolved.empty()) {
-                        for (auto& sf : slot_grp.group_fields) {
-                            if (sf.field_num == 2 && sf.wire_type == 3) {
-                                sf.group_fields = std::move(resolved);
-                                break;
-                            }
-                        }
-                        out_active_bench.insert(eff_sub_id);
-                        if (GetOwnedCardEvalMetaLocked(eff_sub_id, sub_meta)) {
-                            if (sub_meta.player_bio_id != 0) starter_bios.insert(sub_meta.player_bio_id);
-                            sum_all_ovr += sub_meta.effective_ovr;
-                            ++cnt_all;
-                        }
+        for (auto it = club_lineup_fields.begin(); it != club_lineup_fields.end();) {
+            if (it->field_num != 26 || it->wire_type != 3) {
+                ++it;
+                continue;
+            }
+            int64_t orig_sub_id = -1;
+            for (const auto& sf : it->group_fields) {
+                if (sf.field_num == 2 && sf.wire_type == 3) {
+                    for (const auto& pf : sf.group_fields) {
+                        if (pf.field_num == 1 && pf.wire_type == 0) orig_sub_id = pf.SignedVarint();
                     }
                 }
             }
+            const int64_t eff_sub_id = (bench_idx < bench_overrides_.size())
+                ? bench_overrides_[bench_idx]
+                : orig_sub_id;
+            ++bench_idx;
+
+            OwnedCardEvalMeta sub_meta;
+            const bool sub_conflict =
+                eff_sub_id <= 0 ||
+                sold_card_instance_ids_.count(eff_sub_id) > 0 ||
+                out_active_starters.count(eff_sub_id) > 0 ||
+                out_active_bench.count(eff_sub_id) > 0 ||
+                !GetOwnedCardEvalMetaLocked(eff_sub_id, sub_meta) ||
+                (sub_meta.player_bio_id != 0 && starter_bios.count(sub_meta.player_bio_id) > 0);
+
+            if (sub_conflict) {
+                it = club_lineup_fields.erase(it);
+                continue;
+            }
+
+            std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_sub_id, true, false);
+            if (resolved.empty()) {
+                it = club_lineup_fields.erase(it);
+                continue;
+            }
+            for (auto& sf : it->group_fields) {
+                if (sf.field_num == 2 && sf.wire_type == 3) {
+                    sf.group_fields = std::move(resolved);
+                    break;
+                }
+            }
+            out_active_bench.insert(eff_sub_id);
+            if (sub_meta.player_bio_id != 0) starter_bios.insert(sub_meta.player_bio_id);
+            sum_all_ovr += sub_meta.effective_ovr;
+            ++cnt_all;
+            ++it;
         }
 
         const auto ceil_avg = [](int64_t s, int64_t n, int64_t fb) -> int64_t {
