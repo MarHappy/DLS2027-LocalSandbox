@@ -34,20 +34,24 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -448,6 +452,71 @@ struct MarketOrderRecord {
     int64_t card_inst_id = 0;
 };
 
+// Program & Position Group bitmasks shared 1:1 with tools/build_fcmobile_baseline.py
+constexpr uint16_t kProgBase    = 1U << 0;
+constexpr uint16_t kProgWw27    = 1U << 1;
+constexpr uint16_t kProgWs27    = 1U << 2;
+constexpr uint16_t kProgRtac    = 1U << 3;
+constexpr uint16_t kProgStellar = 1U << 4;
+constexpr uint16_t kProgToty    = 1U << 5;
+constexpr uint16_t kProgIcon    = 1U << 6;
+constexpr uint16_t kProgEvent   = 1U << 7;
+
+constexpr uint16_t kPosGrpAny   = 0U;
+constexpr uint16_t kPosGrpGk    = 1U << 0;
+constexpr uint16_t kPosGrpDef   = 1U << 1;
+constexpr uint16_t kPosGrpMid   = 1U << 2;
+constexpr uint16_t kPosGrpAtt   = 1U << 3;
+
+// Verified animated cover pack IDs in AHGN0uPXGr.sqlite (f4 != "" && f6 == 0 && f12 == 0 && f13 == 0)
+constexpr int64_t kCoverPackWw27    = 1426284143LL;  // storepack_WW27_BASE_PACK
+constexpr int64_t kCoverPackRtac    = 484426658LL;   // storepack_RTAC_IDN_PACK
+constexpr int64_t kCoverPackStellar = 1742807185LL;  // storepack_STELLAR26_BASE_PACK
+constexpr int64_t kCoverPackIcon    = -404024279LL;  // storepack_TOTY26_HIGH_PACK
+constexpr int64_t kCoverPackToty    = -1772634470LL; // storepack_TOTY26_BASE_PACK
+constexpr int64_t kCoverPackWelcome = -996893320LL;  // storepack_PACK_WELCOME
+
+struct LiveSqlitePlayerCardRow {
+    int32_t card_def_id   = 0;
+    uint8_t ovr           = 80;
+    uint8_t position      = 14;
+    int32_t player_bio_id = 0;
+    std::string tags;
+};
+
+struct CatalogPlayerEntry {
+    int32_t card_def_id   = 0;
+    uint8_t ovr           = 80;
+    uint8_t position      = 14;
+    uint16_t program_mask = kProgEvent;
+    int32_t player_bio_id = 0;
+    int64_t base_price    = 15000000LL;
+};
+
+struct RewardPlayerSlotSpec {
+    uint8_t draw_count    = 1;
+    uint8_t min_ovr       = 112;
+    uint8_t max_ovr       = 125;
+    uint8_t rank          = 0;
+    uint16_t program_mask = 0;
+    uint16_t pos_grp_mask = kPosGrpAny;
+    std::vector<int32_t> explicit_card_ids;
+};
+
+struct ExactPackRewardSpec {
+    int64_t visual_pack_id = 0;
+    uint8_t flags          = 0; // bit 0 = unlocks Premium StarPass
+    std::vector<std::pair<int64_t, int64_t>> currencies;
+    std::vector<RewardPlayerSlotSpec> player_slots;
+};
+
+struct PendingUnopenedPack {
+    int64_t source_pack_id = 0;
+    int64_t visual_pack_id = 0;
+    std::vector<OwnedPlayerCard> cards;
+    std::vector<std::pair<int64_t, int64_t>> currencies;
+};
+
 class FCMobileRichSandboxEngine {
 public:
     static FCMobileRichSandboxEngine& Instance() {
@@ -489,10 +558,21 @@ public:
         http_templates_.clear();
         card_prices_.clear();
         top_superstar_pool_.clear();
+        player_catalog_.clear();
+        catalog_card_ids_.clear();
+        reward_specs_.clear();
+        animated_cover_pack_ids_.clear();
+        live_cardpack_names_.clear();
+        currency_name_to_id_.clear();
+        custom_currency_balances_.clear();
+        pending_unopened_packs_.clear();
+        recent_drawn_card_defs_.clear();
         template_cards_.clear();
         template_roster_ids_.clear();
         template_starter_ids_.clear();
         template_starter_slots_.clear();
+        template_bench_ids_.clear();
+        bench_overrides_.clear();
         offer_reward_packs_.clear();
         starpass_offer_ids_.clear();
         box_gacha_states_.clear();
@@ -527,7 +607,7 @@ public:
                     const int64_t cid = std::stoll(key);
                     const int64_t pr  = std::stoll(val);
                     card_prices_[cid] = pr;
-                    if (pr >= 10000000LL && top_superstar_pool_.size() < 32) {
+                    if (pr >= 180000000LL && top_superstar_pool_.size() < 32) {
                         top_superstar_pool_.push_back(cid);
                     }
                 } catch (...) {
@@ -537,17 +617,32 @@ public:
                     unlocked_keys_.insert(key);
                     baseline_unlock_keys_.insert(key);
                 }
+            } else if (kind == 5) {
+                ParseKind5PlayerCatalogLocked(val);
+            } else if (kind == 6) {
+                ParseKind6RewardSpecsLocked(val);
+            } else if (kind == 7) {
+                ParseKind7AnimatedPacksLocked(val);
+            } else if (kind == 8) {
+                ParseKind8CurrencyTableLocked(val);
             }
         }
 
         if (top_superstar_pool_.empty()) {
-            // Guaranteed verified fallback pool from v28.0.01 TradeMarket captures
             top_superstar_pool_ = {
                 24055214LL, 30904952LL, 30924096LL, 30904984LL, 30904956LL,
-                24051706LL, 30904961LL, 24051705LL, 24051704LL, 30904983LL,
-                24055246LL, 24055360LL, 24048672LL, 24050387LL, 24053868LL
+                24051706LL, 30904961LL, 24051705LL, 24051704LL, 30904983LL
             };
         }
+        if (player_catalog_.empty()) {
+            SeedMinimalFallbackCatalogLocked();
+        }
+        animated_cover_pack_ids_.insert(kCoverPackWw27);
+        animated_cover_pack_ids_.insert(kCoverPackRtac);
+        animated_cover_pack_ids_.insert(kCoverPackStellar);
+        animated_cover_pack_ids_.insert(kCoverPackIcon);
+        animated_cover_pack_ids_.insert(kCoverPackToty);
+        animated_cover_pack_ids_.insert(kCoverPackWelcome);
 
         EnsureMandatoryUnlockKeysLocked();
         IndexStoreOfferRewardsLocked();
@@ -580,6 +675,186 @@ public:
     size_t OwnedExtraCardCount() const {
         std::lock_guard<std::mutex> lk(mtx_);
         return extra_cards_.size();
+    }
+    size_t PendingUnopenedPackCount() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        size_t total = 0;
+        for (const auto& kv : pending_unopened_packs_) {
+            total += kv.second.size();
+        }
+        return total;
+    }
+    size_t CatalogCardCount() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return player_catalog_.size();
+    }
+    int32_t LookupCardCatalogOvr(int64_t card_def_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = player_catalog_.find(card_def_id);
+        return (it != player_catalog_.end()) ? static_cast<int32_t>(it->second.ovr) : 0;
+    }
+    int32_t LookupCardCatalogPosition(int64_t card_def_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = player_catalog_.find(card_def_id);
+        return (it != player_catalog_.end()) ? static_cast<int32_t>(it->second.position) : -1;
+    }
+    int32_t LookupCardCatalogBioId(int64_t card_def_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = player_catalog_.find(card_def_id);
+        return (it != player_catalog_.end()) ? it->second.player_bio_id : 0;
+    }
+    bool IsVerifiedAnimatedCoverPack(int64_t pack_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return animated_cover_pack_ids_.count(pack_id) > 0;
+    }
+    int64_t LookupCustomCurrencyAdded(int64_t currency_id) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = custom_currency_balances_.find(currency_id);
+        return (it != custom_currency_balances_.end()) ? it->second : 0LL;
+    }
+
+    // Live SQLite Catalog & RewardsPreview ingestion hooks (called on iOS when client opens decrypted DBs)
+    size_t IngestLivePlayerCards(const std::vector<LiveSqlitePlayerCardRow>& rows) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        size_t count_121_plus = 0;
+        for (const auto& r : rows) {
+            if (r.card_def_id < 10000000 || r.card_def_id >= 89000000 || r.ovr < 65) continue;
+            if (r.tags.find("ZEROWEIGHTEDPLAYER") != std::string::npos) continue;
+            const int64_t cid = static_cast<int64_t>(r.card_def_id);
+            CatalogPlayerEntry e;
+            e.card_def_id = r.card_def_id;
+            e.ovr = r.ovr;
+            e.position = r.position;
+            e.program_mask = InferProgramMaskFromText(r.tags, cid);
+            e.player_bio_id = (r.player_bio_id > 0)
+                ? r.player_bio_id
+                : static_cast<int32_t>(1000000 + (r.card_def_id % 89000000));
+            auto pit = card_prices_.find(cid);
+            e.base_price = (pit != card_prices_.end() && pit->second > 0)
+                ? pit->second
+                : EstimateMarketPriceForOvr(r.ovr);
+            player_catalog_[cid] = e;
+            if (pit == card_prices_.end()) {
+                card_prices_[cid] = e.base_price;
+            }
+            if (r.ovr >= 121) ++count_121_plus;
+        }
+        RebuildCatalogIdVectorLocked();
+        return count_121_plus;
+    }
+
+    size_t IngestLiveCardPacksText(const std::vector<std::pair<int64_t, std::string>>& rows) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        size_t anim_added = 0;
+        for (const auto& [rid, blob] : rows) {
+            std::vector<ProtoField> pf;
+            if (!pb::ParseMessage(blob, pf)) continue;
+            std::string pname;
+            std::string img;
+            int64_t pid = static_cast<int32_t>(rid);
+            int64_t f6 = 0, f12 = 0, f13 = 0;
+            for (const auto& f : pf) {
+                if (f.field_num == 1 && f.wire_type == 2) pname = f.bytes_val;
+                else if (f.field_num == 2 && f.wire_type == 0) pid = static_cast<int32_t>(f.SignedVarint());
+                else if (f.field_num == 4 && f.wire_type == 2) img = f.bytes_val;
+                else if (f.field_num == 6 && f.wire_type == 0) f6 = f.SignedVarint();
+                else if (f.field_num == 12 && f.wire_type == 0) f12 = f.SignedVarint();
+                else if (f.field_num == 13 && f.wire_type == 0) f13 = f.SignedVarint();
+            }
+            if (!pname.empty()) {
+                live_cardpack_names_[pid] = pname;
+            }
+            if (!img.empty() && f6 == 0 && f12 == 0 && f13 == 0) {
+                if (animated_cover_pack_ids_.insert(pid).second) {
+                    ++anim_added;
+                }
+            }
+        }
+        return anim_added;
+    }
+
+    size_t IngestLiveRewardsPreview(const std::vector<std::pair<int64_t, std::string>>& rows) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        size_t updated = 0;
+        for (const auto& [raw_id, blob] : rows) {
+            const int64_t pid = static_cast<int64_t>(static_cast<int32_t>(raw_id));
+            std::vector<ProtoField> pf;
+            if (!pb::ParseMessage(blob, pf)) continue;
+
+            ExactPackRewardSpec spec;
+            std::vector<int32_t> explicit_cids;
+            uint8_t explicit_rank = 0;
+            for (const auto& f : pf) {
+                if (f.field_num != 2 || (f.wire_type != 2 && f.wire_type != 3)) continue;
+                std::vector<ProtoField> sub_storage;
+                const std::vector<ProtoField>* sub_ptr = &f.group_fields;
+                if (f.wire_type == 2) {
+                    if (!pb::ParseMessage(f.bytes_val, sub_storage)) continue;
+                    sub_ptr = &sub_storage;
+                }
+                int64_t f1_id = 0, f3_type = 0, f4_amt = 0, f6_cnt = 1, f14_rnk = 0;
+                std::string f2_name;
+                for (const auto& sf : *sub_ptr) {
+                    if (sf.field_num == 1 && sf.wire_type == 0) f1_id = sf.SignedVarint();
+                    else if (sf.field_num == 2 && sf.wire_type == 2) f2_name = sf.bytes_val;
+                    else if (sf.field_num == 3 && sf.wire_type == 0) f3_type = sf.SignedVarint();
+                    else if (sf.field_num == 4 && sf.wire_type == 0) f4_amt = sf.SignedVarint();
+                    else if (sf.field_num == 6 && sf.wire_type == 0) f6_cnt = sf.SignedVarint();
+                    else if (sf.field_num == 14 && sf.wire_type == 0) f14_rnk = sf.SignedVarint();
+                }
+                if (f3_type == 3 && !f2_name.empty()) {
+                    const int64_t curr_id = ResolveCurrencyIdByNameLocked(f2_name);
+                    const int64_t amt = std::max<int64_t>(1LL, f4_amt > 0 ? f4_amt : f6_cnt);
+                    spec.currencies.emplace_back(curr_id, amt);
+                } else if (f3_type == 2 && f1_id >= 10000000LL && f1_id < 89000000LL) {
+                    if (explicit_cids.size() < 24U) {
+                        explicit_cids.push_back(static_cast<int32_t>(f1_id));
+                        explicit_rank = static_cast<uint8_t>(std::clamp<int64_t>(f14_rnk, 0LL, 5LL));
+                    }
+                } else if (f3_type == 7 && !f2_name.empty()) {
+                    std::string up = f2_name;
+                    for (char& ch : up) {
+                        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                    }
+                    if (up.find("PLAYER") != std::string::npos ||
+                        up.find("ICON") != std::string::npos ||
+                        up.find("HERO") != std::string::npos ||
+                        up.find("OVR") != std::string::npos ||
+                        up.find("POOL") != std::string::npos) {
+                        uint8_t mn = 110, mx = 125;
+                        ParseOvrBoundsFromUpperName(up, mn, mx);
+                        RewardPlayerSlotSpec sl;
+                        sl.draw_count = static_cast<uint8_t>(std::clamp<int64_t>(f6_cnt, 1LL, 10LL));
+                        sl.min_ovr = mn;
+                        sl.max_ovr = mx;
+                        sl.rank = static_cast<uint8_t>(std::clamp<int64_t>(f14_rnk, 0LL, 5LL));
+                        sl.program_mask = InferProgramMaskFromText(up, 0);
+                        sl.pos_grp_mask = InferPosGroupMaskFromUpperName(up);
+                        spec.player_slots.push_back(std::move(sl));
+                    }
+                }
+            }
+            if (!explicit_cids.empty()) {
+                RewardPlayerSlotSpec sl;
+                sl.draw_count = 1;
+                sl.min_ovr = 85;
+                sl.max_ovr = 125;
+                sl.rank = explicit_rank;
+                sl.explicit_card_ids = std::move(explicit_cids);
+                spec.player_slots.push_back(std::move(sl));
+            }
+            if (!spec.currencies.empty() || !spec.player_slots.empty()) {
+                std::string pname;
+                auto nit = live_cardpack_names_.find(pid);
+                if (nit != live_cardpack_names_.end()) pname = nit->second;
+                spec.visual_pack_id = spec.player_slots.empty()
+                    ? 0LL
+                    : PickVerifiedCoverPackLocked(pid, pname);
+                reward_specs_[pid] = std::move(spec);
+                ++updated;
+            }
+        }
+        return updated;
     }
 
     // Triggered by 3-finger menu button: re-tops currencies, re-activates Star Pass Lv.100, and queues live User push
@@ -839,6 +1114,12 @@ public:
 
 private:
     FCMobileRichSandboxEngine() {
+        std::random_device rd;
+        const uint64_t seed =
+            (static_cast<uint64_t>(rd()) << 32) ^
+            static_cast<uint64_t>(rd()) ^
+            NowEpochMs();
+        rng_.seed(seed);
         EnsureMandatoryUnlockKeysLocked();
     }
 
@@ -1090,22 +1371,19 @@ private:
             : 1U;
 
         std::vector<int64_t> won_reward_ids;
-        std::vector<std::vector<OwnedPlayerCard>> per_pack_cards;
         won_reward_ids.reserve(draw_n);
-        per_pack_cards.reserve(draw_n);
 
         for (size_t i = 0; i < draw_n && !st.unclaimed.empty(); ++i) {
             const int64_t won_id = st.unclaimed.front();
             st.unclaimed.erase(st.unclaimed.begin());
             st.claimed.push_back(won_id);
             won_reward_ids.push_back(won_id);
-            per_pack_cards.push_back({AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4)});
         }
 
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueueMultiPackRewardNotificationLocked(won_reward_ids, per_pack_cards, 256LL);
+        DeliverExactPacksViaNotification256Locked(won_reward_ids, true);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -1195,7 +1473,7 @@ private:
             return {};
         }
         if (path.rfind("game/divisionrivalmode/claim", 0) == 0) {
-            return HandleQuestOrBonusClaimLocked();
+            return HandleObjectiveOrBonusClaimByPathLocked(path);
         }
         if (path == "game/leaderboard/group" || path == "game/leaderboard/global") {
             return {};
@@ -1409,7 +1687,7 @@ private:
             path.rfind("game/dailycheckin/claimProgressBonus/", 0) == 0 ||
             path.rfind("game/squad_challenge/claim/", 0) == 0 ||
             (path.rfind("game/campaign/", 0) == 0 && path.find("/claimReward") != std::string::npos)) {
-            return HandleQuestOrBonusClaimLocked();
+            return HandleObjectiveOrBonusClaimByPathLocked(path);
         }
         if (path == "game/dailycheckin/data") {
             return pb::SerializeMessage({
@@ -1439,7 +1717,9 @@ private:
         if (path == "game/battlepass/claimall" ||
             path == "game/battlepass/buy" ||
             path == "game/battlepass/update") {
-            HandleQuestOrBonusClaimLocked();
+            DeliverPureCurrencyRewardNotificationLocked(0LL, {{kCurrencyCashGems, 1000LL}, {kCurrencyCoin, 500000LL}});
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
             return FindTemplateLocked("game/battlepass/get", "game/battlepass/get");
         }
         if (path == "game/inbox2/claim") {
@@ -1491,20 +1771,27 @@ private:
         if (path.rfind("game/team/renameLineup/", 0) == 0) {
             return HandleRenameLineupLocked(plain_req, query);
         }
+        if (path.rfind("game/team/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/authenticteam/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/campaignTeam/refreshBestLineups/", 0) == 0 ||
+            path.rfind("game/cupteam/refreshBestLineups/", 0) == 0) {
+            return HandleRefreshBestLineupsLocked();
+        }
+        if (path.find("/applyBestLineup") != std::string::npos ||
+            path.find("/autoFillRecommendOvr") != std::string::npos ||
+            path.find("/autoFillTopOvr") != std::string::npos ||
+            path.find("/substitute/setBest") != std::string::npos) {
+            return HandleAutoBuildBestLineupLocked(path);
+        }
+        if (path.find("/substitute/") != std::string::npos) {
+            return HandleSubstituteMutationLocked(path);
+        }
         if (path == "game/team/createLineupV2" ||
             path == "game/team/cloneLineupV2" ||
             path.rfind("game/team/deleteLineupV2/", 0) == 0 ||
             path.rfind("game/team/setActiveLineup/", 0) == 0 ||
-            path.rfind("game/team/refreshBestLineups/", 0) == 0 ||
-            path.rfind("game/authenticteam/refreshBestLineups/", 0) == 0 ||
-            path.rfind("game/campaignTeam/refreshBestLineups/", 0) == 0 ||
-            path.rfind("game/cupteam/refreshBestLineups/", 0) == 0 ||
-            path.find("/applyBestLineup") != std::string::npos ||
-            path.find("/autoFillRecommendOvr") != std::string::npos ||
-            path.find("/autoFillTopOvr") != std::string::npos ||
             path.find("/updateLineupPlayerRoleSlots/") != std::string::npos ||
             path.find("/lineupTactic/") != std::string::npos ||
-            path.find("/substitute/") != std::string::npos ||
             path.find("/substitution/setStrategyOpen/") != std::string::npos) {
             return BuildUserRosterResponseLocked();
         }
@@ -1633,7 +1920,9 @@ private:
                 ev_id = std::stoll(path.substr(std::strlen("game/gauntlet/reward/claim/")));
             } catch (...) {
             }
-            HandleQuestOrBonusClaimLocked();
+            DeliverPureCurrencyRewardNotificationLocked(0LL, {{-755027055LL, 200LL}, {kCurrencyCashGems, 1000LL}});
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
             return pb::SerializeMessage({
                 ProtoField::MakeVarint(1, ev_id),
                 ProtoField::MakeVarint(2, 1LL),
@@ -2053,13 +2342,16 @@ private:
             {kCurrencyCashGems,    gems_},
             {kCurrencyCoin,        coins_},
             {kCurrencyRankToken,   kRichTokenCap},
+            {2069090524LL,         kRichTokenCap}, // Official RANKUP_TOKEN
             {kCurrencyTransferTok, kRichTokenCap},
+            {-1332908605LL,        kRichTokenCap}, // Official TRANSFER_CURRENCY
             {kCurrencyGachaToken,  kRichTokenCap},
             {kCurrencyXp,          88888LL},
             // PlayerItemPool Draw Tickets & BoxGacha Tokens
-            {-1579921728LL,        kRichTokenCap}, // Kickoff / Standard Pool Draw Ticket
+            {-1579921728LL,        kRichTokenCap}, // KICKOFF_DRAFT_TICKET
             {1822894268LL,         kRichTokenCap}, // WW27 / WS27 / STELLAR Pool Draw Ticket
             {-1082607864LL,        kRichTokenCap}, // STELLAR26 Secondary Pool Draw Ticket
+            {-915133588LL,         kRichTokenCap}, // TOTY26_UT_DV (Deluxe Draft Voucher)
             {-1485540700LL,        kRichTokenCap}, // WW27 BoxGacha Token
             {1409733032LL,         kRichTokenCap}, // WS27 BoxGacha Token
             {671078650LL,          kRichTokenCap}, // Event Gacha Token A
@@ -2082,8 +2374,18 @@ private:
             {-847554819LL,         kRichTokenCap}, // FBC27_POINT
         };
 
+        std::map<int64_t, int64_t> merged_currencies;
+        for (const auto& kv : rich_currencies) {
+            merged_currencies[kv.first] = kv.second;
+        }
+        for (const auto& [ccid, added_amt] : custom_currency_balances_) {
+            if (ccid == 0 || ccid == kCurrencyStamina) continue;
+            const int64_t base_v = (merged_currencies.count(ccid) > 0) ? merged_currencies[ccid] : 0LL;
+            merged_currencies[ccid] = std::min<int64_t>(kRichCurrencyCap, base_v + std::max<int64_t>(0LL, added_amt));
+        }
+
         std::set<int64_t> overridden_ids;
-        for (const auto& kv : rich_currencies) overridden_ids.insert(kv.first);
+        for (const auto& kv : merged_currencies) overridden_ids.insert(kv.first);
 
         std::vector<ProtoField> kept_other_currencies;
         bool has_stamina_currency = false;
@@ -2101,7 +2403,7 @@ private:
         }
 
         pb::RemoveField(user_fields, 59);
-        for (const auto& [cid, amt] : rich_currencies) {
+        for (const auto& [cid, amt] : merged_currencies) {
             user_fields.push_back(ProtoField::MakeGroup(59, {
                 ProtoField::MakeVarint(1, cid),
                 ProtoField::MakeVarint(2, amt),
@@ -2351,23 +2653,34 @@ private:
             if (LooksLikeStoreOfferGroup(f.group_fields)) {
                 auto& grp = f.group_fields;
 
-                // Extract f99 (purchase offer ID) and f10.f1 reward pack IDs
+                // Extract f99 (purchase offer ID), offer strings, and f10.f1 reward pack IDs
                 int64_t offer_id_99 = 0;
+                std::string offer_nm1, offer_nm2, offer_odds;
                 std::vector<int64_t> reward_pack_ids;
+                std::vector<std::string> reward_pack_names;
+                std::string sub_item_s3;
                 bool is_starpass_offer = false;
 
                 for (const auto& gf : grp) {
                     if (gf.field_num == 99 && gf.wire_type == 0) {
                         offer_id_99 = gf.SignedVarint();
                     } else if (gf.field_num == 1 && gf.wire_type == 2) {
+                        offer_nm1 = gf.bytes_val;
                         if (util::ToLowerAscii(gf.bytes_val).find("starpass") != std::string::npos) {
                             is_starpass_offer = true;
                         }
+                    } else if (gf.field_num == 2 && gf.wire_type == 2) {
+                        offer_nm2 = gf.bytes_val;
+                    } else if (gf.field_num == 28 && gf.wire_type == 2) {
+                        offer_odds = gf.bytes_val;
                     } else if (gf.field_num == 10 && gf.wire_type == 3) {
                         for (const auto& rf : gf.group_fields) {
                             if (rf.field_num == 1 && rf.wire_type == 0) {
                                 reward_pack_ids.push_back(rf.SignedVarint());
+                            } else if (rf.field_num == 3 && rf.wire_type == 2 && !rf.bytes_val.empty()) {
+                                sub_item_s3 = rf.bytes_val;
                             } else if (rf.field_num == 6 && rf.wire_type == 2) {
+                                reward_pack_names.push_back(rf.bytes_val);
                                 if (util::ToLowerAscii(rf.bytes_val).find("starpass") != std::string::npos) {
                                     is_starpass_offer = true;
                                 }
@@ -2380,8 +2693,20 @@ private:
                     offer_reward_packs_[offer_id_99] = reward_pack_ids;
                     if (is_starpass_offer) starpass_offer_ids_.insert(offer_id_99);
                 }
-                for (int64_t pid : reward_pack_ids) {
+                for (size_t r_idx = 0; r_idx < reward_pack_ids.size(); ++r_idx) {
+                    const int64_t pid = reward_pack_ids[r_idx];
                     if (is_starpass_offer) starpass_offer_ids_.insert(pid);
+                    if (reward_specs_.find(pid) == reward_specs_.end()) {
+                        std::string hint = (r_idx < reward_pack_names.size() && !reward_pack_names[r_idx].empty())
+                            ? reward_pack_names[r_idx]
+                            : (!offer_nm2.empty() ? offer_nm2 : offer_nm1);
+                        if (!sub_item_s3.empty()) hint += "_" + sub_item_s3;
+                        if (!offer_odds.empty()) hint += "|" + offer_odds;
+                        reward_specs_[pid] = InferExactPackSpecFromHintLocked(pid, hint);
+                    }
+                }
+                if (offer_id_99 != 0 && reward_specs_.find(offer_id_99) == reward_specs_.end() && !reward_pack_ids.empty()) {
+                    reward_specs_[offer_id_99] = reward_specs_[reward_pack_ids.front()];
                 }
 
                 // Remove purchase count/period/slot limits & buyable conditions, and extend end date (f9)
@@ -2474,25 +2799,486 @@ private:
     }
 
     // ------------------------------------------------------------------------
-    // Store Buy, Pack Open & Superstar Card Delivery
+    // v2.0.7 Official Player Catalog, Pyramid OVR Odds, Anti-Duplicate RNG,
+    // Exact Pack Contents & 2-Stage "Mở gói" Cover Animation Engine
     // ------------------------------------------------------------------------
-    int64_t NextSuperstarCardDefIdLocked() {
-        if (top_superstar_pool_.empty()) return 24055214LL;
-        const int64_t cid = top_superstar_pool_[superstar_cursor_ % top_superstar_pool_.size()];
-        ++superstar_cursor_;
-        return cid;
+    static int64_t EstimateMarketPriceForOvr(uint8_t ovr) {
+        if (ovr >= 125) return 2050000000LL;
+        if (ovr == 124) return 1550000000LL;
+        if (ovr == 123) return 850000000LL;
+        if (ovr == 122) return 580000000LL;
+        if (ovr == 121) return 450000000LL;
+        if (ovr == 120) return 320000000LL;
+        if (ovr == 119) return 220000000LL;
+        if (ovr == 118) return 145000000LL;
+        if (ovr >= 115) return 60000000LL + static_cast<int64_t>(ovr - 115) * 25000000LL;
+        if (ovr >= 110) return 18000000LL + static_cast<int64_t>(ovr - 110) * 7000000LL;
+        if (ovr >= 90)  return 1000000LL + static_cast<int64_t>(ovr - 90) * 500000LL;
+        return 25000LL;
     }
 
-    static std::vector<ProtoField> BuildPlayerCardFields(const OwnedPlayerCard& c, bool include_lineup_chem = false) {
+    static uint16_t InferProgramMaskFromText(const std::string& raw, int64_t cid) {
+        std::string up = raw;
+        for (char& c : up) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        uint16_t m = 0;
+        if (up.find("WW27") != std::string::npos || up.find("WINTER_WONDERS") != std::string::npos) m |= kProgWw27;
+        if (up.find("WS27") != std::string::npos || up.find("WS26") != std::string::npos || up.find("WINTER_SALE") != std::string::npos) m |= kProgWs27;
+        if (up.find("RTAC") != std::string::npos || up.find("ASIAN_CUP") != std::string::npos) m |= kProgRtac;
+        if (up.find("STELLAR") != std::string::npos || up.find("STE27") != std::string::npos) m |= kProgStellar;
+        if (up.find("TOTY") != std::string::npos || up.find("TOTS") != std::string::npos) m |= kProgToty;
+        if (up.find("ICON") != std::string::npos || up.find("HERO") != std::string::npos || (cid >= 30900000LL && cid <= 30999999LL)) m |= kProgIcon;
+        if ((cid >= 19000000LL && cid <= 19999999LL) || up.find("BASE") != std::string::npos) m |= kProgBase;
+        return (m != 0U) ? m : kProgEvent;
+    }
+
+    static uint16_t InferPosGroupMaskFromUpperName(const std::string& up) {
+        if (up.find("_ATT") != std::string::npos) return kPosGrpAtt;
+        if (up.find("_MID") != std::string::npos) return kPosGrpMid;
+        if (up.find("_DEF") != std::string::npos) return kPosGrpDef;
+        if (up.find("_GK") != std::string::npos)  return kPosGrpGk;
+        return kPosGrpAny;
+    }
+
+    static uint16_t FifaPosToGroupMask(uint8_t pos) {
+        if (pos == 0) return kPosGrpGk;
+        if (pos >= 2 && pos <= 9) return kPosGrpDef;
+        if (pos >= 10 && pos <= 19) return kPosGrpMid;
+        return kPosGrpAtt; // 20..27 (CF, RW, ST, LW)
+    }
+
+    static void ParseOvrBoundsFromUpperName(const std::string& up, uint8_t& out_min, uint8_t& out_max) {
+        std::vector<int> found_nums;
+        bool has_plus = (up.find("PLUS") != std::string::npos);
+        size_t i = 0;
+        while (i < up.size()) {
+            if (up[i] >= '0' && up[i] <= '9') {
+                size_t j = i;
+                int val = 0;
+                while (j < up.size() && up[j] >= '0' && up[j] <= '9' && (j - i) < 4) {
+                    val = val * 10 + (up[j] - '0');
+                    ++j;
+                }
+                const bool left_ok = (i == 0 || up[i - 1] == '_' || up[i - 1] == '|');
+                const bool right_plus = (j + 4 <= up.size() && up.compare(j, 4, "PLUS") == 0);
+                const bool right_ok = (j == up.size() || up[j] == '_' || up[j] == '|' || right_plus);
+                if (left_ok && right_ok && val >= 65 && val <= 128) {
+                    found_nums.push_back(val);
+                    if (right_plus) {
+                        out_min = static_cast<uint8_t>(val);
+                        out_max = static_cast<uint8_t>(std::max(val, 125));
+                        return;
+                    }
+                }
+                i = j;
+            } else {
+                ++i;
+            }
+        }
+        if (found_nums.size() >= 2U) {
+            const int a = found_nums[0];
+            const int b = found_nums[1];
+            out_min = static_cast<uint8_t>(std::min(a, b));
+            out_max = static_cast<uint8_t>(std::max(a, b));
+        } else if (found_nums.size() == 1U) {
+            out_min = static_cast<uint8_t>(found_nums[0]);
+            out_max = static_cast<uint8_t>(has_plus ? std::max(found_nums[0], 125) : found_nums[0]);
+        }
+    }
+
+    int64_t ResolveCurrencyIdByNameLocked(const std::string& cname) const {
+        auto it = currency_name_to_id_.find(cname);
+        if (it != currency_name_to_id_.end()) return it->second;
+        if (cname == "COIN") return kCurrencyCoin;
+        if (cname == "CASH") return kCurrencyCashGems;
+        if (cname == "FIFAVOUCHER") return kCurrencyFifaVoucher;
+        if (cname == "XP") return kCurrencyXp;
+        return ComputeJavaStringHashCode(cname);
+    }
+
+    int64_t PickVerifiedCoverPackLocked(int64_t pid, const std::string& pname) const {
+        if (pid != 0 && animated_cover_pack_ids_.count(pid) > 0) return pid;
+        std::string up = pname;
+        for (char& c : up) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+        if (up.find("RTAC") != std::string::npos) return kCoverPackRtac;
+        if (up.find("STELLAR") != std::string::npos || up.find("STE27") != std::string::npos) return kCoverPackStellar;
+        if (up.find("ICON") != std::string::npos) return kCoverPackIcon;
+        if (up.find("TOTY") != std::string::npos || up.find("TOTS") != std::string::npos) return kCoverPackToty;
+        if (up.find("WELCOME") != std::string::npos || up.find("STARTER") != std::string::npos) return kCoverPackWelcome;
+        return kCoverPackWw27;
+    }
+
+    ExactPackRewardSpec InferExactPackSpecFromHintLocked(int64_t pid, const std::string& raw_hint) const {
+        ExactPackRewardSpec spec;
+        std::string up = raw_hint;
+        for (char& c : up) {
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        }
+
+        if (up.find("STARPASS") != std::string::npos) {
+            spec.flags |= 1U;
+            spec.currencies.emplace_back(kCurrencyFifaVoucher, (up.find("BUNDLE") != std::string::npos) ? 2000LL : 1000LL);
+            return spec;
+        }
+        if (up.find("MTX_ALL_") != std::string::npos ||
+            up.find("MTX_FCPOINT_") != std::string::npos ||
+            up.find("S8_CARDPACK_VOUCHER") != std::string::npos ||
+            up.find("FP_OFFER") != std::string::npos ||
+            up.find("DAILY_FP_PACK") != std::string::npos) {
+            spec.currencies.emplace_back(kCurrencyFifaVoucher, 2000LL);
+            return spec;
+        }
+        if (up.find("GEM_ADS") != std::string::npos ||
+            up.find("FP_TO_GEMS") != std::string::npos ||
+            (up.find("_GEM") != std::string::npos && up.find("PLAYER") == std::string::npos)) {
+            spec.currencies.emplace_back(kCurrencyCashGems, 1000LL);
+            return spec;
+        }
+        if (up.find("COINS_PACK") != std::string::npos || up.find("DAILY_RESOURCE_PACK") != std::string::npos) {
+            spec.currencies.emplace_back(kCurrencyCoin, 250000LL);
+            return spec;
+        }
+        if (up.find("TRAININGTRANSFER") != std::string::npos || up.find("TRAINING_TRANSFER") != std::string::npos) {
+            spec.currencies.emplace_back(ResolveCurrencyIdByNameLocked("TRANSFER_CURRENCY"), 100LL);
+            return spec;
+        }
+        if (up.find("TEAMSKILLMOVE") != std::string::npos || up.find("_LOGO_") != std::string::npos) {
+            spec.currencies.emplace_back(kCurrencyCoin, 10000LL);
+            return spec;
+        }
+        if (up.find("DRAFT") != std::string::npos ||
+            up.find("VOUCHER") != std::string::npos ||
+            up.find("TICKET") != std::string::npos) {
+            int64_t t_id = 1822894268LL; // WW27/WS27 Draft Ticket
+            if (up.find("STELLAR") != std::string::npos || up.find("STE27") != std::string::npos) t_id = -1082607864LL;
+            else if (up.find("GACHA") != std::string::npos) t_id = kCurrencyGachaToken;
+            else if (up.find("KICKOFF") != std::string::npos) t_id = -1579921728LL;
+            int64_t cnt = (up.find("30") != std::string::npos) ? 30LL
+                        : (up.find("25") != std::string::npos) ? 25LL
+                        : (up.find("20") != std::string::npos) ? 20LL
+                        : (up.find("10") != std::string::npos || up.find("BUNDLE") != std::string::npos) ? 10LL
+                        : (up.find("_5_") != std::string::npos) ? 5LL : 1LL;
+            spec.currencies.emplace_back(t_id, cnt);
+            return spec;
+        }
+        if (up.find("RANK_UP") != std::string::npos || up.find("RANKUP") != std::string::npos) {
+            spec.currencies.emplace_back(ResolveCurrencyIdByNameLocked("RANKUP_TOKEN"), 500LL);
+            return spec;
+        }
+        if (up.find("SHARD") != std::string::npos) {
+            spec.currencies.emplace_back(-755027055LL, 200LL);
+            return spec;
+        }
+        if (up.rfind("BOUNS_", 0) == 0 ||
+            (up.find("_BOUNS") != std::string::npos || up.find("_BONUS") != std::string::npos)) {
+            spec.currencies.emplace_back(kCurrencyCashGems, 1000LL);
+            spec.currencies.emplace_back(kCurrencyCoin, 500000LL);
+            return spec;
+        }
+
+        uint8_t mn = 114, mx = 124;
+        ParseOvrBoundsFromUpperName(up, mn, mx);
+        RewardPlayerSlotSpec sl;
+        sl.draw_count = (up.find("PLAYER_BUNDLE") != std::string::npos) ? 3U : 1U;
+        sl.min_ovr = mn;
+        sl.max_ovr = mx;
+        sl.rank = (mn >= 122) ? 2U : 0U;
+        sl.program_mask = InferProgramMaskFromText(up, 0);
+        sl.pos_grp_mask = InferPosGroupMaskFromUpperName(up);
+        spec.player_slots.push_back(std::move(sl));
+        spec.visual_pack_id = PickVerifiedCoverPackLocked(pid, raw_hint);
+        return spec;
+    }
+
+    void RebuildCatalogIdVectorLocked() {
+        catalog_card_ids_.clear();
+        catalog_card_ids_.reserve(player_catalog_.size());
+        for (const auto& kv : player_catalog_) {
+            catalog_card_ids_.push_back(kv.first);
+        }
+        std::sort(catalog_card_ids_.begin(), catalog_card_ids_.end());
+    }
+
+    void SeedMinimalFallbackCatalogLocked() {
+        struct FallbackDef { int32_t cid; uint8_t ovr; uint8_t pos; int64_t pr; };
+        static constexpr FallbackDef kFb[] = {
+            {24055214, 125, 25, 2050000000LL}, {30904952, 124, 25, 1760000000LL},
+            {30924096, 123, 18,  719000000LL}, {30904984, 122,  5,  671000000LL},
+            {30904956, 122, 14,  536000000LL}, {24051706, 121,  5,  449000000LL},
+            {24049587, 121,  5,  460000000LL}, {24049527, 121, 27,  465000000LL},
+            {30904961, 120, 23,  330000000LL}, {24051705, 120,  5,  329000000LL},
+            {24051704, 119, 27,  240000000LL}, {30904983, 119,  7,  190000000LL},
+            {24055246, 118,  0,  140000000LL}, {24055360, 115,  0,   51800000LL},
+            {24048672, 113, 23,   41500000LL}, {24053868, 112, 25,   34000000LL},
+            {24048676, 112, 14,   24300000LL}, {24055330, 112, 14,   19500000LL},
+            {24055366, 112,  3,   18100000LL},
+        };
+        for (const auto& d : kFb) {
+            CatalogPlayerEntry e;
+            e.card_def_id = d.cid;
+            e.ovr = d.ovr;
+            e.position = d.pos;
+            e.program_mask = (d.cid >= 30900000) ? (kProgIcon | kProgWs27 | kProgWw27) : (kProgWw27 | kProgWs27 | kProgEvent);
+            e.player_bio_id = 1000000 + d.cid;
+            e.base_price = d.pr;
+            player_catalog_[d.cid] = e;
+            if (card_prices_.find(d.cid) == card_prices_.end()) card_prices_[d.cid] = d.pr;
+        }
+        RebuildCatalogIdVectorLocked();
+    }
+
+    void ParseKind5PlayerCatalogLocked(const std::string& buf) {
+        if (buf.size() < 4U) return;
+        uint32_t count = 0;
+        std::memcpy(&count, buf.data(), 4);
+        size_t off = 4;
+        for (uint32_t i = 0; i < count && off + 20U <= buf.size(); ++i) {
+            CatalogPlayerEntry e;
+            std::memcpy(&e.card_def_id, buf.data() + off, 4);
+            e.ovr = static_cast<uint8_t>(buf[off + 4]);
+            e.position = static_cast<uint8_t>(buf[off + 5]);
+            std::memcpy(&e.program_mask, buf.data() + off + 6, 2);
+            std::memcpy(&e.player_bio_id, buf.data() + off + 8, 4);
+            std::memcpy(&e.base_price, buf.data() + off + 12, 8);
+            off += 20U;
+            if (e.card_def_id > 0) {
+                const int64_t cid = static_cast<int64_t>(e.card_def_id);
+                player_catalog_[cid] = e;
+                if (card_prices_.find(cid) == card_prices_.end() && e.base_price > 0) {
+                    card_prices_[cid] = e.base_price;
+                }
+            }
+        }
+        RebuildCatalogIdVectorLocked();
+    }
+
+    void ParseKind6RewardSpecsLocked(const std::string& buf) {
+        if (buf.size() < 4U) return;
+        uint32_t count = 0;
+        std::memcpy(&count, buf.data(), 4);
+        size_t off = 4;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (off + 19U > buf.size()) break;
+            int64_t sid = 0;
+            ExactPackRewardSpec sp;
+            uint8_t n_curr = 0;
+            uint8_t n_slot = 0;
+            std::memcpy(&sid, buf.data() + off, 8);
+            std::memcpy(&sp.visual_pack_id, buf.data() + off + 8, 8);
+            sp.flags = static_cast<uint8_t>(buf[off + 16]);
+            n_curr = static_cast<uint8_t>(buf[off + 17]);
+            n_slot = static_cast<uint8_t>(buf[off + 18]);
+            off += 19U;
+
+            if (off + static_cast<size_t>(n_curr) * 16U > buf.size()) break;
+            sp.currencies.reserve(n_curr);
+            for (uint8_t c = 0; c < n_curr; ++c) {
+                int64_t cid = 0, amt = 0;
+                std::memcpy(&cid, buf.data() + off, 8);
+                std::memcpy(&amt, buf.data() + off + 8, 8);
+                off += 16U;
+                sp.currencies.emplace_back(cid, amt);
+            }
+
+            bool ok = true;
+            sp.player_slots.reserve(n_slot);
+            for (uint8_t s = 0; s < n_slot; ++s) {
+                if (off + 9U > buf.size()) { ok = false; break; }
+                RewardPlayerSlotSpec sl;
+                sl.draw_count = static_cast<uint8_t>(buf[off]);
+                sl.min_ovr = static_cast<uint8_t>(buf[off + 1]);
+                sl.max_ovr = static_cast<uint8_t>(buf[off + 2]);
+                sl.rank = static_cast<uint8_t>(buf[off + 3]);
+                std::memcpy(&sl.program_mask, buf.data() + off + 4, 2);
+                std::memcpy(&sl.pos_grp_mask, buf.data() + off + 6, 2);
+                const uint8_t n_exp = static_cast<uint8_t>(buf[off + 8]);
+                off += 9U;
+                if (off + static_cast<size_t>(n_exp) * 4U > buf.size()) { ok = false; break; }
+                sl.explicit_card_ids.reserve(n_exp);
+                for (uint8_t e = 0; e < n_exp; ++e) {
+                    int32_t ecid = 0;
+                    std::memcpy(&ecid, buf.data() + off, 4);
+                    off += 4U;
+                    if (ecid > 0) sl.explicit_card_ids.push_back(ecid);
+                }
+                sp.player_slots.push_back(std::move(sl));
+            }
+            if (!ok) break;
+            reward_specs_[sid] = std::move(sp);
+        }
+    }
+
+    void ParseKind7AnimatedPacksLocked(const std::string& buf) {
+        if (buf.size() < 4U) return;
+        uint32_t count = 0;
+        std::memcpy(&count, buf.data(), 4);
+        size_t off = 4;
+        for (uint32_t i = 0; i < count && off + 4U <= buf.size(); ++i) {
+            int32_t pid = 0;
+            std::memcpy(&pid, buf.data() + off, 4);
+            off += 4U;
+            animated_cover_pack_ids_.insert(static_cast<int64_t>(pid));
+        }
+    }
+
+    void ParseKind8CurrencyTableLocked(const std::string& buf) {
+        if (buf.size() < 4U) return;
+        uint32_t count = 0;
+        std::memcpy(&count, buf.data(), 4);
+        size_t off = 4;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (off + 2U > buf.size()) break;
+            uint16_t nlen = 0;
+            std::memcpy(&nlen, buf.data() + off, 2);
+            off += 2U;
+            if (off + static_cast<size_t>(nlen) + 8U > buf.size()) break;
+            std::string nm(buf.data() + off, nlen);
+            off += nlen;
+            int64_t cid = 0;
+            std::memcpy(&cid, buf.data() + off, 8);
+            off += 8U;
+            if (!nm.empty()) currency_name_to_id_[std::move(nm)] = cid;
+        }
+    }
+
+    void RecordRecentDrawLocked(int64_t card_def_id) {
+        recent_drawn_card_defs_.push_back(card_def_id);
+        while (recent_drawn_card_defs_.size() > 64U) {
+            recent_drawn_card_defs_.pop_front();
+        }
+        ++rng_draw_counter_;
+    }
+
+    // Draws authentic player card_def_ids obeying:
+    //   1) Strict [slot.min_ovr, slot.max_ovr] enforcement (e.g. 121+ pack NEVER drops < 121 OVR!)
+    //   2) Position group & program matching
+    //   3) Realistic pyramid OVR distribution with a slight high-OVR boost (0.50 per OVR step)
+    //   4) Strong anti-duplicate down-weighting against recent 64 draws & owned roster cards
+    std::vector<int64_t> DrawCardDefIdsForSlotLocked(const RewardPlayerSlotSpec& slot) {
+        const size_t count = std::max<size_t>(1U, std::min<size_t>(20U, static_cast<size_t>(slot.draw_count)));
+        std::unordered_set<int64_t> owned_defs;
+        for (const auto& c : extra_cards_) {
+            if (sold_card_instance_ids_.count(c.instance_id) == 0) owned_defs.insert(c.card_def_id);
+        }
+        for (const auto& kv : pending_unopened_packs_) {
+            for (const auto& pk : kv.second) {
+                for (const auto& pc : pk.cards) owned_defs.insert(pc.card_def_id);
+            }
+        }
+        std::unordered_set<int64_t> recent_set(recent_drawn_card_defs_.begin(), recent_drawn_card_defs_.end());
+
+        std::vector<const CatalogPlayerEntry*> candidates;
+        if (!slot.explicit_card_ids.empty()) {
+            for (int32_t ecid : slot.explicit_card_ids) {
+                auto it = player_catalog_.find(static_cast<int64_t>(ecid));
+                if (it != player_catalog_.end()) candidates.push_back(&it->second);
+            }
+        }
+
+        if (candidates.empty()) {
+            const uint8_t req_min = slot.min_ovr;
+            const uint8_t req_max = std::max<uint8_t>(slot.min_ovr, slot.max_ovr);
+
+            auto collect_matching = [&](bool enforce_prog, bool enforce_pos, uint8_t lo_ovr, uint8_t hi_ovr) {
+                candidates.clear();
+                for (int64_t cid : catalog_card_ids_) {
+                    const auto& e = player_catalog_.at(cid);
+                    if (e.ovr < lo_ovr || e.ovr > hi_ovr) continue;
+                    if (enforce_pos && slot.pos_grp_mask != kPosGrpAny &&
+                        (FifaPosToGroupMask(e.position) & slot.pos_grp_mask) == 0U) {
+                        continue;
+                    }
+                    if (enforce_prog && slot.program_mask != 0U &&
+                        (e.program_mask & slot.program_mask) == 0U) {
+                        continue;
+                    }
+                    candidates.push_back(&e);
+                }
+            };
+
+            collect_matching(true, true, req_min, req_max);
+            if (candidates.empty()) collect_matching(false, true, req_min, req_max);
+            if (candidates.empty()) collect_matching(false, false, req_min, req_max);
+            if (candidates.empty()) collect_matching(false, false, req_min, 130);
+            if (candidates.empty() && !catalog_card_ids_.empty()) {
+                uint8_t max_cat_ovr = 65;
+                for (int64_t cid : catalog_card_ids_) {
+                    max_cat_ovr = std::max<uint8_t>(max_cat_ovr, player_catalog_.at(cid).ovr);
+                }
+                collect_matching(false, false, max_cat_ovr, max_cat_ovr);
+            }
+        }
+
+        std::vector<int64_t> drawn;
+        drawn.reserve(count);
+        if (candidates.empty()) {
+            for (size_t i = 0; i < count; ++i) {
+                drawn.push_back(24055214LL);
+            }
+            return drawn;
+        }
+
+        uint8_t eff_min_ovr = 255;
+        std::map<uint8_t, size_t> tier_counts;
+        for (const auto* e : candidates) {
+            eff_min_ovr = std::min<uint8_t>(eff_min_ovr, e->ovr);
+            tier_counts[e->ovr] += 1U;
+        }
+
+        std::unordered_set<int64_t> in_this_pack;
+        std::vector<double> weights(candidates.size(), 1.0);
+
+        for (size_t d = 0; d < count; ++d) {
+            for (size_t idx = 0; idx < candidates.size(); ++idx) {
+                const auto* e = candidates[idx];
+                const int step = static_cast<int>(e->ovr) - static_cast<int>(eff_min_ovr);
+                const double tier_total_w = std::pow(0.50, static_cast<double>(std::max(0, step)));
+                const double per_card_base = tier_total_w / static_cast<double>(std::max<size_t>(1U, tier_counts[e->ovr]));
+                double penalty = 1.0;
+                const int64_t cid = static_cast<int64_t>(e->card_def_id);
+                if (in_this_pack.count(cid) > 0) penalty *= 0.0001;
+                if (recent_set.count(cid) > 0)   penalty *= 0.03;
+                if (owned_defs.count(cid) > 0)   penalty *= 0.15;
+                weights[idx] = std::max(1e-12, per_card_base * penalty);
+            }
+            std::discrete_distribution<size_t> dist(weights.begin(), weights.end());
+            const size_t picked_idx = dist(rng_);
+            const int64_t picked_cid = static_cast<int64_t>(candidates[picked_idx]->card_def_id);
+            drawn.push_back(picked_cid);
+            in_this_pack.insert(picked_cid);
+            recent_set.insert(picked_cid);
+            RecordRecentDrawLocked(picked_cid);
+        }
+        return drawn;
+    }
+
+    int64_t NextSuperstarCardDefIdLocked(uint8_t min_ovr = 118, uint8_t max_ovr = 125) {
+        RewardPlayerSlotSpec sl;
+        sl.draw_count = 1;
+        sl.min_ovr = min_ovr;
+        sl.max_ovr = max_ovr;
+        const auto res = DrawCardDefIdsForSlotLocked(sl);
+        return res.empty() ? 24055214LL : res.front();
+    }
+
+    static std::vector<ProtoField> BuildPlayerCardFields(const OwnedPlayerCard& c,
+                                                         bool include_lineup_chem = false,
+                                                         bool is_active_starter = false) {
         std::vector<ProtoField> f = {
             ProtoField::MakeVarint(1, c.instance_id),
             ProtoField::MakeVarint(2, c.card_def_id),
             ProtoField::MakeVarint(4, 0),
             ProtoField::MakeVarint(5, c.level),
             ProtoField::MakeVarint(6, c.rank),
-            ProtoField::MakeVarint(7, 0),  // PlayerCard._isLocked = false (0) so packed/bought cards can immediately equip/rankup/sell!
-            ProtoField::MakeVarint(10, 1), // tradeable = true
+            ProtoField::MakeVarint(7, 0),
         };
+        if (is_active_starter) {
+            f.push_back(ProtoField::MakeVarint(9, 1));
+        }
+        f.push_back(ProtoField::MakeVarint(10, 1));
         if (include_lineup_chem) {
             f.push_back(ProtoField::MakeGroup(15, {
                 ProtoField::MakeVarint(1, 0),
@@ -2509,44 +3295,88 @@ private:
         return f;
     }
 
-    OwnedPlayerCard AddCardToRosterLocked(int64_t card_def_id, int32_t rank) {
+    OwnedPlayerCard CreatePendingCardObjectLocked(int64_t card_def_id, int32_t rank) {
         OwnedPlayerCard card;
         card.instance_id = next_card_instance_id_++;
         card.card_def_id = card_def_id;
         card.rank = std::clamp<int32_t>(rank, 0, 5);
         card.level = 0;
         card.obtained_ms = static_cast<int64_t>(EffectiveSandboxEpochMs());
+        return card;
+    }
+
+    OwnedPlayerCard AddCardToRosterLocked(int64_t card_def_id, int32_t rank) {
+        OwnedPlayerCard card = CreatePendingCardObjectLocked(card_def_id, rank);
         extra_cards_.push_back(card);
         return card;
     }
 
-    std::vector<ProtoField> BuildPackItemViewListFieldsLocked(const std::vector<OwnedPlayerCard>& cards,
-                                                              int64_t pack_id,
-                                                              const std::vector<std::string>& unlock_keys_in_pack) const {
-        std::vector<ProtoField> out;
-        // CRITICAL: Verified from golden captures (seq=2168, 3566, 3932): PackItemView._type == 2 for _playerCard (f2 GROUP)!
-        for (const auto& c : cards) {
-            out.push_back(ProtoField::MakeGroup(1, {
-                ProtoField::MakeVarint(1, 2),
-                ProtoField::MakeGroup(2, BuildPlayerCardFields(c, false)),
-            }));
+    struct CurrencyDeltaRecord {
+        int64_t currency_id = 0;
+        int64_t old_amount  = 0;
+        int64_t new_amount  = 0;
+    };
+
+    CurrencyDeltaRecord ApplyExactCurrencyCreditLocked(int64_t currency_id, int64_t delta_amount) {
+        const int64_t amt = std::max<int64_t>(1LL, delta_amount);
+        int64_t old_v = kRichTokenCap;
+        int64_t new_v = kRichTokenCap;
+        if (currency_id == kCurrencyCoin) {
+            old_v = coins_;
+            coins_ = kRichCurrencyCap;
+            new_v = coins_;
+        } else if (currency_id == kCurrencyCashGems) {
+            old_v = gems_;
+            gems_ = kRichCurrencyCap;
+            new_v = gems_;
+        } else if (currency_id == kCurrencyFifaVoucher) {
+            old_v = fc_points_;
+            fc_points_ = kRichCurrencyCap;
+            new_v = fc_points_;
+        } else if (currency_id == kCurrencyXp) {
+            old_v = 88888LL;
+            new_v = 88888LL + amt;
+        } else {
+            const int64_t prev_add = custom_currency_balances_[currency_id];
+            old_v = std::min<int64_t>(kRichCurrencyCap, kRichTokenCap + prev_add);
+            custom_currency_balances_[currency_id] = std::min<int64_t>(kRichCurrencyCap - kRichTokenCap, prev_add + amt);
+            new_v = std::min<int64_t>(kRichCurrencyCap, kRichTokenCap + custom_currency_balances_[currency_id]);
         }
-        // Bonus Gems & Coins in every pack (PackItemView._type = 3, _genericCurrency = f3 GROUP)
-        out.push_back(ProtoField::MakeGroup(1, {
-            ProtoField::MakeVarint(1, 3),
-            ProtoField::MakeGroup(3, {
-                ProtoField::MakeVarint(1, kCurrencyCashGems),
-                ProtoField::MakeVarint(2, 5000LL),
-            }),
-        }));
-        out.push_back(ProtoField::MakeGroup(1, {
-            ProtoField::MakeVarint(1, 3),
-            ProtoField::MakeGroup(3, {
-                ProtoField::MakeVarint(1, kCurrencyCoin),
-                ProtoField::MakeVarint(2, 1000000LL),
-            }),
-        }));
-        // Preserve any quest/story unlock keys (PackItemView._type = 8, _unlockKey = f12)
+        return {currency_id, old_v, new_v};
+    }
+
+    std::vector<ProtoField> BuildExactPackItemViewListFieldsLocked(
+        const std::vector<OwnedPlayerCard>& cards,
+        const std::vector<std::pair<int64_t, int64_t>>& currencies,
+        int64_t unopened_visual_pack_id,
+        int64_t outer_pack_id,
+        const std::vector<std::string>& unlock_keys_in_pack) const {
+        std::vector<ProtoField> out;
+
+        if (unopened_visual_pack_id != 0) {
+            out.push_back(ProtoField::MakeGroup(1, {
+                ProtoField::MakeVarint(1, 4),
+                ProtoField::MakeVarint(6, unopened_visual_pack_id),
+            }));
+        } else {
+            for (const auto& c : cards) {
+                out.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, 2),
+                    ProtoField::MakeGroup(2, BuildPlayerCardFields(c, false, false)),
+                }));
+            }
+            for (const auto& [curr_id, amt] : currencies) {
+                if (curr_id == 0 || amt <= 0) continue;
+                out.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeVarint(1, 3),
+                    ProtoField::MakeGroup(3, {
+                        ProtoField::MakeVarint(1, curr_id),
+                        ProtoField::MakeVarint(2, amt),
+                    }),
+                }));
+            }
+        }
+
         for (const auto& uk : unlock_keys_in_pack) {
             if (IsForbiddenReverseLockKey(uk)) continue;
             out.push_back(ProtoField::MakeGroup(1, {
@@ -2557,63 +3387,174 @@ private:
         out.push_back(ProtoField::MakeVarint(2, 0));
         out.push_back(ProtoField::MakeVarint(3, 0));
         out.push_back(ProtoField::MakeVarint(4, 0));
-        if (pack_id != 0) {
-            out.push_back(ProtoField::MakeVarint(14, pack_id));
+        if (outer_pack_id != 0) {
+            out.push_back(ProtoField::MakeVarint(14, outer_pack_id));
         }
         out.push_back(ProtoField::MakeVarint(15, 0));
         return out;
     }
 
-    std::string BuildPackItemViewListResponseLocked(const std::vector<OwnedPlayerCard>& cards,
-                                                    int64_t pack_id,
-                                                    const std::vector<std::string>& unlock_keys_in_pack) const {
-        return pb::SerializeMessage(BuildPackItemViewListFieldsLocked(cards, pack_id, unlock_keys_in_pack));
+    std::string BuildPackItemViewListResponseLocked(
+        const std::vector<OwnedPlayerCard>& cards,
+        const std::vector<std::pair<int64_t, int64_t>>& currencies,
+        int64_t pack_id,
+        const std::vector<std::string>& unlock_keys_in_pack) const {
+        return pb::SerializeMessage(
+            BuildExactPackItemViewListFieldsLocked(cards, currencies, 0LL, pack_id, unlock_keys_in_pack));
     }
 
-    // Verified from golden captures (seq=2168, 3383, 3566, 3632):
-    //   f64 (DisplayPackItems) MUST emit ONE outer f1 GROUP -> inner f1 GROUP (PackItemViewList with f14 = pid)
-    //   for EVERY SINGLE returned packId in multi-pack Store bundles (e.g. WS27_DAILY_OFFER / MTX bundles),
-    //   plus f2 GROUP (_currencyDelta) and f3 GROUP (_addedPlayerCards -> syncs client RosterService immediately)!
-    //   Missing the second PackItemViewList previously left StoreView InputLock waiting -> "unexpected error"!
-    void QueueMultiPackRewardNotificationLocked(const std::vector<int64_t>& pack_ids,
-                                                const std::vector<std::vector<OwnedPlayerCard>>& per_pack_cards,
-                                                int64_t notif_type = 256LL) {
+    void DeliverExactPacksViaNotification256Locked(const std::vector<int64_t>& pack_ids,
+                                                   bool use_two_stage_cover_for_players = true) {
+        if (pack_ids.empty()) return;
         const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
         std::vector<ProtoField> display_pack_items;
-        std::vector<OwnedPlayerCard> all_cards;
+        std::vector<CurrencyDeltaRecord> deltas;
+        std::vector<OwnedPlayerCard> immediately_added_cards;
 
-        const size_t n_packs = std::max<size_t>(1U, pack_ids.size());
-        for (size_t i = 0; i < n_packs; ++i) {
-            const int64_t pid = (i < pack_ids.size()) ? pack_ids[i] : 0LL;
-            const std::vector<OwnedPlayerCard> empty_cards;
-            const auto& cards_for_pack = (i < per_pack_cards.size()) ? per_pack_cards[i] : empty_cards;
-            for (const auto& c : cards_for_pack) {
-                all_cards.push_back(c);
+        for (int64_t pid : pack_ids) {
+            ExactPackRewardSpec spec;
+            auto sit = reward_specs_.find(pid);
+            if (sit != reward_specs_.end()) {
+                spec = sit->second;
+            } else {
+                std::string pname;
+                auto nit = live_cardpack_names_.find(pid);
+                if (nit != live_cardpack_names_.end()) pname = nit->second;
+                spec = InferExactPackSpecFromHintLocked(pid, pname);
             }
-            display_pack_items.push_back(ProtoField::MakeGroup(1, {
-                ProtoField::MakeGroup(1, BuildPackItemViewListFieldsLocked(cards_for_pack, pid, {})),
+
+            if ((spec.flags & 1U) != 0U || starpass_offer_ids_.count(pid) > 0) {
+                starpass_premium_ = true;
+                starpass_level_ = 100;
+            }
+
+            if (spec.player_slots.empty()) {
+                std::vector<std::pair<int64_t, int64_t>> currs = spec.currencies;
+                if (currs.empty()) {
+                    currs.emplace_back(kCurrencyCashGems, 500LL);
+                }
+                for (const auto& [cid, amt] : currs) {
+                    deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+                }
+                display_pack_items.push_back(ProtoField::MakeGroup(1, {
+                    ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, currs, 0LL, pid, {})),
+                }));
+            } else {
+                std::vector<OwnedPlayerCard> rolled_cards;
+                for (const auto& slot : spec.player_slots) {
+                    const auto cids = DrawCardDefIdsForSlotLocked(slot);
+                    for (int64_t cid : cids) {
+                        rolled_cards.push_back(CreatePendingCardObjectLocked(cid, static_cast<int32_t>(slot.rank)));
+                    }
+                }
+                const int64_t vpack = PickVerifiedCoverPackLocked(
+                    spec.visual_pack_id != 0 ? spec.visual_pack_id : pid,
+                    live_cardpack_names_.count(pid) ? live_cardpack_names_.at(pid) : "");
+
+                if (use_two_stage_cover_for_players && vpack != 0) {
+                    PendingUnopenedPack pending;
+                    pending.source_pack_id = pid;
+                    pending.visual_pack_id = vpack;
+                    pending.cards = std::move(rolled_cards);
+                    pending.currencies = spec.currencies;
+                    pending_unopened_packs_[vpack].push_back(std::move(pending));
+
+                    display_pack_items.push_back(ProtoField::MakeGroup(1, {
+                        ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, {}, vpack, pid, {})),
+                    }));
+                } else {
+                    for (const auto& rc : rolled_cards) {
+                        extra_cards_.push_back(rc);
+                        immediately_added_cards.push_back(rc);
+                    }
+                    for (const auto& [cid, amt] : spec.currencies) {
+                        deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+                    }
+                    display_pack_items.push_back(ProtoField::MakeGroup(1, {
+                        ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked(rolled_cards, spec.currencies, 0LL, pid, {})),
+                    }));
+                }
+            }
+        }
+
+        if (deltas.empty()) {
+            deltas.push_back({kCurrencyCoin, coins_, coins_});
+        }
+        for (const auto& d : deltas) {
+            display_pack_items.push_back(ProtoField::MakeGroup(2, {
+                ProtoField::MakeVarint(1, d.currency_id),
+                ProtoField::MakeVarint(2, d.old_amount),
+                ProtoField::MakeVarint(3, d.new_amount),
             }));
         }
 
-        display_pack_items.push_back(ProtoField::MakeGroup(2, {
-            ProtoField::MakeVarint(1, kCurrencyCashGems),
-            ProtoField::MakeVarint(2, gems_),
-            ProtoField::MakeVarint(3, gems_),
+        if (!immediately_added_cards.empty()) {
+            std::vector<ProtoField> added_grp;
+            added_grp.reserve(immediately_added_cards.size());
+            for (const auto& c : immediately_added_cards) {
+                added_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false, false)));
+            }
+            display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_grp)));
+        }
+
+        pending_notifications_.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, next_notification_id_++),
+            ProtoField::MakeVarint(2, 256LL),
+            ProtoField::MakeVarint(5, kDefaultUserId),
+            ProtoField::MakeVarint(6, now_sec),
+            ProtoField::MakeGroup(64, std::move(display_pack_items)),
+        }));
+    }
+
+    void DeliverPureCurrencyRewardNotificationLocked(
+        int64_t pack_id,
+        const std::vector<std::pair<int64_t, int64_t>>& currencies) {
+        if (currencies.empty()) return;
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
+        std::vector<ProtoField> display_pack_items;
+        std::vector<CurrencyDeltaRecord> deltas;
+        for (const auto& [cid, amt] : currencies) {
+            deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+        }
+        display_pack_items.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked({}, currencies, 0LL, pack_id, {})),
+        }));
+        for (const auto& d : deltas) {
+            display_pack_items.push_back(ProtoField::MakeGroup(2, {
+                ProtoField::MakeVarint(1, d.currency_id),
+                ProtoField::MakeVarint(2, d.old_amount),
+                ProtoField::MakeVarint(3, d.new_amount),
+            }));
+        }
+        pending_notifications_.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeVarint(1, next_notification_id_++),
+            ProtoField::MakeVarint(2, 256LL),
+            ProtoField::MakeVarint(5, kDefaultUserId),
+            ProtoField::MakeVarint(6, now_sec),
+            ProtoField::MakeGroup(64, std::move(display_pack_items)),
+        }));
+    }
+
+    void QueueDirectPlayerRevealNotificationLocked(int64_t pack_id,
+                                                   const std::vector<OwnedPlayerCard>& cards,
+                                                   int64_t notif_type = 256LL) {
+        if (cards.empty()) return;
+        const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
+        std::vector<ProtoField> display_pack_items;
+        display_pack_items.push_back(ProtoField::MakeGroup(1, {
+            ProtoField::MakeGroup(1, BuildExactPackItemViewListFieldsLocked(cards, {}, 0LL, pack_id, {})),
         }));
         display_pack_items.push_back(ProtoField::MakeGroup(2, {
             ProtoField::MakeVarint(1, kCurrencyCoin),
             ProtoField::MakeVarint(2, coins_),
             ProtoField::MakeVarint(3, coins_),
         }));
-
-        if (!all_cards.empty()) {
-            std::vector<ProtoField> added_cards_grp;
-            added_cards_grp.reserve(all_cards.size());
-            for (const auto& c : all_cards) {
-                added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
-            }
-            display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_cards_grp)));
+        std::vector<ProtoField> added_cards_grp;
+        added_cards_grp.reserve(cards.size());
+        for (const auto& c : cards) {
+            added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false, false)));
         }
+        display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_cards_grp)));
 
         pending_notifications_.push_back(ProtoField::MakeGroup(1, {
             ProtoField::MakeVarint(1, next_notification_id_++),
@@ -2624,29 +3565,34 @@ private:
         }));
     }
 
-    void QueuePackRewardNotificationLocked(int64_t pack_id,
-                                           const std::vector<OwnedPlayerCard>& cards,
-                                           int64_t notif_type = 256LL) {
-        QueueMultiPackRewardNotificationLocked({pack_id}, {cards}, notif_type);
-    }
-
-    // Syncs newly obtained PlayerCards into client RosterService without playing a duplicate pack animation
-    void QueueCardsAddedOnlyNotificationLocked(const std::vector<OwnedPlayerCard>& cards) {
-        if (cards.empty()) return;
+    void QueueCardsAddedOnlyNotificationLocked(const std::vector<OwnedPlayerCard>& cards,
+                                               const std::vector<CurrencyDeltaRecord>& extra_deltas = {}) {
+        if (cards.empty() && extra_deltas.empty()) return;
         const int64_t now_sec = static_cast<int64_t>(EffectiveSandboxEpochMs() / 1000ULL);
-        std::vector<ProtoField> added_cards_grp;
-        added_cards_grp.reserve(cards.size());
-        for (const auto& c : cards) {
-            added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false)));
-        }
-        std::vector<ProtoField> display_pack_items = {
-            ProtoField::MakeGroup(2, {
+        std::vector<ProtoField> display_pack_items;
+        if (extra_deltas.empty()) {
+            display_pack_items.push_back(ProtoField::MakeGroup(2, {
                 ProtoField::MakeVarint(1, kCurrencyCoin),
                 ProtoField::MakeVarint(2, coins_),
                 ProtoField::MakeVarint(3, coins_),
-            }),
-            ProtoField::MakeGroup(3, std::move(added_cards_grp)),
-        };
+            }));
+        } else {
+            for (const auto& d : extra_deltas) {
+                display_pack_items.push_back(ProtoField::MakeGroup(2, {
+                    ProtoField::MakeVarint(1, d.currency_id),
+                    ProtoField::MakeVarint(2, d.old_amount),
+                    ProtoField::MakeVarint(3, d.new_amount),
+                }));
+            }
+        }
+        if (!cards.empty()) {
+            std::vector<ProtoField> added_cards_grp;
+            added_cards_grp.reserve(cards.size());
+            for (const auto& c : cards) {
+                added_cards_grp.push_back(ProtoField::MakeGroup(1, BuildPlayerCardFields(c, false, false)));
+            }
+            display_pack_items.push_back(ProtoField::MakeGroup(3, std::move(added_cards_grp)));
+        }
         pending_notifications_.push_back(ProtoField::MakeGroup(1, {
             ProtoField::MakeVarint(1, next_notification_id_++),
             ProtoField::MakeVarint(2, 256LL),
@@ -2736,20 +3682,16 @@ private:
             base_pack_ids.push_back(buy_id);
         }
 
-        // Expand pack_ids `count` times so store/buy response entries and Notification 256 PackItemViewLists match 1:1!
         std::vector<int64_t> expanded_pack_ids;
-        std::vector<std::vector<OwnedPlayerCard>> per_pack_cards;
         expanded_pack_ids.reserve(base_pack_ids.size() * static_cast<size_t>(count));
-        per_pack_cards.reserve(base_pack_ids.size() * static_cast<size_t>(count));
 
         for (int c = 0; c < count; ++c) {
             for (int64_t pid : base_pack_ids) {
                 expanded_pack_ids.push_back(pid);
-                per_pack_cards.push_back({AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3)});
             }
         }
 
-        QueueMultiPackRewardNotificationLocked(expanded_pack_ids, per_pack_cards, 256LL);
+        DeliverExactPacksViaNotification256Locked(expanded_pack_ids, true);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -2771,9 +3713,9 @@ private:
             }
         }
 
-        // Extract any story unlock keys from captured pack template so quests never stall
         std::vector<std::string> pack_unlocks;
-        const std::string tpl = FindTemplateLocked(path, path);
+        std::vector<std::pair<int64_t, int64_t>> tpl_currencies;
+        const std::string tpl = (rpc_templates_.count(path) > 0) ? rpc_templates_.at(path) : std::string();
         if (!tpl.empty()) {
             std::vector<ProtoField> tf;
             if (pb::ParseMessage(tpl, tf)) {
@@ -2781,8 +3723,17 @@ private:
                     if (f.field_num == 1 && f.wire_type == 3) {
                         for (const auto& sf : f.group_fields) {
                             if (sf.field_num == 12 && sf.wire_type == 2 && !sf.bytes_val.empty()) {
-                                pack_unlocks.push_back(sf.bytes_val);
-                                unlocked_keys_.insert(sf.bytes_val);
+                                if (!IsForbiddenReverseLockKey(sf.bytes_val)) {
+                                    pack_unlocks.push_back(sf.bytes_val);
+                                    unlocked_keys_.insert(sf.bytes_val);
+                                }
+                            } else if (sf.field_num == 3 && sf.wire_type == 3) {
+                                int64_t cid = 0, amt = 0;
+                                for (const auto& cf : sf.group_fields) {
+                                    if (cf.field_num == 1 && cf.wire_type == 0) cid = cf.SignedVarint();
+                                    else if (cf.field_num == 2 && cf.wire_type == 0) amt = cf.SignedVarint();
+                                }
+                                if (cid != 0 && amt > 0) tpl_currencies.emplace_back(cid, amt);
                             }
                         }
                     }
@@ -2790,24 +3741,100 @@ private:
             }
         }
 
-        const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 2);
+        auto qit = pending_unopened_packs_.find(pack_id);
+        if ((qit == pending_unopened_packs_.end() || qit->second.empty()) && pack_id == 0) {
+            for (auto it = pending_unopened_packs_.begin(); it != pending_unopened_packs_.end(); ++it) {
+                if (!it->second.empty()) { qit = it; break; }
+            }
+        }
+        if (qit != pending_unopened_packs_.end() && !qit->second.empty()) {
+            PendingUnopenedPack popped = std::move(qit->second.front());
+            qit->second.pop_front();
+            if (qit->second.empty()) pending_unopened_packs_.erase(qit);
+
+            for (const auto& c : popped.cards) {
+                extra_cards_.push_back(c);
+            }
+            std::vector<CurrencyDeltaRecord> deltas;
+            for (const auto& [cid, amt] : popped.currencies) {
+                deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+            }
+            QueueCardsAddedOnlyNotificationLocked(popped.cards, deltas);
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
+            return BuildPackItemViewListResponseLocked(
+                popped.cards, popped.currencies, pack_id != 0 ? pack_id : popped.visual_pack_id, pack_unlocks);
+        }
+
+        if (!tpl_currencies.empty() || !pack_unlocks.empty()) {
+            std::vector<CurrencyDeltaRecord> deltas;
+            for (const auto& [cid, amt] : tpl_currencies) {
+                deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+            }
+            QueueCardsAddedOnlyNotificationLocked({}, deltas);
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
+            return BuildPackItemViewListResponseLocked({}, tpl_currencies, pack_id, pack_unlocks);
+        }
+
+        auto sit = reward_specs_.find(pack_id);
+        if (sit != reward_specs_.end()) {
+            std::vector<OwnedPlayerCard> cards;
+            for (const auto& sl_spec : sit->second.player_slots) {
+                for (int64_t cid : DrawCardDefIdsForSlotLocked(sl_spec)) {
+                    cards.push_back(AddCardToRosterLocked(cid, static_cast<int32_t>(sl_spec.rank)));
+                }
+            }
+            std::vector<CurrencyDeltaRecord> deltas;
+            for (const auto& [cid, amt] : sit->second.currencies) {
+                deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+            }
+            QueueCardsAddedOnlyNotificationLocked(cards, deltas);
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
+            return BuildPackItemViewListResponseLocked(cards, sit->second.currencies, pack_id, pack_unlocks);
+        }
+
+        const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(115, 125), 2);
         QueueCardsAddedOnlyNotificationLocked({star});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
-        return BuildPackItemViewListResponseLocked({star}, pack_id, pack_unlocks);
+        return BuildPackItemViewListResponseLocked({star}, {}, pack_id, pack_unlocks);
     }
 
     std::string HandleCardPackOpenMultipleLocked() {
-        const OwnedPlayerCard star1 = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
-        const OwnedPlayerCard star2 = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
-        QueueCardsAddedOnlyNotificationLocked({star1, star2});
+        std::vector<OwnedPlayerCard> all_opened_cards;
+        std::vector<std::pair<int64_t, int64_t>> all_currencies;
+        std::vector<CurrencyDeltaRecord> deltas;
+
+        for (auto it = pending_unopened_packs_.begin(); it != pending_unopened_packs_.end();) {
+            while (!it->second.empty()) {
+                PendingUnopenedPack popped = std::move(it->second.front());
+                it->second.pop_front();
+                for (const auto& c : popped.cards) {
+                    extra_cards_.push_back(c);
+                    all_opened_cards.push_back(c);
+                }
+                for (const auto& [cid, amt] : popped.currencies) {
+                    all_currencies.emplace_back(cid, amt);
+                    deltas.push_back(ApplyExactCurrencyCreditLocked(cid, amt));
+                }
+            }
+            it = pending_unopened_packs_.erase(it);
+        }
+
+        if (all_opened_cards.empty() && all_currencies.empty()) {
+            all_opened_cards.push_back(AddCardToRosterLocked(NextSuperstarCardDefIdLocked(115, 125), 2));
+            all_opened_cards.push_back(AddCardToRosterLocked(NextSuperstarCardDefIdLocked(118, 125), 3));
+        }
+
+        QueueCardsAddedOnlyNotificationLocked(all_opened_cards, deltas);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
-        return BuildPackItemViewListResponseLocked({star1, star2}, 0, {});
+        return BuildPackItemViewListResponseLocked(all_opened_cards, all_currencies, 0, {});
     }
 
     std::string HandleApplySelectablePackLocked(const std::string& path, const std::string& query) {
-        // Format: game/card/pack/applySelectablePack/<notifId>?index=<idx>
         int64_t sel_id = 0;
         try {
             sel_id = std::stoll(path.substr(std::strlen("game/card/pack/applySelectablePack/")));
@@ -2827,11 +3854,8 @@ private:
         if (pit != pending_selectable_packs_.end() && !pit->second.empty()) {
             chosen_cid = pit->second[chosen_idx % pit->second.size()];
             pending_selectable_packs_.erase(pit);
-        } else if (!top_superstar_pool_.empty()) {
-            chosen_cid = top_superstar_pool_[(superstar_cursor_ + chosen_idx) % top_superstar_pool_.size()];
-            ++superstar_cursor_;
         } else {
-            chosen_cid = 24055214LL;
+            chosen_cid = NextSuperstarCardDefIdLocked(118, 125);
         }
 
         const OwnedPlayerCard added = AddCardToRosterLocked(chosen_cid, 4);
@@ -2840,7 +3864,7 @@ private:
         QueueCardsAddedOnlyNotificationLocked({added});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
-        return BuildPackItemViewListResponseLocked({added}, 0, {});
+        return BuildPackItemViewListResponseLocked({added}, {}, 0, {});
     }
 
     struct StaticPoolScheduleEntry {
@@ -2949,15 +3973,32 @@ private:
         const int32_t new_total = (slot_cnt += draw_count);
         const int64_t rule_id = LookupDrawRuleIdForPool(pool_id);
 
+        RewardPlayerSlotSpec pool_slot;
+        pool_slot.draw_count = static_cast<uint8_t>(std::clamp<int32_t>(draw_count, 1, 20));
+        if (pool_id == 1116976264LL || pool_id == -1977187489LL || pool_id == 1862563689LL) {
+            pool_slot.min_ovr = 108;
+            pool_slot.max_ovr = 123;
+            pool_slot.program_mask = 0U;
+        } else if (pool_id == -1532274196LL) {
+            pool_slot.min_ovr = 115;
+            pool_slot.max_ovr = 125;
+            pool_slot.program_mask = kProgStellar | kProgWw27 | kProgWs27;
+        } else {
+            pool_slot.min_ovr = 115;
+            pool_slot.max_ovr = 125;
+            pool_slot.program_mask = kProgWw27 | kProgWs27 | kProgIcon;
+        }
+        const auto drawn_cids = DrawCardDefIdsForSlotLocked(pool_slot);
+
         std::vector<OwnedPlayerCard> awarded;
-        awarded.reserve(static_cast<size_t>(draw_count));
-        for (int32_t i = 0; i < draw_count; ++i) {
-            awarded.push_back(AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3));
+        awarded.reserve(drawn_cids.size());
+        for (int64_t cid : drawn_cids) {
+            awarded.push_back(AddCardToRosterLocked(cid, 0));
         }
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(pool_id, awarded, 13003LL);
+        QueueDirectPlayerRevealNotificationLocked(pool_id, awarded, 13003LL);
         QueueCardsAddedOnlyNotificationLocked(awarded);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
@@ -2976,17 +4017,39 @@ private:
             }),
         };
         for (int32_t i = 0; i < draw_count; ++i) {
-            resp.push_back(ProtoField::MakeVarint(3, (i % 3 == 0) ? 1LL : 2LL));
+            const int32_t ovr_i = (static_cast<size_t>(i) < awarded.size())
+                ? static_cast<int32_t>(player_catalog_.count(awarded[static_cast<size_t>(i)].card_def_id)
+                                       ? player_catalog_.at(awarded[static_cast<size_t>(i)].card_def_id).ovr
+                                       : 118)
+                : 118;
+            resp.push_back(ProtoField::MakeVarint(3, (ovr_i >= 121) ? 1LL : 2LL));
         }
         return pb::SerializeMessage(resp);
     }
 
-    std::string HandleQuestOrBonusClaimLocked() {
-        const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
+    std::string HandleObjectiveOrBonusClaimByPathLocked(const std::string& path) {
+        int64_t target_id = 0;
+        const size_t sl = path.rfind('/');
+        if (sl != std::string::npos && sl + 1 < path.size()) {
+            const std::string tail = path.substr(sl + 1);
+            if (IsSignedNumericIdSegment(tail)) {
+                try {
+                    target_id = std::stoll(tail);
+                } catch (...) {
+                }
+            }
+        }
+
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(9900001LL, {star});
+
+        if (target_id != 0 && reward_specs_.find(target_id) != reward_specs_.end()) {
+            DeliverExactPacksViaNotification256Locked({target_id}, true);
+        } else {
+            DeliverPureCurrencyRewardNotificationLocked(
+                target_id, {{kCurrencyCashGems, 500LL}, {kCurrencyCoin, 250000LL}});
+        }
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return {};
@@ -3031,13 +4094,15 @@ private:
     }
 
     std::string HandleDailyQuestClaimLocked(const std::string& path) {
-        // Verified in Cppia (_onClaimQuestRewardSuccessed / _onClaimRoundRewardSuccessed): returns DailyQuestsData!
-        HandleQuestOrBonusClaimLocked();
+        DeliverPureCurrencyRewardNotificationLocked(
+            0LL, {{kCurrencyCashGems, 400LL}, {-1232482753LL, 100LL}});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
         const std::string tpl = FindTemplateLocked("game/dailyQuests/getData/-787280279", "game/dailyQuests/getData/-787280279");
         std::vector<ProtoField> dq_fields;
         if (!tpl.empty() && pb::ParseMessage(tpl, dq_fields)) {
             if (path.rfind("game/dailyQuests/claimRoundReward/", 0) == 0) {
-                pb::UpsertVarint(dq_fields, 4, 1LL); // _roundRewardClaimed = true
+                pb::UpsertVarint(dq_fields, 4, 1LL);
             }
             return pb::SerializeMessage(dq_fields);
         }
@@ -3097,7 +4162,7 @@ private:
             }
         }
 
-        HandleQuestOrBonusClaimLocked();
+        HandleObjectiveOrBonusClaimByPathLocked(path);
         return pb::SerializeMessage({
             ProtoField::MakeVarint(1, obj_id),
             ProtoField::MakeVarint(2, 1LL), // _isClaimed = true
@@ -3145,16 +4210,27 @@ private:
         starpass_normal_claimed_ = 100;
         starpass_premium_claimed_ = 100;
 
-        // Grant 3 Rank-5 Star Pass Superstar rewards + full currency top-up!
-        std::vector<OwnedPlayerCard> rewards = {
-            AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 5),
-            AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 5),
-            AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4),
+        RewardPlayerSlotSpec sp_slot;
+        sp_slot.draw_count = 2;
+        sp_slot.min_ovr = 120;
+        sp_slot.max_ovr = 125;
+        sp_slot.rank = 4;
+        sp_slot.program_mask = kProgWw27 | kProgIcon;
+
+        ExactPackRewardSpec sp_spec;
+        sp_spec.visual_pack_id = kCoverPackWw27;
+        sp_spec.currencies = {
+            {kCurrencyFifaVoucher, 2000LL},
+            {kCurrencyCashGems, 5000LL},
+            {ResolveCurrencyIdByNameLocked("RANKUP_TOKEN"), 1000LL},
         };
+        sp_spec.player_slots = {sp_slot};
+        reward_specs_[10005LL] = sp_spec;
+
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(10005LL, rewards);
+        DeliverExactPacksViaNotification256Locked({10005LL}, true);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -3235,6 +4311,8 @@ private:
                                     if (slot_f6 >= 0) {
                                         template_starter_slots_[slot_f6] = inst_id;
                                     }
+                                } else if (slot_grp.field_num == 26) {
+                                    template_bench_ids_.push_back(inst_id);
                                 }
                             }
                         }
@@ -3278,7 +4356,9 @@ private:
         }
     }
 
-    std::vector<ProtoField> ResolvePlayerCardFieldsLocked(int64_t inst_id, bool include_lineup_chem) const {
+    std::vector<ProtoField> ResolvePlayerCardFieldsLocked(int64_t inst_id,
+                                                          bool include_lineup_chem,
+                                                          bool is_active_starter = false) const {
         if (inst_id <= 0) return {};
         for (const auto& c : extra_cards_) {
             if (c.instance_id == inst_id) {
@@ -3288,7 +4368,7 @@ private:
                     copy.level = uit->second.first;
                     copy.rank = uit->second.second;
                 }
-                return BuildPlayerCardFields(copy, include_lineup_chem);
+                return BuildPlayerCardFields(copy, include_lineup_chem, is_active_starter);
             }
         }
         auto tit = template_cards_.find(inst_id);
@@ -3298,6 +4378,11 @@ private:
             if (uit != card_upgrades_.end()) {
                 pb::UpsertVarint(pf, 5, uit->second.first);
                 pb::UpsertVarint(pf, 6, uit->second.second);
+            }
+            if (is_active_starter) {
+                pb::UpsertVarint(pf, 9, 1LL);
+            } else {
+                pb::RemoveField(pf, 9);
             }
             if (include_lineup_chem) {
                 bool has_f15 = false;
@@ -3324,14 +4409,261 @@ private:
         return {};
     }
 
-    void ApplyLineupSlotsToClubLineupLocked(std::vector<ProtoField>& club_lineup_fields,
-                                            std::set<int64_t>& out_active_starters) const {
+    struct OwnedCardEvalMeta {
+        int64_t instance_id   = 0;
+        int64_t card_def_id   = 0;
+        int32_t effective_ovr = 85;
+        uint8_t position      = 14;
+        int32_t player_bio_id = 0;
+        int32_t level         = 0;
+        int32_t rank          = 0;
+        int64_t base_price    = 10000LL;
+    };
+
+    bool GetOwnedCardEvalMetaLocked(int64_t inst_id, OwnedCardEvalMeta& out) const {
+        if (inst_id <= 0 || sold_card_instance_ids_.count(inst_id) > 0) return false;
+        int64_t cid = 0;
+        for (const auto& c : extra_cards_) {
+            if (c.instance_id == inst_id) {
+                cid = c.card_def_id;
+                break;
+            }
+        }
+        if (cid == 0) {
+            auto tit = template_cards_.find(inst_id);
+            if (tit != template_cards_.end()) {
+                for (const auto& pf : tit->second) {
+                    if (pf.field_num == 2 && pf.wire_type == 0) {
+                        cid = pf.SignedVarint();
+                        break;
+                    }
+                }
+            }
+        }
+        if (cid <= 0) return false;
+
+        const auto [lvl, rnk] = GetCardLevelAndRankLocked(inst_id);
+        out.instance_id = inst_id;
+        out.card_def_id = cid;
+        out.level = lvl;
+        out.rank = rnk;
+
+        auto cit = player_catalog_.find(cid);
+        if (cit != player_catalog_.end()) {
+            out.effective_ovr = static_cast<int32_t>(cit->second.ovr) + rnk;
+            out.position = cit->second.position;
+            out.player_bio_id = cit->second.player_bio_id;
+            out.base_price = cit->second.base_price;
+        } else {
+            auto pit = card_prices_.find(cid);
+            out.base_price = (pit != card_prices_.end()) ? pit->second : 20000000LL;
+            out.effective_ovr = ((out.base_price >= 400000000LL) ? 121 : (out.base_price >= 50000000LL ? 115 : 110)) + rnk;
+            out.position = 14U;
+            out.player_bio_id = static_cast<int32_t>(1000000LL + (cid % 89000000LL));
+        }
+        return true;
+    }
+
+    static uint8_t CanonicalFifaPosForSlotF6(int64_t slot_f6) {
+        switch (slot_f6) {
+            case 0:  return 0;
+            case 2:  return 2;
+            case 3:  return 3;
+            case 4:
+            case 5:
+            case 6:
+            case 9:  return 5;
+            case 7:  return 7;
+            case 8:  return 8;
+            case 10:
+            case 11: return 10;
+            case 12: return 12;
+            case 13:
+            case 14:
+            case 15: return 14;
+            case 16: return 16;
+            case 18: return 18;
+            case 21: return 21;
+            case 23: return 23;
+            case 24:
+            case 25:
+            case 26: return 25;
+            case 27: return 27;
+            default: return 14;
+        }
+    }
+
+    static bool AreNaturalAltPositions(uint8_t card_pos, uint8_t target_pos) {
+        if (card_pos == target_pos) return true;
+        if ((card_pos == 2 || card_pos == 3) && (target_pos == 2 || target_pos == 3)) return true;
+        if ((card_pos == 7 || card_pos == 8) && (target_pos == 7 || target_pos == 8)) return true;
+        if (card_pos == 5 && (target_pos == 3 || target_pos == 7 || target_pos == 10)) return true;
+        if ((card_pos == 3 || card_pos == 7) && target_pos == 5) return true;
+        if ((card_pos == 10 || card_pos == 14 || card_pos == 18) &&
+            (target_pos == 10 || target_pos == 14 || target_pos == 18)) return true;
+        if ((card_pos == 12 || card_pos == 23) && (target_pos == 12 || target_pos == 23 || target_pos == 14)) return true;
+        if ((card_pos == 16 || card_pos == 27) && (target_pos == 16 || target_pos == 27 || target_pos == 14)) return true;
+        if ((card_pos == 21 || card_pos == 25 || card_pos == 23 || card_pos == 27) &&
+            (target_pos == 21 || target_pos == 25 || target_pos == 23 || target_pos == 27 || target_pos == 18)) return true;
+        return false;
+    }
+
+    static int64_t ScoreCardForStarterSlot(const OwnedCardEvalMeta& c, int64_t slot_f6) {
+        const uint8_t target_pos = CanonicalFifaPosForSlotF6(slot_f6);
+        const int64_t price_tiebreak = std::min<int64_t>(99LL, c.base_price / 25000000LL);
+        const int64_t base = static_cast<int64_t>(c.effective_ovr) * 1000LL +
+                             static_cast<int64_t>(c.level) * 5LL +
+                             price_tiebreak;
+        if (target_pos == 0) {
+            return (c.position == 0) ? (base + 500LL) : (base - 90000LL);
+        }
+        if (c.position == 0) {
+            return base - 95000LL;
+        }
+        if (c.position == target_pos) {
+            return base + 400LL;
+        }
+        if (AreNaturalAltPositions(c.position, target_pos)) {
+            return base - 1000LL + 250LL;
+        }
+        if (FifaPosToGroupMask(c.position) == FifaPosToGroupMask(target_pos)) {
+            return base - 2000LL + 100LL;
+        }
+        return base - 6000LL;
+    }
+
+    std::vector<int64_t> GetTemplateSlotF6OrderLocked() const {
+        std::vector<int64_t> slot_f6s;
+        const std::string tpl = FindTemplateLocked("game/user/roster", "game/user/roster");
+        std::vector<ProtoField> top;
+        if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
+            for (const auto& f : top) {
+                if (f.field_num == 3 && f.wire_type == 3) {
+                    for (const auto& lf : f.group_fields) {
+                        if (lf.field_num == 1 && lf.wire_type == 3) {
+                            for (const auto& sg : lf.group_fields) {
+                                if (sg.field_num == 1 && sg.wire_type == 3) {
+                                    for (const auto& sf : sg.group_fields) {
+                                        if (sf.field_num == 6 && sf.wire_type == 0) {
+                                            slot_f6s.push_back(sf.SignedVarint());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (slot_f6s.empty()) {
+            slot_f6s = {0, 3, 4, 6, 7, 13, 15, 18, 23, 25, 27};
+        }
+        return slot_f6s;
+    }
+
+    void ComputeBestLineupAssignmentLocked(const std::vector<int64_t>& slot_f6_order,
+                                           std::unordered_map<int64_t, int64_t>& out_starters_by_f6,
+                                           std::vector<int64_t>& out_bench_7) const {
+        out_starters_by_f6.clear();
+        out_bench_7.clear();
+
+        std::vector<OwnedCardEvalMeta> all_owned;
+        all_owned.reserve(template_cards_.size() + extra_cards_.size());
+        std::unordered_set<int64_t> seen_inst;
+
+        for (const auto& kv : template_cards_) {
+            if (!seen_inst.insert(kv.first).second) continue;
+            OwnedCardEvalMeta m;
+            if (GetOwnedCardEvalMetaLocked(kv.first, m)) all_owned.push_back(m);
+        }
+        for (const auto& ec : extra_cards_) {
+            if (!seen_inst.insert(ec.instance_id).second) continue;
+            OwnedCardEvalMeta m;
+            if (GetOwnedCardEvalMetaLocked(ec.instance_id, m)) all_owned.push_back(m);
+        }
+
+        std::vector<int64_t> ordered_slots = slot_f6_order;
+        std::stable_sort(ordered_slots.begin(), ordered_slots.end(), [](int64_t a, int64_t b) {
+            return (a == 0) > (b == 0);
+        });
+
+        std::unordered_set<int64_t> used_inst;
+        std::unordered_set<int32_t> used_bios;
+
+        for (int64_t sf6 : ordered_slots) {
+            int64_t best_score = -999999999LL;
+            const OwnedCardEvalMeta* best_card = nullptr;
+            for (const auto& c : all_owned) {
+                if (used_inst.count(c.instance_id) > 0) continue;
+                if (c.player_bio_id != 0 && used_bios.count(c.player_bio_id) > 0) continue;
+                const int64_t sc = ScoreCardForStarterSlot(c, sf6);
+                if (sc > best_score || (sc == best_score && best_card != nullptr && c.instance_id > best_card->instance_id)) {
+                    best_score = sc;
+                    best_card = &c;
+                }
+            }
+            if (best_card != nullptr) {
+                out_starters_by_f6[sf6] = best_card->instance_id;
+                used_inst.insert(best_card->instance_id);
+                if (best_card->player_bio_id != 0) used_bios.insert(best_card->player_bio_id);
+            }
+        }
+
+        std::vector<const OwnedCardEvalMeta*> rem;
+        rem.reserve(all_owned.size());
+        for (const auto& c : all_owned) {
+            if (used_inst.count(c.instance_id) > 0) continue;
+            rem.push_back(&c);
+        }
+        std::sort(rem.begin(), rem.end(), [](const OwnedCardEvalMeta* a, const OwnedCardEvalMeta* b) {
+            if (a->effective_ovr != b->effective_ovr) return a->effective_ovr > b->effective_ovr;
+            if (a->base_price != b->base_price) return a->base_price > b->base_price;
+            return a->instance_id > b->instance_id;
+        });
+
+        const size_t bench_cap = std::max<size_t>(7U, template_bench_ids_.size());
+        for (const auto* c : rem) {
+            if (out_bench_7.size() >= bench_cap) break;
+            if (c->player_bio_id != 0 && used_bios.count(c->player_bio_id) > 0) continue;
+            out_bench_7.push_back(c->instance_id);
+            used_inst.insert(c->instance_id);
+            if (c->player_bio_id != 0) used_bios.insert(c->player_bio_id);
+        }
+    }
+
+    void ApplyLineupSlotsToClubLineupLocked(
+        std::vector<ProtoField>& club_lineup_fields,
+        std::set<int64_t>& out_active_starters,
+        std::set<int64_t>& out_active_bench,
+        const std::unordered_map<int64_t, int64_t>* custom_starter_map = nullptr,
+        bool populate_best_lineup_f16 = true) const {
         if (!lineup_name_.empty()) {
             pb::UpsertString(club_lineup_fields, 11, lineup_name_);
+        }
+        int64_t eff_gameplan_id = (active_gameplan_id_ > 0) ? active_gameplan_id_ : 53LL;
+        for (const auto& f : club_lineup_fields) {
+            if (f.field_num == 13 && f.wire_type == 0 && active_gameplan_id_ <= 0 && f.SignedVarint() > 0) {
+                eff_gameplan_id = f.SignedVarint();
+            }
         }
         if (active_gameplan_id_ > 0) {
             pb::UpsertVarint(club_lineup_fields, 13, active_gameplan_id_);
         }
+
+        std::vector<ProtoField> raw_template_snapshot;
+        if (populate_best_lineup_f16) {
+            raw_template_snapshot = club_lineup_fields;
+        }
+
+        std::vector<int64_t> slot_f6_order;
+        std::map<int64_t, int64_t> active_slot_to_inst;
+        int64_t sum_all_ovr = 0, cnt_all = 0;
+        int64_t sum_att_ovr = 0, cnt_att = 0;
+        int64_t sum_mid_ovr = 0, cnt_mid = 0;
+        int64_t sum_def_ovr = 0, cnt_def = 0;
+        std::unordered_set<int32_t> starter_bios;
+
+        size_t bench_idx = 0;
         for (auto& slot_grp : club_lineup_fields) {
             if (slot_grp.field_num == 1 && slot_grp.wire_type == 3) {
                 int64_t orig_inst_id = -1;
@@ -3346,22 +4678,31 @@ private:
                         }
                     }
                 }
+                if (slot_f6 >= 0) slot_f6_order.push_back(slot_f6);
 
                 int64_t eff_inst_id = orig_inst_id;
-                if (slot_f6 >= 0) {
-                    auto sit = lineup_slot_overrides_.find(slot_f6);
-                    if (sit != lineup_slot_overrides_.end()) eff_inst_id = sit->second;
-                }
-                if (eff_inst_id == orig_inst_id) {
-                    auto oit = lineup_overrides_.find(orig_inst_id);
-                    if (oit != lineup_overrides_.end()) eff_inst_id = oit->second;
-                    if (slot_pos >= 0) {
-                        auto pit = lineup_overrides_.find(-1000LL - slot_pos);
-                        if (pit != lineup_overrides_.end()) eff_inst_id = pit->second;
+                if (custom_starter_map != nullptr && slot_f6 >= 0) {
+                    auto cit = custom_starter_map->find(slot_f6);
+                    if (cit != custom_starter_map->end()) eff_inst_id = cit->second;
+                } else {
+                    if (slot_f6 >= 0) {
+                        auto sit = lineup_slot_overrides_.find(slot_f6);
+                        if (sit != lineup_slot_overrides_.end()) eff_inst_id = sit->second;
+                    }
+                    if (eff_inst_id == orig_inst_id) {
+                        auto oit = lineup_overrides_.find(orig_inst_id);
+                        if (oit != lineup_overrides_.end()) eff_inst_id = oit->second;
+                        if (slot_pos >= 0) {
+                            auto pit = lineup_overrides_.find(-1000LL - slot_pos);
+                            if (pit != lineup_overrides_.end()) eff_inst_id = pit->second;
+                        }
                     }
                 }
+                if (sold_card_instance_ids_.count(eff_inst_id) > 0) {
+                    eff_inst_id = orig_inst_id;
+                }
 
-                std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_inst_id, true);
+                std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_inst_id, true, true);
                 if (!resolved.empty()) {
                     for (auto& sf : slot_grp.group_fields) {
                         if (sf.field_num == 2 && sf.wire_type == 3) {
@@ -3370,20 +4711,69 @@ private:
                         }
                     }
                     out_active_starters.insert(eff_inst_id);
+                    if (slot_f6 >= 0) active_slot_to_inst[slot_f6] = eff_inst_id;
                 } else if (orig_inst_id > 0) {
                     out_active_starters.insert(orig_inst_id);
+                    eff_inst_id = orig_inst_id;
+                    if (slot_f6 >= 0) active_slot_to_inst[slot_f6] = orig_inst_id;
                 }
-            } else if (slot_grp.field_num == 26 && slot_grp.wire_type == 3) {
-                int64_t sub_inst_id = -1;
+
+                OwnedCardEvalMeta meta;
+                if (GetOwnedCardEvalMetaLocked(eff_inst_id, meta)) {
+                    if (meta.player_bio_id != 0) starter_bios.insert(meta.player_bio_id);
+                    sum_all_ovr += meta.effective_ovr;
+                    ++cnt_all;
+                    const uint16_t lmask = FifaPosToGroupMask(CanonicalFifaPosForSlotF6(slot_f6));
+                    if (lmask == kPosGrpAtt) { sum_att_ovr += meta.effective_ovr; ++cnt_att; }
+                    else if (lmask == kPosGrpMid) { sum_mid_ovr += meta.effective_ovr; ++cnt_mid; }
+                    else { sum_def_ovr += meta.effective_ovr; ++cnt_def; }
+                }
+            }
+        }
+
+        for (auto& slot_grp : club_lineup_fields) {
+            if (slot_grp.field_num == 26 && slot_grp.wire_type == 3) {
+                int64_t orig_sub_id = -1;
                 for (const auto& sf : slot_grp.group_fields) {
                     if (sf.field_num == 2 && sf.wire_type == 3) {
                         for (const auto& pf : sf.group_fields) {
-                            if (pf.field_num == 1 && pf.wire_type == 0) sub_inst_id = pf.SignedVarint();
+                            if (pf.field_num == 1 && pf.wire_type == 0) orig_sub_id = pf.SignedVarint();
                         }
                     }
                 }
-                if (sub_inst_id > 0 && card_upgrades_.count(sub_inst_id) > 0) {
-                    std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(sub_inst_id, true);
+                int64_t eff_sub_id = (bench_idx < bench_overrides_.size())
+                    ? bench_overrides_[bench_idx]
+                    : orig_sub_id;
+                ++bench_idx;
+
+                OwnedCardEvalMeta sub_meta;
+                const bool sub_conflict =
+                    eff_sub_id <= 0 ||
+                    sold_card_instance_ids_.count(eff_sub_id) > 0 ||
+                    out_active_starters.count(eff_sub_id) > 0 ||
+                    out_active_bench.count(eff_sub_id) > 0 ||
+                    (GetOwnedCardEvalMetaLocked(eff_sub_id, sub_meta) &&
+                     sub_meta.player_bio_id != 0 &&
+                     starter_bios.count(sub_meta.player_bio_id) > 0);
+
+                if (sub_conflict) {
+                    eff_sub_id = -1;
+                    for (const auto& kv : template_cards_) {
+                        if (sold_card_instance_ids_.count(kv.first) > 0 ||
+                            out_active_starters.count(kv.first) > 0 ||
+                            out_active_bench.count(kv.first) > 0) continue;
+                        OwnedCardEvalMeta cand;
+                        if (GetOwnedCardEvalMetaLocked(kv.first, cand) &&
+                            (cand.player_bio_id == 0 || starter_bios.count(cand.player_bio_id) == 0)) {
+                            eff_sub_id = kv.first;
+                            sub_meta = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (eff_sub_id > 0) {
+                    std::vector<ProtoField> resolved = ResolvePlayerCardFieldsLocked(eff_sub_id, true, false);
                     if (!resolved.empty()) {
                         for (auto& sf : slot_grp.group_fields) {
                             if (sf.field_num == 2 && sf.wire_type == 3) {
@@ -3391,36 +4781,108 @@ private:
                                 break;
                             }
                         }
+                        out_active_bench.insert(eff_sub_id);
+                        if (GetOwnedCardEvalMetaLocked(eff_sub_id, sub_meta)) {
+                            if (sub_meta.player_bio_id != 0) starter_bios.insert(sub_meta.player_bio_id);
+                            sum_all_ovr += sub_meta.effective_ovr;
+                            ++cnt_all;
+                        }
                     }
                 }
             }
         }
+
+        const auto ceil_avg = [](int64_t s, int64_t n, int64_t fb) -> int64_t {
+            return (n > 0) ? ((s + n - 1LL) / n) : fb;
+        };
+        const int64_t total_ovr = ceil_avg(sum_all_ovr, cnt_all, 113LL);
+        const int64_t att_ovr   = ceil_avg(sum_att_ovr, cnt_att, total_ovr);
+        const int64_t mid_ovr   = ceil_avg(sum_mid_ovr, cnt_mid, total_ovr);
+        const int64_t def_ovr   = ceil_avg(sum_def_ovr, cnt_def, total_ovr);
+
+        pb::UpsertVarint(club_lineup_fields, 2, total_ovr);
+        pb::UpsertVarint(club_lineup_fields, 3, att_ovr);
+        pb::UpsertVarint(club_lineup_fields, 4, mid_ovr);
+        pb::UpsertVarint(club_lineup_fields, 5, def_ovr);
+        pb::UpsertVarint(club_lineup_fields, 8, 1LL);
+        pb::UpsertVarint(club_lineup_fields, 17, 1LL);
+
+        for (auto& f : club_lineup_fields) {
+            if (f.field_num == 6 && f.wire_type == 3) {
+                pb::UpsertVarint(f.group_fields, 1, eff_gameplan_id);
+                pb::UpsertVarint(f.group_fields, 2, total_ovr);
+            } else if (f.field_num == 22 && f.wire_type == 3) {
+                pb::UpsertVarint(f.group_fields, 1, total_ovr);
+            } else if (f.field_num == 31 && f.wire_type == 3) {
+                pb::RemoveField(f.group_fields, 4);
+                for (const auto& [sf6, s_inst] : active_slot_to_inst) {
+                    f.group_fields.push_back(ProtoField::MakeGroup(4, {
+                        ProtoField::MakeVarint(1, sf6),
+                        ProtoField::MakeVarint(2, s_inst),
+                    }));
+                }
+            }
+        }
+
+        if (populate_best_lineup_f16 && !slot_f6_order.empty()) {
+            std::unordered_map<int64_t, int64_t> best_starters;
+            std::vector<int64_t> best_bench;
+            ComputeBestLineupAssignmentLocked(slot_f6_order, best_starters, best_bench);
+
+            std::vector<ProtoField> best_lu = std::move(raw_template_snapshot);
+            pb::RemoveField(best_lu, 9);
+            pb::RemoveField(best_lu, 16);
+            pb::RemoveField(best_lu, 26);
+            pb::RemoveField(best_lu, 27);
+            pb::RemoveField(best_lu, 29);
+            pb::RemoveField(best_lu, 30);
+            pb::RemoveField(best_lu, 31);
+
+            std::set<int64_t> dummy_s, dummy_b;
+            ApplyLineupSlotsToClubLineupLocked(best_lu, dummy_s, dummy_b, &best_starters, false);
+
+            bool replaced_f16 = false;
+            for (auto& f : club_lineup_fields) {
+                if (f.field_num == 16 && f.wire_type == 3) {
+                    f.group_fields = std::move(best_lu);
+                    replaced_f16 = true;
+                    break;
+                }
+            }
+            if (!replaced_f16) {
+                club_lineup_fields.push_back(ProtoField::MakeGroup(16, std::move(best_lu)));
+            }
+        }
     }
 
-    std::vector<ProtoField> BuildUserRosterFieldsLocked() const {
+    std::vector<ProtoField> BuildUserRosterFieldsLocked(bool include_active_lineup_f2 = true) const {
         const std::string tpl = FindTemplateLocked("game/user/roster", "game/user/roster");
         std::vector<ProtoField> top;
         if (!tpl.empty() && pb::ParseMessage(tpl, top)) {
-            // Pass 1: Update f3 (LineupContainer) and collect currently active 11 starter card instance IDs
             std::set<int64_t> active_starters;
+            std::set<int64_t> active_bench;
+            std::vector<ProtoField> active_club_lineup_copy;
+
             for (auto& f : top) {
                 if (f.field_num == 3 && f.wire_type == 3) {
                     for (auto& lf : f.group_fields) {
                         if (lf.field_num == 1 && lf.wire_type == 3) {
-                            ApplyLineupSlotsToClubLineupLocked(lf.group_fields, active_starters);
+                            ApplyLineupSlotsToClubLineupLocked(lf.group_fields, active_starters, active_bench);
+                            if (active_club_lineup_copy.empty()) {
+                                active_club_lineup_copy = lf.group_fields;
+                            }
                         }
                     }
                 }
             }
 
-            // Pass 2: Update f1 (Roster reserve pool): remove sold/starter cards, return benched starters, append extra cards
             bool patched_f1 = false;
             for (auto& f : top) {
                 if (f.field_num == 1 && f.wire_type == 3) {
                     patched_f1 = true;
                     std::set<int64_t> f1_present_ids;
                     std::vector<ProtoField> rebuilt_f1;
-                    rebuilt_f1.reserve(f.group_fields.size() + extra_cards_.size() + 12);
+                    rebuilt_f1.reserve(template_cards_.size() + extra_cards_.size() + 4);
 
                     for (auto& cf : f.group_fields) {
                         if (cf.field_num == 1 && cf.wire_type == 3) {
@@ -3429,16 +4891,18 @@ private:
                                 if (pf.field_num == 1 && pf.wire_type == 0) inst_id = pf.SignedVarint();
                             }
                             if (inst_id > 0 &&
-                                (sold_card_instance_ids_.count(inst_id) > 0 || active_starters.count(inst_id) > 0)) {
+                                (sold_card_instance_ids_.count(inst_id) > 0 ||
+                                 active_starters.count(inst_id) > 0 ||
+                                 active_bench.count(inst_id) > 0)) {
                                 continue;
                             }
                             if (inst_id > 0) {
-                                auto uit = card_upgrades_.find(inst_id);
-                                if (uit != card_upgrades_.end()) {
-                                    pb::UpsertVarint(cf.group_fields, 5, uit->second.first);
-                                    pb::UpsertVarint(cf.group_fields, 6, uit->second.second);
+                                auto card_fields = ResolvePlayerCardFieldsLocked(inst_id, false, false);
+                                if (!card_fields.empty()) {
+                                    rebuilt_f1.push_back(ProtoField::MakeGroup(1, std::move(card_fields)));
+                                    f1_present_ids.insert(inst_id);
+                                    continue;
                                 }
-                                f1_present_ids.insert(inst_id);
                             }
                             rebuilt_f1.push_back(std::move(cf));
                         } else if (cf.field_num != 2) {
@@ -3446,25 +4910,27 @@ private:
                         }
                     }
 
-                    // Return any original template starters that were swapped off the starting 11 back into f1 reserve pool
-                    for (int64_t orig_starter : template_starter_ids_) {
-                        if (active_starters.count(orig_starter) == 0 &&
-                            sold_card_instance_ids_.count(orig_starter) == 0 &&
-                            f1_present_ids.count(orig_starter) == 0) {
-                            auto card_fields = ResolvePlayerCardFieldsLocked(orig_starter, false);
+                    for (const auto& kv : template_cards_) {
+                        const int64_t orig_id = kv.first;
+                        if (active_starters.count(orig_id) == 0 &&
+                            active_bench.count(orig_id) == 0 &&
+                            sold_card_instance_ids_.count(orig_id) == 0 &&
+                            f1_present_ids.count(orig_id) == 0) {
+                            auto card_fields = ResolvePlayerCardFieldsLocked(orig_id, false, false);
                             if (!card_fields.empty()) {
                                 rebuilt_f1.push_back(ProtoField::MakeGroup(1, std::move(card_fields)));
-                                f1_present_ids.insert(orig_starter);
+                                f1_present_ids.insert(orig_id);
                             }
                         }
                     }
 
-                    // Append extra Superstar cards that are not sold and not currently in the starting 11
                     for (const auto& c : extra_cards_) {
                         if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
                         if (active_starters.count(c.instance_id) > 0) continue;
+                        if (active_bench.count(c.instance_id) > 0) continue;
                         if (f1_present_ids.count(c.instance_id) > 0) continue;
-                        rebuilt_f1.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+                        rebuilt_f1.push_back(
+                            ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false, false)));
                         f1_present_ids.insert(c.instance_id);
                     }
 
@@ -3476,27 +4942,87 @@ private:
                 std::vector<ProtoField> rgrp;
                 for (const auto& c : extra_cards_) {
                     if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
-                    if (active_starters.count(c.instance_id) > 0) continue;
-                    rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+                    if (active_starters.count(c.instance_id) > 0 || active_bench.count(c.instance_id) > 0) continue;
+                    rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false, false)));
                 }
                 rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
                 top.insert(top.begin(), ProtoField::MakeGroup(1, std::move(rgrp)));
             }
+
+            pb::RemoveField(top, 2);
+            if (include_active_lineup_f2 && !active_club_lineup_copy.empty()) {
+                auto f3_it = std::find_if(top.begin(), top.end(), [](const ProtoField& f) {
+                    return f.field_num == 3 && f.wire_type == 3;
+                });
+                top.insert(f3_it, ProtoField::MakeGroup(2, std::move(active_club_lineup_copy)));
+            }
             return top;
         }
 
-        // Fallback minimal valid Roster
         std::vector<ProtoField> rgrp;
         for (const auto& c : extra_cards_) {
             if (sold_card_instance_ids_.count(c.instance_id) > 0) continue;
-            rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false)));
+            rgrp.push_back(ProtoField::MakeGroup(1, ResolvePlayerCardFieldsLocked(c.instance_id, false, false)));
         }
         rgrp.push_back(ProtoField::MakeVarint(2, next_card_instance_id_));
         return {ProtoField::MakeGroup(1, std::move(rgrp))};
     }
 
     std::string BuildUserRosterResponseLocked() const {
-        return pb::SerializeMessage(BuildUserRosterFieldsLocked());
+        return pb::SerializeMessage(BuildUserRosterFieldsLocked(true));
+    }
+
+    std::string HandleRefreshBestLineupsLocked() const {
+        const auto roster_lineup = BuildUserRosterFieldsLocked(false);
+        for (const auto& f : roster_lineup) {
+            if (f.field_num == 3 && f.wire_type == 3) {
+                return pb::SerializeMessage(f.group_fields);
+            }
+        }
+        return {};
+    }
+
+    std::string HandleAutoBuildBestLineupLocked(const std::string& path) {
+        const auto slot_f6s = GetTemplateSlotF6OrderLocked();
+        std::unordered_map<int64_t, int64_t> best_starters;
+        std::vector<int64_t> best_bench;
+        ComputeBestLineupAssignmentLocked(slot_f6s, best_starters, best_bench);
+
+        const bool bench_only = (path.find("/substitute/setBest") != std::string::npos);
+        if (!bench_only && !best_starters.empty()) {
+            lineup_overrides_.clear();
+            for (const auto& [sf6, inst_id] : best_starters) {
+                lineup_slot_overrides_[sf6] = inst_id;
+            }
+        }
+        if (!best_bench.empty()) {
+            bench_overrides_ = std::move(best_bench);
+        }
+        SaveStateToDiskLocked();
+        return BuildUserRosterResponseLocked();
+    }
+
+    std::string HandleSubstituteMutationLocked(const std::string& path) {
+        const size_t p_pos = path.find("/position/");
+        const size_t c_pos = path.find("/cardId/");
+        if (p_pos != std::string::npos && c_pos != std::string::npos && p_pos < c_pos) {
+            try {
+                const size_t idx_start = p_pos + std::strlen("/position/");
+                const size_t sub_idx = static_cast<size_t>(
+                    std::clamp<int>(std::stoi(path.substr(idx_start, c_pos - idx_start)), 0, 6));
+                const int64_t new_inst = std::stoll(path.substr(c_pos + std::strlen("/cardId/")));
+                if (bench_overrides_.size() < 7U) {
+                    bench_overrides_ = template_bench_ids_;
+                    if (bench_overrides_.size() < 7U) bench_overrides_.resize(7U, 0LL);
+                }
+                if (new_inst > 0 && sub_idx < bench_overrides_.size()) {
+                    bench_overrides_[sub_idx] = new_inst;
+                    SaveStateToDiskLocked();
+                }
+            } catch (...) {
+            }
+        }
+        return BuildUserRosterResponseLocked();
     }
 
     std::string BuildClubLineupOnlyResponseLocked() const {
@@ -3504,8 +5030,8 @@ private:
             "game/user/lineup/1190227809393352704", "game/user/lineup/1190227809393352704");
         std::vector<ProtoField> club_fields;
         if (!tpl.empty() && pb::ParseMessage(tpl, club_fields)) {
-            std::set<int64_t> dummy_starters;
-            ApplyLineupSlotsToClubLineupLocked(club_fields, dummy_starters);
+            std::set<int64_t> dummy_starters, dummy_bench;
+            ApplyLineupSlotsToClubLineupLocked(club_fields, dummy_starters, dummy_bench);
             return pb::SerializeMessage(club_fields);
         }
         return tpl;
@@ -3674,12 +5200,12 @@ private:
             ProtoField::MakeVarint(2, exchange_num),
         };
         for (int32_t i = 0; i < exchange_num; ++i) {
-            const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
+            const OwnedPlayerCard star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(116, 125), 4);
             awarded.push_back(star);
-            out.push_back(ProtoField::MakeGroup(3, BuildPlayerCardFields(star, false)));
+            out.push_back(ProtoField::MakeGroup(3, BuildPlayerCardFields(star, false, false)));
         }
         coins_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(exchange_id, awarded);
+        QueueDirectPlayerRevealNotificationLocked(exchange_id, awarded);
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return pb::SerializeMessage(out);
@@ -4156,7 +5682,9 @@ private:
                 }));
             }
         }
-        HandleQuestOrBonusClaimLocked();
+        DeliverPureCurrencyRewardNotificationLocked(0LL, {{kCurrencyCashGems, 500LL}, {kCurrencyCoin, 250000LL}});
+        QueueUserSnapshotNotificationLocked();
+        SaveStateToDiskLocked();
         return pb::SerializeMessage(results);
     }
 
@@ -4284,10 +5812,9 @@ private:
                 sold_card_instance_ids_.insert(f.SignedVarint());
             }
         }
-        const OwnedPlayerCard bonus_star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 3);
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(dismantle_id, {bonus_star});
+        DeliverPureCurrencyRewardNotificationLocked(dismantle_id, {{-755027055LL, 150LL}, {kCurrencyCoin, 500000LL}});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
 
@@ -4328,7 +5855,7 @@ private:
             return {};
         }
         if (path == "game/starScout/refresh") {
-            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
+            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked(118, 125);
             SaveStateToDiskLocked();
             return pb::SerializeMessage({
                 ProtoField::MakeGroup(1, build_scout_info_fields()),
@@ -4339,9 +5866,9 @@ private:
             coins_ = kRichCurrencyCap;
             gems_ = kRichCurrencyCap;
             fc_points_ = kRichCurrencyCap;
-            QueuePackRewardNotificationLocked(7700001LL, {signed_star});
+            QueueDirectPlayerRevealNotificationLocked(7700001LL, {signed_star});
             QueueUserSnapshotNotificationLocked();
-            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked();
+            current_scout_card_def_id_ = NextSuperstarCardDefIdLocked(118, 125);
             SaveStateToDiskLocked();
             return pb::SerializeMessage({
                 ProtoField::MakeGroup(2, build_scout_info_fields()),
@@ -4393,7 +5920,9 @@ private:
                 if (f.field_num == 1 && f.wire_type == 0) season_id = f.SignedVarint();
                 else if (f.field_num == 2 && f.wire_type == 0) badge_id = f.SignedVarint();
             }
-            HandleQuestOrBonusClaimLocked();
+            DeliverPureCurrencyRewardNotificationLocked(0LL, {{kCurrencyCashGems, 500LL}});
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
             return pb::SerializeMessage({
                 ProtoField::MakeVarint(1, season_id),
                 ProtoField::MakeVarint(2, badge_id),
@@ -4405,7 +5934,9 @@ private:
             for (const auto& f : pb::ParseRequestPayload(plain_req)) {
                 if (f.field_num == 1 && f.wire_type == 0) season_id = f.SignedVarint();
             }
-            HandleQuestOrBonusClaimLocked();
+            DeliverPureCurrencyRewardNotificationLocked(0LL, {{kCurrencyCashGems, 1000LL}});
+            QueueUserSnapshotNotificationLocked();
+            SaveStateToDiskLocked();
             return pb::SerializeMessage({
                 ProtoField::MakeVarint(1, season_id),
                 ProtoField::MakeVarint(2, 100LL),
@@ -4560,12 +6091,10 @@ private:
                 resp = it->second;
             }
         }
-        // Grant match victory Superstar reward + full currency refill!
-        const OwnedPlayerCard win_star = AddCardToRosterLocked(NextSuperstarCardDefIdLocked(), 4);
         coins_ = kRichCurrencyCap;
         gems_ = kRichCurrencyCap;
         fc_points_ = kRichCurrencyCap;
-        QueuePackRewardNotificationLocked(8800777LL, {win_star});
+        DeliverPureCurrencyRewardNotificationLocked(0LL, {{kCurrencyCoin, 250000LL}, {-1232482753LL, 100LL}});
         QueueUserSnapshotNotificationLocked();
         SaveStateToDiskLocked();
         return resp;
@@ -4707,7 +6236,8 @@ private:
             const std::string disk_schema = j.value("schema_version", std::string(""));
             unlocked_keys_ = baseline_unlock_keys_;
             EnsureMandatoryUnlockKeysLocked();
-            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4" || disk_schema == "2.0.5" || disk_schema == "2.0.6") &&
+            if ((disk_schema == "2.0.3" || disk_schema == "2.0.4" || disk_schema == "2.0.5" ||
+                 disk_schema == "2.0.6" || disk_schema == "2.0.7") &&
                 j.contains("unlocked_keys") && j["unlocked_keys"].is_array()) {
                 for (const auto& uk : j["unlocked_keys"]) {
                     if (uk.is_string()) {
@@ -4797,6 +6327,65 @@ private:
                     if (coid.is_number_integer()) claimed_cumulative_objectives_.insert(coid.get<int64_t>());
                 }
             }
+            if (j.contains("bench_overrides") && j["bench_overrides"].is_array()) {
+                bench_overrides_.clear();
+                for (const auto& bid : j["bench_overrides"]) {
+                    if (bid.is_number_integer()) bench_overrides_.push_back(bid.get<int64_t>());
+                }
+            }
+            if (j.contains("recent_drawn_card_defs") && j["recent_drawn_card_defs"].is_array()) {
+                recent_drawn_card_defs_.clear();
+                for (const auto& rcid : j["recent_drawn_card_defs"]) {
+                    if (rcid.is_number_integer()) recent_drawn_card_defs_.push_back(rcid.get<int64_t>());
+                }
+                while (recent_drawn_card_defs_.size() > 64U) recent_drawn_card_defs_.pop_front();
+            }
+            if (j.contains("custom_currency_balances") && j["custom_currency_balances"].is_object()) {
+                custom_currency_balances_.clear();
+                for (auto it = j["custom_currency_balances"].begin(); it != j["custom_currency_balances"].end(); ++it) {
+                    try {
+                        if (it.value().is_number_integer()) {
+                            custom_currency_balances_[std::stoll(it.key())] = it.value().get<int64_t>();
+                        }
+                    } catch (...) {
+                    }
+                }
+            }
+            if (j.contains("pending_unopened_packs") && j["pending_unopened_packs"].is_array()) {
+                pending_unopened_packs_.clear();
+                for (const auto& pk : j["pending_unopened_packs"]) {
+                    if (!pk.is_object()) continue;
+                    PendingUnopenedPack p;
+                    p.source_pack_id = pk.value("source_pack_id", int64_t{0});
+                    p.visual_pack_id = pk.value("visual_pack_id", int64_t{0});
+                    if (pk.contains("cards") && pk["cards"].is_array()) {
+                        for (const auto& ci : pk["cards"]) {
+                            if (!ci.is_object()) continue;
+                            OwnedPlayerCard c;
+                            c.instance_id = ci.value("instance_id", int64_t{0});
+                            c.card_def_id = ci.value("card_def_id", int64_t{0});
+                            c.rank = ci.value("rank", 0);
+                            c.level = ci.value("level", 0);
+                            c.obtained_ms = ci.value("obtained_ms", int64_t{0});
+                            if (c.instance_id > 0 && c.card_def_id > 0) {
+                                p.cards.push_back(c);
+                                next_card_instance_id_ = std::max<int64_t>(next_card_instance_id_, c.instance_id + 1);
+                            }
+                        }
+                    }
+                    if (pk.contains("currencies") && pk["currencies"].is_array()) {
+                        for (const auto& cu : pk["currencies"]) {
+                            if (cu.is_array() && cu.size() == 2U && cu[0].is_number_integer() && cu[1].is_number_integer()) {
+                                p.currencies.emplace_back(cu[0].get<int64_t>(), cu[1].get<int64_t>());
+                            }
+                        }
+                    }
+                    if (p.visual_pack_id != 0 && (!p.cards.empty() || !p.currencies.empty())) {
+                        pending_unopened_packs_[p.visual_pack_id].push_back(std::move(p));
+                    }
+                }
+            }
+            rng_draw_counter_ = j.value("rng_draw_counter", rng_draw_counter_);
         } catch (...) {
         }
     }
@@ -4809,7 +6398,7 @@ private:
             if (!parent.empty()) std::filesystem::create_directories(parent, ec);
 
             nlohmann::json j;
-            j["schema_version"] = "2.0.6";
+            j["schema_version"] = "2.0.7";
             j["club_name"] = util::SanitizeUtf8(club_name_.empty() ? "TranTrong FC" : club_name_);
             j["team_id"] = team_id_;
             j["lineup_name"] = util::SanitizeUtf8(lineup_name_);
@@ -4908,6 +6497,53 @@ private:
                 cco_arr.push_back(coid);
             }
             j["claimed_cumulative_objectives"] = std::move(cco_arr);
+
+            nlohmann::json bo_arr = nlohmann::json::array();
+            for (int64_t bid : bench_overrides_) {
+                bo_arr.push_back(bid);
+            }
+            j["bench_overrides"] = std::move(bo_arr);
+
+            nlohmann::json rd_arr = nlohmann::json::array();
+            for (int64_t rcid : recent_drawn_card_defs_) {
+                rd_arr.push_back(rcid);
+            }
+            j["recent_drawn_card_defs"] = std::move(rd_arr);
+
+            nlohmann::json ccb_obj = nlohmann::json::object();
+            for (const auto& [ccid, amt] : custom_currency_balances_) {
+                if (amt > 0) ccb_obj[std::to_string(ccid)] = amt;
+            }
+            j["custom_currency_balances"] = std::move(ccb_obj);
+
+            nlohmann::json pup_arr = nlohmann::json::array();
+            for (const auto& [vpid, q] : pending_unopened_packs_) {
+                (void)vpid;
+                for (const auto& pk : q) {
+                    nlohmann::json pc_arr = nlohmann::json::array();
+                    for (const auto& c : pk.cards) {
+                        pc_arr.push_back({
+                            {"instance_id", c.instance_id},
+                            {"card_def_id", c.card_def_id},
+                            {"rank", c.rank},
+                            {"level", c.level},
+                            {"obtained_ms", c.obtained_ms},
+                        });
+                    }
+                    nlohmann::json cu_arr = nlohmann::json::array();
+                    for (const auto& [cid, amt] : pk.currencies) {
+                        cu_arr.push_back(nlohmann::json::array({cid, amt}));
+                    }
+                    pup_arr.push_back({
+                        {"source_pack_id", pk.source_pack_id},
+                        {"visual_pack_id", pk.visual_pack_id},
+                        {"cards", std::move(pc_arr)},
+                        {"currencies", std::move(cu_arr)},
+                    });
+                }
+            }
+            j["pending_unopened_packs"] = std::move(pup_arr);
+            j["rng_draw_counter"] = rng_draw_counter_;
             j["credit"] = "Tran Trong";
 
             std::ofstream ofs(state_path_, std::ios::out | std::ios::trunc | std::ios::binary);
@@ -4926,7 +6562,18 @@ private:
     std::unordered_map<std::string, std::string> http_templates_;
     std::unordered_map<int64_t, int64_t> card_prices_;
     std::vector<int64_t> top_superstar_pool_;
-    size_t superstar_cursor_{0};
+
+    std::unordered_map<int64_t, CatalogPlayerEntry> player_catalog_;
+    std::vector<int64_t> catalog_card_ids_;
+    std::unordered_map<int64_t, ExactPackRewardSpec> reward_specs_;
+    std::unordered_set<int64_t> animated_cover_pack_ids_;
+    std::unordered_map<int64_t, std::string> live_cardpack_names_;
+    std::unordered_map<std::string, int64_t> currency_name_to_id_;
+    std::map<int64_t, int64_t> custom_currency_balances_;
+    std::map<int64_t, std::deque<PendingUnopenedPack>> pending_unopened_packs_;
+    std::deque<int64_t> recent_drawn_card_defs_;
+    mutable std::mt19937_64 rng_;
+    uint64_t rng_draw_counter_{0};
 
     std::unordered_map<int64_t, std::vector<int64_t>> offer_reward_packs_;
     std::set<int64_t> starpass_offer_ids_;
@@ -4970,6 +6617,8 @@ private:
     std::set<int64_t> template_roster_ids_;
     std::set<int64_t> template_starter_ids_;
     std::unordered_map<int64_t, int64_t> template_starter_slots_;
+    std::vector<int64_t> template_bench_ids_;
+    std::vector<int64_t> bench_overrides_;
     std::unordered_map<int64_t, std::vector<int64_t>> pending_selectable_packs_;
     std::unordered_map<int64_t, int32_t> pool_draw_counts_;
     std::unordered_map<int64_t, BoxGachaRuntimeState> box_gacha_states_;

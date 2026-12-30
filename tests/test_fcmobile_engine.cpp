@@ -280,7 +280,7 @@ void TestConnectionCloseEofFlush() {
 void TestConfigDomainInterceptionAndRegionRewrite() {
     const auto temp_file = std::filesystem::temp_directory_path() / "fcmobile_cfg_v2.json";
     fcmobile::RuntimeConfig cfg;
-    assert(cfg.schema_version == "2.0.6");
+    assert(cfg.schema_version == "2.0.7");
     assert(cfg.spoof_country_iso2 == "SG");
     assert(cfg.spoof_country_iso3 == "SGP");
     assert(cfg.spoof_mcc == "525");
@@ -300,7 +300,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
 
     assert(cfg.SaveToFile(temp_file.string()));
     const auto loaded = fcmobile::RuntimeConfig::LoadFromFile(temp_file.string());
-    assert(loaded.schema_version == "2.0.6");
+    assert(loaded.schema_version == "2.0.7");
     assert(loaded.spoof_country_iso2 == "SG");
     assert(loaded.IsLocalSandboxMode() == true);
     assert(loaded.ShouldInterceptForLocalSandbox("fcm23-prod-webevent.prod.eacn.ea.com") == true);
@@ -310,7 +310,7 @@ void TestConfigDomainInterceptionAndRegionRewrite() {
     const std::string rewritten = fcmobile::RuntimeConfig::RewriteBlockedRegionQuery(
         "https://api.ea.com/geo/check?app=fcm&country=VN&lang=en&countryCode=vnm");
     assert(rewritten == "https://api.ea.com/geo/check?app=fcm&country=SG&lang=en&countryCode=SG");
-    std::cout << "[PASS]  7/29 RuntimeConfig v2.0.6 domain routing & SG APAC region rewrite verified\n";
+    std::cout << "[PASS]  7/33 RuntimeConfig v2.0.7 domain routing & SG APAC region rewrite verified\n";
 }
 
 // ============================================================================
@@ -648,26 +648,41 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     std::vector<ProtoField> parsed_store;
     assert(pb::ParseMessage(store_bin, parsed_store));
 
-    // 2. Buy previously real-money StarPass bundle (1287081654) + poll notification/unread/777 in same batch!
+    // 2. Buy previously real-money StarPass ticket offer (1287081654 -> 1,000 FIFAVOUCHER + StarPass unlock, ZERO unwanted player cards!)
     const size_t cards_before = engine.OwnedExtraCardCount();
-    const auto buy_res = DecodeServerBatchWireResponse(
+    const auto sp_buy_res = DecodeServerBatchWireResponse(
         engine.HandleBatchRequest(BuildClientBatchWireRequest({
             {"game/store/buy/1287081654?count=2&click_source=MAIN_MENU", "", false},
             {"game/notification/unread/777", "", false},
         })),
         {false, false});
+    assert(sp_buy_res.size() == 2);
+    assert(sp_buy_res[0].first == 200 && !sp_buy_res[0].second.empty());
+    assert(sp_buy_res[1].first == 200 && !sp_buy_res[1].second.empty());
+    assert(engine.OwnedExtraCardCount() == cards_before);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+
+    // 3. Buy converted 123+ Player Bundle (1030448832 -> [1535772336 (123+ Player), 1358692958 (4000 FP + 500 RankUp)]):
+    //    Stage 1 ("Mở gói" Pack Cover): Notification 256 delivers PackItemView { f1=4, f6=1426284143 } + currency sub-pack!
+    const auto buy_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/store/buy/1030448832?count=1&click_source=STORE", "", false},
+            {"game/notification/unread/778", "", false},
+        })),
+        {false, false});
     assert(buy_res.size() == 2);
     assert(buy_res[0].first == 200 && !buy_res[0].second.empty());
     assert(buy_res[1].first == 200 && !buy_res[1].second.empty());
-    assert(engine.OwnedExtraCardCount() == cards_before + 2);
+    assert(engine.OwnedExtraCardCount() == cards_before);
+    assert(engine.PendingUnopenedPackCount() == 1U);
 
-    // Verify notification contains exact 2-level f64.f1.f1 PackItemViewList with PackItemView._type == 2 + f64.f3 _addedPlayerCards!
     std::vector<ProtoField> notifs;
     assert(pb::ParseMessage(buy_res[1].second, notifs));
     bool saw_display_pack_256 = false;
-    bool saw_player_item_type_2 = false;
-    bool saw_f64_f3_added_cards = false;
+    bool saw_unopened_cover_type_4 = false;
+    bool saw_bonus_currency_type_3 = false;
     bool saw_user_260 = false;
+    int64_t unopened_visual_pid = 0;
     int64_t top_cursor_f2 = -1;
     for (const auto& nf : notifs) {
         if (nf.field_num == 2 && nf.wire_type == 0) top_cursor_f2 = nf.SignedVarint();
@@ -684,22 +699,20 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
                                 if (pl.field_num == 1 && pl.wire_type == 3) {
                                     for (const auto& piv : pl.group_fields) {
                                         if (piv.field_num == 1 && piv.wire_type == 3) {
-                                            int64_t itype = 0;
-                                            bool has_pcard = false;
+                                            int64_t itype = 0, vpid = 0;
                                             for (const auto& ivf : piv.group_fields) {
                                                 if (ivf.field_num == 1 && ivf.wire_type == 0) itype = ivf.SignedVarint();
-                                                if (ivf.field_num == 2 && ivf.wire_type == 3) has_pcard = true;
+                                                if (ivf.field_num == 6 && ivf.wire_type == 0) vpid = ivf.SignedVarint();
                                             }
-                                            if (has_pcard) {
-                                                assert(itype == 2LL); // MUST be 2, never 1!
-                                                saw_player_item_type_2 = true;
+                                            if (itype == 4LL && vpid != 0) {
+                                                saw_unopened_cover_type_4 = true;
+                                                unopened_visual_pid = vpid;
                                             }
+                                            if (itype == 3LL) saw_bonus_currency_type_3 = true;
                                         }
                                     }
                                 }
                             }
-                        } else if (df.field_num == 3 && df.wire_type == 3 && !df.group_fields.empty()) {
-                            saw_f64_f3_added_cards = true;
                         }
                     }
                 }
@@ -709,16 +722,50 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
             if (ntype == 260 && has_f29) saw_user_260 = true;
         }
     }
-    assert(top_cursor_f2 == 777LL);
-    assert(saw_display_pack_256 && saw_player_item_type_2 && saw_f64_f3_added_cards && saw_user_260);
+    assert(top_cursor_f2 == 778LL);
+    assert(saw_display_pack_256 && saw_unopened_cover_type_4 && saw_bonus_currency_type_3 && saw_user_260);
+    assert(engine.IsVerifiedAnimatedCoverPack(unopened_visual_pid));
 
-    // 3. Also test Box Gacha (/livebox/c/boxGacha/purchase)
+    // Stage 2: User taps "Mở gói" -> game/card/pack/open2/<visual_pack_id> reveals 123+ OVR player walkout!
+    const auto open_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/card/pack/open2/" + std::to_string(unopened_visual_pid), "", false},
+            {"game/notification/unread/779", "", false},
+        })),
+        {false, false});
+    assert(open_res.size() == 2 && open_res[0].first == 200 && open_res[1].first == 200);
+    assert(engine.OwnedExtraCardCount() == cards_before + 1U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+
+    std::vector<ProtoField> opened_list;
+    assert(pb::ParseMessage(open_res[0].second, opened_list));
+    int64_t drawn_123_cid = 0;
+    for (const auto& f : opened_list) {
+        if (f.field_num == 1 && f.wire_type == 3) {
+            int64_t itype = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) itype = sf.SignedVarint();
+                if (sf.field_num == 2 && sf.wire_type == 3) {
+                    for (const auto& pf : sf.group_fields) {
+                        if (pf.field_num == 2 && pf.wire_type == 0) drawn_123_cid = pf.SignedVarint();
+                    }
+                }
+            }
+            if (drawn_123_cid != 0) assert(itype == 2LL);
+        }
+    }
+    assert(drawn_123_cid != 0 && engine.LookupCardCatalogOvr(drawn_123_cid) >= 123);
+
+    // 4. Test Box Gacha (/livebox/c/boxGacha/purchase -> BoxGacha_WS27_03_reward1 grants 3 exact Draft Tickets 1822894268, 0 random players!)
+    const int64_t tickets_before_bg = engine.LookupCustomCurrencyAdded(1822894268LL);
     int bst = 0;
     std::string bct, bbody;
     engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
     assert(bst == 200 && !bbody.empty());
-    assert(engine.OwnedExtraCardCount() == cards_before + 3);
-    std::cout << "[PASS] 11/17 Store 100-Coin offers, 2-level f64 DisplayPackItems (_type=2 + f64.f3) & BoxGacha verified\n";
+    assert(engine.OwnedExtraCardCount() == cards_before + 1U);
+    assert(engine.LookupCustomCurrencyAdded(1822894268LL) == tickets_before_bg + 3LL);
+    (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/notification/unread/780", "", false}}));
+    std::cout << "[PASS] 11/33 Store 100-Coin offers, 2-stage 'Mo goi' 123+ pack walkout & exact BoxGacha ticket prize verified\n";
 }
 
 void TestFullPremiumStarPassUnlockAndClaimAll() {
@@ -758,8 +805,16 @@ void TestFullPremiumStarPassUnlockAndClaimAll() {
         })),
         {false});
     assert(claim_res.size() == 1 && claim_res[0].first == 200);
-    assert(engine.OwnedExtraCardCount() == before_claim + 3);
-    std::cout << "[PASS] 12/14 Full Premium Star Pass (Lv.100, premiumPassTicketPurchased=1) & ClaimAll rewards\n";
+    assert(engine.PendingUnopenedPackCount() == 1U);
+    const auto sp_open_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/card/pack/open2/" + std::to_string(fcmobile::sandbox::kCoverPackWw27), "", false},
+        })),
+        {false});
+    assert(sp_open_res.size() == 1 && sp_open_res[0].first == 200);
+    assert(engine.OwnedExtraCardCount() == before_claim + 2U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+    std::cout << "[PASS] 12/33 Full Premium Star Pass (Lv.100, premiumPassTicketPurchased=1) & ClaimAll 2-stage pack verified\n";
 }
 
 void TestInstantTransferMarketOrderClaimRosterAndPersistence() {
@@ -1166,8 +1221,8 @@ void TestSelectTeamSelectablePackPlayerItemPool10DrawAndQuestClaim() {
     assert(flow_res[3].second.size() > 80000);
     assert(flow_res[3].second.find("3PP_SILVER") == std::string::npos);
 
-    // Verify 10x pool draw + 1 selectable pack + 1 quest claim added 12 Superstar cards total!
-    assert(engine.OwnedExtraCardCount() == before_cards + 12);
+    // Verify 10x pool draw (+10 cards) + 1 selectable pack (+1 card) + 200k-Coin quest claim (879607038 -> 0 cards!) added exactly 11 cards!
+    assert(engine.OwnedExtraCardCount() == before_cards + 11U);
 
     // Verify applySelectablePack returned PackItemView._type == 2
     std::vector<ProtoField> sel_out;
@@ -1380,7 +1435,7 @@ void TestLegacyStateBloatMigrationAndWarmRestartBootCycle() {
     {
         std::ifstream ifs(state_file, std::ios::in | std::ios::binary);
         const auto migrated = nlohmann::json::parse(ifs);
-        assert(migrated["schema_version"] == "2.0.6");
+        assert(migrated["schema_version"] == "2.0.7");
         assert(migrated["unlocked_keys"].size() >= 145 && migrated["unlocked_keys"].size() <= 220);
     }
 
@@ -1589,7 +1644,7 @@ void TestAllUnmentionedInteractiveFeaturesEndToEnd() {
     assert(pve_res[0].second.size() > 2000); // Skill Game match data
     assert(pve_res[1].second.size() > 4000); // Full PVE match data
     assert(pve_res[2].second.size() > 1500); // Match Victory update data
-    assert(engine.OwnedExtraCardCount() == cards_t0 + 2); // +1 PVE victory star, +1 Gauntlet reward star
+    assert(engine.OwnedExtraCardCount() == cards_t0); // Pure currency/token rewards -> ZERO unwanted player cards!
 
     // 2. My Team Extended: Formation change (gameplan 433), Rename Lineup, Substitute, SkillMoves, Manager Tactic!
     const std::string tactic_payload = pb::SerializeMessage({ProtoField::MakeVarint(1, 3), ProtoField::MakeVarint(2, 2)});
@@ -1721,9 +1776,11 @@ void TestAllUnmentionedInteractiveFeaturesEndToEnd() {
     assert(!feat_res[17].second.empty());
     assert(!feat_res[18].second.empty());
     assert(!feat_res[26].second.empty()); // user/search returned UserList!
+    // Out of all 27 endpoints (Dismantle, DailyCheckIn, CumulativeBonus, BattlePass, Inbox2, StarScout...), ONLY starScout/buyCard adds 1 card!
+    assert(engine.OwnedExtraCardCount() == cards_t0 + 1U);
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 24/28 All interactive features (PVE Match, Formation, Dismantle, StarScout, TeamBadge, LockerRoom, Stadiums, Watchlist, Daily/Inbox/Search) verified\n";
+    std::cout << "[PASS] 24/33 All interactive features (PVE Match, Formation, Dismantle, StarScout, TeamBadge, LockerRoom, Stadiums, Watchlist, Daily/Inbox/Search) verified\n";
 }
 
 void TestServerTimeZigZagSint64OddEvenMsAndActiveWindow() {
@@ -1859,8 +1916,21 @@ void TestMultiPackStoreBundlesAndCampaignEmbeddedOffers() {
     assert((buy3_pids == std::vector<int64_t>{1442975354LL}));
     assert(notif3_pids == buy3_pids);
 
-    assert(engine.OwnedExtraCardCount() == cards_t0 + 2 + 4 + 1);
-    std::cout << "[PASS] 26/28 Multi-pack MTX/Store bundles & Campaign embedded offers match Notification 256 PackItemViewLists 1:1\n";
+    // Exactly 4 player sub-packs (1535772336 + 2x -1115862184 + 1442975354) are staged for "Mở gói",
+    // while the 3 currency bonus sub-packs (1358692958 + 2x -1943612438) delivered pure currencies (0 extra cards before open)!
+    assert(engine.OwnedExtraCardCount() == cards_t0);
+    assert(engine.PendingUnopenedPackCount() == 4U);
+
+    const auto open_all_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/card/pack/openmultiple", "", false},
+            {"game/notification/unread/104", "", false},
+        })),
+        {false, false});
+    assert(open_all_res.size() == 2 && open_all_res[0].first == 200 && open_all_res[1].first == 200);
+    assert(engine.OwnedExtraCardCount() == cards_t0 + 4U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+    std::cout << "[PASS] 26/33 Multi-pack MTX/Store bundles & Campaign embedded offers match Notification 256 1:1 + openmultiple verified\n";
 }
 
 void TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools() {
@@ -2435,7 +2505,538 @@ void TestExactCppiaProtobufSchemasAndRealDeviceLocalSandbox4Replay() {
     }
 
     std::filesystem::remove_all(temp_dir, ec);
-    std::cout << "[PASS] 29/29 Exact Cppia Protobuf schemas & real-device LocalSandbox_(4).zip daily-claim + pack-buy replay verified\n";
+    std::cout << "[PASS] 29/33 Exact Cppia Protobuf schemas & real-device LocalSandbox_(4).zip daily-claim + pack-buy replay verified\n";
+}
+
+// ============================================================================
+// Suite Part C: v2.0.7 Exact Pack Contents, 121+ OVR Pyramid Odds, Live SQLite
+//               Catalog, 2-Stage "Mở gói" Cover Animation & Auto Build (30..33)
+// ============================================================================
+void TestExactCurrencyAndTicketPacksZeroUnwantedPlayers() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v207_exact_tickets";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+
+    assert(engine.CatalogCardCount() >= 4500U);
+    const size_t cards_t0 = engine.OwnedExtraCardCount();
+    const int64_t draft_tickets_t0 = engine.LookupCustomCurrencyAdded(1822894268LL);
+    const int64_t rankup_tokens_t0 = engine.LookupCustomCurrencyAdded(-805509279LL);
+
+    // Claim daily login Day 1 (500 Gems), daily quest, Gems offer (1086224128), Coins offer (1876566193),
+    // 25x Draft Ticket offer (-1184451698), 30x Draft Ticket offer (-1649145820),
+    // 10x Draft Ticket offer (192370607), and 500x RankUp Token offer (-1479463267)!
+    const auto res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/cumulativeEvents/claimBonus/-1368457400", "", false},
+            {"game/dailyQuests/claimObjectiveReward/101", "", false},
+            {"game/store/buy/1086224128?count=1&click_source=STORE", "", false},
+            {"game/store/buy/1876566193?count=1&click_source=STORE", "", false},
+            {"game/store/buy/-1184451698?count=1&click_source=STORE", "", false},
+            {"game/store/buy/-1649145820?count=1&click_source=STORE", "", false},
+            {"game/store/buy/192370607?count=1&click_source=STORE", "", false},
+            {"game/store/buy/-1479463267?count=1&click_source=STORE", "", false},
+            {"game/notification/unread/2001", "", false},
+            {"game/user/load", "", false},
+        })),
+        std::vector<bool>(10, false));
+    assert(res.size() == 10U);
+    for (const auto& r : res) assert(r.first == 200 && !r.second.empty());
+
+    // ZERO unwanted player cards and ZERO unopened player cover packs!
+    assert(engine.OwnedExtraCardCount() == cards_t0);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+
+    // Exact ticket & token quantities credited: 25 + 30 + 10 = 65 Draft Tickets (1822894268), +500 RankUp (-805509279)!
+    assert(engine.LookupCustomCurrencyAdded(1822894268LL) == draft_tickets_t0 + 65LL);
+    assert(engine.LookupCustomCurrencyAdded(-805509279LL) == rankup_tokens_t0 + 500LL);
+
+    // Verify Notification 256 contained ONLY PackItemView._type == 3 (GenericCurrency) and ZERO _type == 2 or 4!
+    std::vector<ProtoField> notifs;
+    assert(pb::ParseMessage(res[8].second, notifs));
+    size_t currency_items_seen = 0;
+    int64_t drafted_ticket_sum_in_notifs = 0;
+    for (const auto& nf : notifs) {
+        if (nf.field_num != 1 || nf.wire_type != 3) continue;
+        int64_t ntype = 0;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
+        }
+        if (ntype != 256LL) continue;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 64 && sf.wire_type == 3) {
+                for (const auto& df : sf.group_fields) {
+                    assert(df.field_num != 3); // Strictly NO _addedPlayerCards on pure currency/ticket claims!
+                    if (df.field_num == 1 && df.wire_type == 3) {
+                        for (const auto& pl : df.group_fields) {
+                            if (pl.field_num == 1 && pl.wire_type == 3) {
+                                for (const auto& piv : pl.group_fields) {
+                                    if (piv.field_num == 1 && piv.wire_type == 3) {
+                                        int64_t itype = 0, cid = 0, camt = 0;
+                                        for (const auto& ivf : piv.group_fields) {
+                                            if (ivf.field_num == 1 && ivf.wire_type == 0) itype = ivf.SignedVarint();
+                                            if (ivf.field_num == 3 && ivf.wire_type == 3) {
+                                                for (const auto& cf : ivf.group_fields) {
+                                                    if (cf.field_num == 1 && cf.wire_type == 0) cid = cf.SignedVarint();
+                                                    if (cf.field_num == 2 && cf.wire_type == 0) camt = cf.SignedVarint();
+                                                }
+                                            }
+                                        }
+                                        assert(itype == 3LL); // Strictly GenericCurrency!
+                                        ++currency_items_seen;
+                                        if (cid == 1822894268LL) drafted_ticket_sum_in_notifs += camt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(currency_items_seen >= 8U);
+    assert(drafted_ticket_sum_in_notifs == 65LL);
+
+    // Verify game/user/load reflects updated 1822894268 balance (kRichTokenCap + 65)
+    std::vector<ProtoField> uload;
+    assert(pb::ParseMessage(res[9].second, uload));
+    int64_t user_ticket_bal = 0;
+    for (const auto& f : uload) {
+        if (f.field_num == 59 && f.wire_type == 3) {
+            int64_t cid = 0, amt = 0;
+            for (const auto& sf : f.group_fields) {
+                if (sf.field_num == 1 && sf.wire_type == 0) cid = sf.SignedVarint();
+                if (sf.field_num == 2 && sf.wire_type == 0) amt = sf.SignedVarint();
+            }
+            if (cid == 1822894268LL) user_ticket_bal = amt;
+        }
+    }
+    assert(user_ticket_bal == fcmobile::sandbox::kRichTokenCap + 65LL);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 30/33 Currency, LoginBonus, Quest & Draft Ticket packs grant 100% exact items with ZERO random player cards\n";
+}
+
+void TestMinOvr121PlusLiveSqliteIngestionPyramidOddsAndAntiDuplicate() {
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+
+    // 1. Offline baseline check: verify 18M..52M cards have authentic 112..115 OVR (never polluted as 121+)
+    assert(engine.LookupCardCatalogOvr(24055366LL) == 112);
+    assert(engine.LookupCardCatalogOvr(24055360LL) == 115);
+    assert(engine.LookupCardCatalogOvr(24055214LL) == 125);
+
+    // 2. Simulate iOS Live Client SQLite Hook ingesting decrypted playerCards (75 cards spanning 112..125 OVR),
+    //    cardpacks_text, and rewardsPreview (custom 121+ pack ID 777121001)!
+    std::vector<fcmobile::sandbox::LiveSqlitePlayerCardRow> live_cards;
+    // 25 low 112..116 cards (must NEVER leak into 121+ draws!)
+    for (int i = 0; i < 25; ++i) {
+        fcmobile::sandbox::LiveSqlitePlayerCardRow r;
+        r.card_def_id = 31100000 + i;
+        r.ovr = static_cast<uint8_t>(112 + (i % 5));
+        r.position = static_cast<uint8_t>((i % 4 == 0) ? 25 : 14);
+        r.player_bio_id = 210000 + i;
+        r.tags = "WW27_PLAYER";
+        live_cards.push_back(r);
+    }
+    // 50 elite 121..125 cards (14x 121, 12x 122, 10x 123, 8x 124, 6x 125)
+    static constexpr uint8_t kPositions[] = {0, 3, 5, 7, 10, 14, 18, 23, 25, 27};
+    const std::vector<std::pair<uint8_t, int>> tiers = {{121, 14}, {122, 12}, {123, 10}, {124, 8}, {125, 6}};
+    int seq = 0;
+    for (const auto& [ovr_val, cnt] : tiers) {
+        for (int k = 0; k < cnt; ++k) {
+            fcmobile::sandbox::LiveSqlitePlayerCardRow r;
+            r.card_def_id = 31210000 + seq;
+            r.ovr = ovr_val;
+            r.position = kPositions[static_cast<size_t>(seq) % 10U];
+            r.player_bio_id = 220000 + seq;
+            r.tags = "WW27_ICON_WS27";
+            live_cards.push_back(r);
+            ++seq;
+        }
+    }
+    const size_t added_121 = engine.IngestLivePlayerCards(live_cards);
+    assert(added_121 == 50U);
+
+    // Ingest live cardpacks_text row for animated cover pack 777121999 & rewardsPreview row for 121+ pack 777121001
+    const std::string cp_blob = pb::SerializeMessage({
+        ProtoField::MakeString(1, "storepack_WW27_121PLUS_ELITE"),
+        ProtoField::MakeVarint(2, 777121001LL),
+        ProtoField::MakeString(4, "PACK_WW27_121PLUS_COVER"),
+        ProtoField::MakeVarint(6, 0LL),
+        ProtoField::MakeVarint(12, 0LL),
+        ProtoField::MakeVarint(13, 0LL),
+    });
+    assert(engine.IngestLiveCardPacksText({{777121001LL, cp_blob}}) == 1U);
+    assert(engine.IsVerifiedAnimatedCoverPack(777121001LL));
+
+    const std::string rp_item = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, 0LL),
+        ProtoField::MakeString(2, "PLAYER_WW27_121PLUS"),
+        ProtoField::MakeVarint(3, 7LL),
+        ProtoField::MakeVarint(6, 1LL),
+        ProtoField::MakeVarint(14, 0LL),
+    });
+    const std::string rp_blob = pb::SerializeMessage({
+        ProtoField::MakeVarint(1, 777121001LL),
+        ProtoField::MakeString(2, rp_item),
+    });
+    assert(engine.IngestLiveRewardsPreview({{777121001LL, rp_blob}}) == 1U);
+
+    // 3. Open 777121001 (121+ OVR pack) 160 times and verify:
+    //    - 100% of drawn cards have OVR in [121, 125] (ZERO 112..116 leaks!)
+    //    - Realistic pyramid distribution: count(121..122) > count(124..125) AND count(124..125) > 0
+    //    - Strong anti-duplicate diversity: >= 32 distinct card_def_ids drawn out of the 58 available 121+ cards!
+    std::set<int64_t> distinct_drawn;
+    size_t cnt_121_122 = 0;
+    size_t cnt_124_125 = 0;
+    for (int i = 0; i < 160; ++i) {
+        const auto res = DecodeServerBatchWireResponse(
+            engine.HandleBatchRequest(BuildClientBatchWireRequest({
+                {"game/card/pack/open2/777121001", "", false},
+            })),
+            {false});
+        assert(res.size() == 1U && res[0].first == 200);
+        std::vector<ProtoField> plist;
+        assert(pb::ParseMessage(res[0].second, plist));
+        int64_t cid = 0;
+        for (const auto& f : plist) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                for (const auto& sf : f.group_fields) {
+                    if (sf.field_num == 2 && sf.wire_type == 3) {
+                        for (const auto& pf : sf.group_fields) {
+                            if (pf.field_num == 2 && pf.wire_type == 0) cid = pf.SignedVarint();
+                        }
+                    }
+                }
+            }
+        }
+        assert(cid != 0);
+        const int32_t ovr = engine.LookupCardCatalogOvr(cid);
+        assert(ovr >= 121 && ovr <= 125); // NEVER < 121!
+        distinct_drawn.insert(cid);
+        if (ovr <= 122) ++cnt_121_122;
+        if (ovr >= 124) ++cnt_124_125;
+    }
+    (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/notification/unread/3001", "", false}}));
+    assert(cnt_121_122 > cnt_124_125);
+    assert(cnt_124_125 >= 5U);
+    assert(distinct_drawn.size() >= 32U);
+    std::cout << "[PASS] 31/33 Strict 121+ min-OVR enforcement, live SQLite catalog hook, pyramid odds ("
+              << cnt_121_122 << " vs " << cnt_124_125 << ") & anti-duplicate (" << distinct_drawn.size() << " unique) verified\n";
+}
+
+void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v207_twostage_cover";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+
+    const size_t cards_t0 = engine.OwnedExtraCardCount();
+
+    // Step 1: Buy RTAC Australia Player Offer (1442975354) -> Stage 1 queues unopened cover PackItemView { f1=4, f6=1442975354 }
+    const auto stage1 = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/store/buy_with_wildcard/1442975354/campaign/-26407988/chapter/343090628/stanza/1?count=1", "", false},
+            {"game/notification/unread/4001", "", false},
+        })),
+        {false, false});
+    assert(stage1.size() == 2U && stage1[0].first == 200 && stage1[1].first == 200);
+    assert(engine.OwnedExtraCardCount() == cards_t0);
+    assert(engine.PendingUnopenedPackCount() == 1U);
+
+    // Strictly validate Notification 256 Stage-1 Cppia schema
+    std::vector<ProtoField> n1;
+    assert(pb::ParseMessage(stage1[1].second, n1));
+    int64_t cover_pid = 0;
+    for (const auto& nf : n1) {
+        if (nf.field_num != 1 || nf.wire_type != 3) continue;
+        int64_t ntype = 0;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
+        }
+        if (ntype != 256LL) continue;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 64 && sf.wire_type == 3) {
+                AssertStrictProtoSchema(sf.group_fields, {{1U, 3U}, {2U, 3U}, {3U, 3U}});
+                for (const auto& df : sf.group_fields) {
+                    assert(df.field_num != 3U); // Cards not added to roster yet before tapping "Mở gói"!
+                    if (df.field_num == 1U) {
+                        for (const auto& pl : df.group_fields) {
+                            if (pl.field_num == 1U && pl.wire_type == 3U) {
+                                for (const auto& piv : pl.group_fields) {
+                                    if (piv.field_num == 1U && piv.wire_type == 3U) {
+                                        AssertStrictProtoSchema(piv.group_fields, {{1U, 0U}, {6U, 0U}});
+                                        int64_t t = 0, vp = 0;
+                                        for (const auto& ivf : piv.group_fields) {
+                                            if (ivf.field_num == 1U) t = ivf.SignedVarint();
+                                            if (ivf.field_num == 6U) vp = ivf.SignedVarint();
+                                        }
+                                        assert(t == 4LL && engine.IsVerifiedAnimatedCoverPack(vp));
+                                        cover_pid = vp;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(cover_pid == 1442975354LL);
+
+    // Step 2: Simulate cold reload from sandbox_state.json BEFORE tapping "Mở gói" -> pending unopened pack MUST survive!
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+    assert(engine.PendingUnopenedPackCount() == 1U);
+
+    // Step 3: Tap "Mở gói" -> game/card/pack/open2/1442975354 reveals player walkout & emits f2+f3-only Notification 256!
+    const auto stage2 = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/card/pack/open2/1442975354", "", false},
+            {"game/notification/unread/4002", "", false},
+        })),
+        {false, false});
+    assert(stage2.size() == 2U && stage2[0].first == 200 && stage2[1].first == 200);
+    assert(engine.OwnedExtraCardCount() == cards_t0 + 1U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+
+    std::vector<ProtoField> n2;
+    assert(pb::ParseMessage(stage2[1].second, n2));
+    bool saw_f3_cards_only_256 = false;
+    for (const auto& nf : n2) {
+        if (nf.field_num != 1 || nf.wire_type != 3) continue;
+        int64_t ntype = 0;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 2 && sf.wire_type == 0) ntype = sf.SignedVarint();
+        }
+        if (ntype != 256LL) continue;
+        for (const auto& sf : nf.group_fields) {
+            if (sf.field_num == 64 && sf.wire_type == 3) {
+                AssertStrictProtoSchema(sf.group_fields, {{2U, 3U}, {3U, 3U}}); // Strictly NO f1 (no duplicate popup)!
+                saw_f3_cards_only_256 = true;
+            }
+        }
+    }
+    assert(saw_f3_cards_only_256);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 32/33 2-stage 'Mo goi' animated pack cover (PackItemView f1=4 -> open2 walkout) & persistence verified\n";
+}
+
+void TestAutoBuildApplyBestLineupRefreshBestLineupsAndBioDeduplication() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "fcmobile_sandbox_test_v207_autobuild";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const std::string state_file = (temp_dir / "sandbox_state.json").string();
+
+    auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
+    assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
+    engine.InitializePersistence(state_file);
+
+    // 1. Register 19 elite superstar cards covering every position (GK, LB, CBx2, RB, CDM, CMx2, CAM, RW, ST, LW + 6 bench stars)
+    //    PLUS a duplicate-bio 124 ST sharing the EXACT same player_bio_id (990025) as our 125 ST (must NEVER co-exist in XI+Bench!)
+    struct SynthStar { int32_t cid; uint8_t ovr; uint8_t pos; int32_t bio; };
+    const std::vector<SynthStar> stars = {
+        {32500001, 125,  0, 990001}, // GK (pos 0)
+        {32500002, 124,  7, 990002}, // LB (pos 7)
+        {32500003, 125,  5, 990003}, // CB 1 (pos 5)
+        {32500004, 124,  5, 990004}, // CB 2 (pos 5)
+        {32500005, 124,  3, 990005}, // RB (pos 3)
+        {32500006, 124, 10, 990006}, // CDM (pos 10)
+        {32500007, 125, 14, 990007}, // CM 1 (pos 14)
+        {32500008, 124, 14, 990008}, // CM 2 (pos 14)
+        {32500009, 125, 18, 990009}, // CAM (pos 18)
+        {32500010, 125, 23, 990010}, // RW (pos 23)
+        {32500011, 125, 25, 990025}, // ST (pos 25, bio 990025)
+        {32500012, 124, 25, 990025}, // DUPLICATE BIO 990025! Must be excluded from XI & Bench!
+        {32500013, 125, 27, 990013}, // LW (pos 27)
+        {32500014, 123, 25, 990014}, // Bench 1
+        {32500015, 123, 18, 990015}, // Bench 2
+        {32500016, 123, 14, 990016}, // Bench 3
+        {32500017, 123,  5, 990017}, // Bench 4
+        {32500018, 122, 23, 990018}, // Bench 5
+        {32500019, 122,  0, 990019}, // Bench 6
+        {32500020, 122, 27, 990020}, // Bench 7
+    };
+    std::vector<fcmobile::sandbox::LiveSqlitePlayerCardRow> sql_rows;
+    for (const auto& s : stars) {
+        fcmobile::sandbox::LiveSqlitePlayerCardRow r;
+        r.card_def_id = s.cid;
+        r.ovr = s.ovr;
+        r.position = s.pos;
+        r.player_bio_id = s.bio;
+        r.tags = "WW27_ICON";
+        sql_rows.push_back(r);
+    }
+    engine.IngestLivePlayerCards(sql_rows);
+
+    // Buy & claim all 20 cards via instant Transfer Market at Rank 5 (+5 OVR!)
+    std::vector<int64_t> order_ids;
+    for (const auto& s : stars) {
+        const std::string buy_in = pb::SerializeMessage({
+            ProtoField::MakeGroup(1, {ProtoField::MakeVarint(1, s.cid), ProtoField::MakeVarint(2, 5LL)}),
+            ProtoField::MakeVarint(2, 500000000LL),
+            ProtoField::MakeVarint(3, 1LL),
+        });
+        const auto bres = DecodeServerBatchWireResponse(
+            engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/trademarket/buy", buy_in, false}})),
+            {false});
+        std::vector<ProtoField> bout;
+        assert(pb::ParseMessage(bres[0].second, bout));
+        for (const auto& f : bout) {
+            if (f.field_num == 1 && f.wire_type == 3) {
+                for (const auto& sf : f.group_fields) {
+                    if (sf.field_num == 1 && sf.wire_type == 0) order_ids.push_back(sf.SignedVarint());
+                }
+            }
+        }
+    }
+    assert(order_ids.size() == stars.size());
+    std::vector<ProtoField> done_req;
+    for (int64_t oid : order_ids) done_req.push_back(ProtoField::MakeVarint(1, oid));
+    (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({
+        {"game/trademarket/order/done", pb::SerializeMessage(done_req), false},
+    }));
+
+    // 2. Verify game/team/refreshBestLineups/1 returns strict Lineups schema ({{1,3},{2,0},{3,3}}), NOT RosterLineup!
+    const auto ab_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/team/refreshBestLineups/1", "", false},
+            {"game/team/lineup/1/applyBestLineup", "", false},
+            {"game/team/lineup/1/autoFillTopOvr", "", false},
+            {"game/team/substitute/setBest/1", "", false},
+        })),
+        {false, false, false, false});
+    assert(ab_res.size() == 4U);
+    for (const auto& r : ab_res) assert(r.first == 200 && !r.second.empty());
+
+    std::vector<ProtoField> refresh_pb;
+    assert(pb::ParseMessage(ab_res[0].second, refresh_pb));
+    AssertStrictProtoSchema(refresh_pb, {{1U, 3U}, {2U, 0U}, {3U, 3U}});
+
+    // 3. Verify applyBestLineup RosterLineup structure against golden capture:
+    //    - Top-level f1 (Roster) + f2 (Active Lineup GROUP!) + f3 (Lineups)
+    //    - GK slot (f6 == 0) has our 125 Rank-5 GK (32500001, pos == 0)
+    //    - All 11 starters have f9 == 1 (_inLineup), 7 bench slots (f26) omit f9
+    //    - ZERO duplicate player_bio_id across all 18 active XI+Bench cards (32500012 stayed in reserve!)
+    //    - ZERO active starter/bench instance_ids duplicated in Roster.f1, and old template starter #15 returned to Roster.f1
+    //    - Team total OVR (Lineup.f2) >= 127 (up from template 93!) and f16 (_bestLineup) & f31.f4 tactics synced!
+    std::vector<ProtoField> rl_pb;
+    assert(pb::ParseMessage(ab_res[1].second, rl_pb));
+    AssertStrictProtoSchema(rl_pb, {{1U, 3U}, {2U, 3U}, {3U, 3U}});
+
+    std::set<int64_t> reserve_insts;
+    std::set<int64_t> starter_insts;
+    std::set<int64_t> bench_insts;
+    std::set<int32_t> active_bios;
+    bool has_top_f2_active_lineup = false;
+    bool has_f16_best_lineup = false;
+    size_t tactic_f4_slots = 0;
+    int64_t gk_card_def = 0;
+    int64_t lineup_total_ovr = 0;
+
+    for (const auto& f : rl_pb) {
+        if (f.field_num == 1U && f.wire_type == 3U) {
+            for (const auto& cf : f.group_fields) {
+                if (cf.field_num == 1U && cf.wire_type == 3U) {
+                    int64_t inst = 0;
+                    for (const auto& pf : cf.group_fields) {
+                        if (pf.field_num == 1U && pf.wire_type == 0U) inst = pf.SignedVarint();
+                        assert(pf.field_num != 9U);  // Reserve cards MUST NOT have _inLineup=1!
+                        assert(pf.field_num != 15U); // Reserve cards strip lineup chem f15!
+                    }
+                    if (inst > 0) reserve_insts.insert(inst);
+                }
+            }
+        } else if (f.field_num == 2U && f.wire_type == 3U) {
+            has_top_f2_active_lineup = true;
+            for (const auto& lf : f.group_fields) {
+                if (lf.field_num == 2U && lf.wire_type == 0U) lineup_total_ovr = lf.SignedVarint();
+                else if (lf.field_num == 16U && lf.wire_type == 3U) has_f16_best_lineup = true;
+                else if (lf.field_num == 31U && lf.wire_type == 3U) {
+                    for (const auto& tf : lf.group_fields) {
+                        if (tf.field_num == 4U && tf.wire_type == 3U) ++tactic_f4_slots;
+                    }
+                } else if (lf.field_num == 1U && lf.wire_type == 3U) {
+                    int64_t sf6 = -1, inst = 0, cid = 0, in_lu = 0;
+                    for (const auto& sf : lf.group_fields) {
+                        if (sf.field_num == 6U && sf.wire_type == 0U) sf6 = sf.SignedVarint();
+                        else if (sf.field_num == 2U && sf.wire_type == 3U) {
+                            for (const auto& pf : sf.group_fields) {
+                                if (pf.field_num == 1U && pf.wire_type == 0U) inst = pf.SignedVarint();
+                                else if (pf.field_num == 2U && pf.wire_type == 0U) cid = pf.SignedVarint();
+                                else if (pf.field_num == 9U && pf.wire_type == 0U) in_lu = pf.SignedVarint();
+                            }
+                        }
+                    }
+                    assert(inst > 0 && cid > 0 && in_lu == 1LL);
+                    starter_insts.insert(inst);
+                    const int32_t bio = engine.LookupCardCatalogBioId(cid);
+                    assert(bio != 0 && active_bios.insert(bio).second); // ZERO duplicate bio!
+                    if (sf6 == 0LL) gk_card_def = cid;
+                } else if (lf.field_num == 26U && lf.wire_type == 3U) {
+                    int64_t inst = 0, cid = 0;
+                    for (const auto& sf : lf.group_fields) {
+                        if (sf.field_num == 2U && sf.wire_type == 3U) {
+                            for (const auto& pf : sf.group_fields) {
+                                if (pf.field_num == 1U && pf.wire_type == 0U) inst = pf.SignedVarint();
+                                else if (pf.field_num == 2U && pf.wire_type == 0U) cid = pf.SignedVarint();
+                                assert(pf.field_num != 9U); // Bench cards omit f9!
+                            }
+                        }
+                    }
+                    assert(inst > 0 && cid > 0);
+                    bench_insts.insert(inst);
+                    const int32_t bio = engine.LookupCardCatalogBioId(cid);
+                    assert(bio != 0 && active_bios.insert(bio).second); // ZERO duplicate bio on bench too!
+                }
+            }
+        }
+    }
+
+    assert(has_top_f2_active_lineup && has_f16_best_lineup);
+    assert(starter_insts.size() == 11U);
+    assert(bench_insts.size() == 7U);
+    assert(tactic_f4_slots == 11U);
+    assert(gk_card_def == 32500001LL && engine.LookupCardCatalogPosition(gk_card_def) == 0);
+    assert(lineup_total_ovr >= 127LL);
+    for (int64_t s_id : starter_insts) assert(reserve_insts.count(s_id) == 0U);
+    for (int64_t b_id : bench_insts)   assert(reserve_insts.count(b_id) == 0U);
+    assert(reserve_insts.count(15LL) == 1U); // Original template CAM returned cleanly to reserve!
+
+    // 4. Reload from disk and verify Auto-Built XI + 7 bench & OVR >= 127 persist across warm restart!
+    engine.InitializePersistence(state_file);
+    const auto warm_roster = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/user/roster", "", false}})),
+        {false});
+    assert(warm_roster.size() == 1U && warm_roster[0].first == 200);
+    std::vector<ProtoField> wr_pb;
+    assert(pb::ParseMessage(warm_roster[0].second, wr_pb));
+    int64_t persisted_ovr = 0;
+    for (const auto& f : wr_pb) {
+        if (f.field_num == 2U && f.wire_type == 3U) {
+            for (const auto& lf : f.group_fields) {
+                if (lf.field_num == 2U && lf.wire_type == 0U) persisted_ovr = lf.SignedVarint();
+            }
+        }
+    }
+    assert(persisted_ovr == lineup_total_ovr);
+
+    std::filesystem::remove_all(temp_dir, ec);
+    std::cout << "[PASS] 33/33 Auto Build (applyBestLineup/autoFillTopOvr/refreshBestLineups) XI+7 Bench, OVR="
+              << lineup_total_ovr << ", bio dedup & persistence verified\n";
 }
 
 } // namespace
@@ -2471,7 +3072,11 @@ int main() {
     TestLiveEventsRtacAusThaJapWw27BoxGachaAndTenDrawPools();
     TestRealDeviceSnapshotV204WarmReEntryAndSystemSettingsDom();
     TestExactCppiaProtobufSchemasAndRealDeviceLocalSandbox4Replay();
+    TestExactCurrencyAndTicketPacksZeroUnwantedPlayers();
+    TestMinOvr121PlusLiveSqliteIngestionPyramidOddsAndAntiDuplicate();
+    TestTwoStageTapToOpenPackCoverAnimationAndPersistence();
+    TestAutoBuildApplyBestLineupRefreshBestLineupsAndBioDeduplication();
 
-    std::cout << "ALL 29/29 FCMOBILE v2.0.6 RICH SANDBOX END-TO-END TESTS PASSED.\n";
+    std::cout << "ALL 33/33 FCMOBILE v2.0.7 RICH SANDBOX END-TO-END TESTS PASSED.\n";
     return 0;
 }

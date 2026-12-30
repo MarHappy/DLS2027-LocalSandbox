@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <sqlite3.h>
 
 // ============================================================================
 // Transparent Passthrough & Local Sandbox NSURLProtocol
@@ -495,7 +496,246 @@ void InstallSecureTransportAndNSURLHooks(const fcmobile::RuntimeConfig& cfg) {
     }
 
     fcmobile::BootTraceLogger::Instance().Log(
-        "Network", "NSURLSession v2.0.6 sandbox router active (CDN direct passthrough + WebEvents)");
+        "Network", "NSURLSession v2.0.7 sandbox router active (CDN direct passthrough + WebEvents)");
+}
+
+// ============================================================================
+// 2B. Live Client SQLite Catalog & RewardsPreview Zero-Copy Reader Hook
+//     Automatically absorbs all 50,000+ official v28.0.01 playerCards (exact OVR,
+//     position, playerId, program tags) and 36,000+ live CDN rewardsPreview specs
+//     directly from the host's decrypted SQLite connections!
+// ============================================================================
+using Sqlite3OpenFn      = int (*)(const char*, sqlite3**);
+using Sqlite3OpenV2Fn    = int (*)(const char*, sqlite3**, int, const char*);
+using Sqlite3PrepareV2Fn = int (*)(sqlite3*, const char*, int, sqlite3_stmt**, const char**);
+using Sqlite3PrepareV3Fn = int (*)(sqlite3*, const char*, int, unsigned int, sqlite3_stmt**, const char**);
+
+Sqlite3OpenFn      g_orig_sqlite3_open       = nullptr;
+Sqlite3OpenV2Fn    g_orig_sqlite3_open_v2    = nullptr;
+Sqlite3PrepareV2Fn g_orig_sqlite3_prepare_v2 = nullptr;
+Sqlite3PrepareV3Fn g_orig_sqlite3_prepare_v3 = nullptr;
+
+std::atomic<bool> g_live_playercards_ingested{false};
+std::atomic<bool> g_live_rewardspreview_ingested{false};
+std::atomic<bool> g_live_cardpackstext_ingested{false};
+thread_local bool g_in_sandbox_sqlite_probe = false;
+
+struct ScopedSqliteProbeGuard {
+    bool prev;
+    ScopedSqliteProbeGuard() : prev(g_in_sandbox_sqlite_probe) { g_in_sandbox_sqlite_probe = true; }
+    ~ScopedSqliteProbeGuard() { g_in_sandbox_sqlite_probe = prev; }
+};
+
+Sqlite3PrepareV2Fn ResolveOrigSqlite3PrepareV2() {
+    if (g_orig_sqlite3_prepare_v2 != nullptr) return g_orig_sqlite3_prepare_v2;
+    return &sqlite3_prepare_v2;
+}
+
+void TryIngestPlayerCardsFromDb(sqlite3* db) {
+    if (db == nullptr || g_live_playercards_ingested.load(std::memory_order_relaxed)) return;
+    ScopedSqliteProbeGuard guard;
+    auto prep = ResolveOrigSqlite3PrepareV2();
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT id, ovr, position, playerId, tags, zeroweight "
+        "FROM playerCards WHERE id >= 10000000 AND id < 89000000 AND ovr >= 65";
+    if (prep(db, sql, -1, &stmt, nullptr) != SQLITE_OK || stmt == nullptr) {
+        if (stmt != nullptr) sqlite3_finalize(stmt);
+        return;
+    }
+    std::vector<fcmobile::sandbox::LiveSqlitePlayerCardRow> rows;
+    rows.reserve(32768);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const int zeroweight = sqlite3_column_int(stmt, 5);
+        if (zeroweight != 0) continue; // Skip FTUE zero-weighted dummy cards
+        fcmobile::sandbox::LiveSqlitePlayerCardRow r;
+        r.card_def_id = sqlite3_column_int(stmt, 0);
+        r.ovr = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 1), 60, 130));
+        r.position = static_cast<uint8_t>(std::clamp(sqlite3_column_int(stmt, 2), 0, 30));
+        r.player_bio_id = sqlite3_column_int(stmt, 3);
+        const unsigned char* txt = sqlite3_column_text(stmt, 4);
+        if (txt != nullptr) {
+            r.tags = reinterpret_cast<const char*>(txt);
+        }
+        rows.push_back(std::move(r));
+    }
+    sqlite3_finalize(stmt);
+
+    if (rows.size() >= 100U && !g_live_playercards_ingested.exchange(true)) {
+        const size_t c121 = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().IngestLivePlayerCards(rows);
+        fcmobile::BootTraceLogger::Instance().Log(
+            "SQLite",
+            "Live-mounted " + std::to_string(rows.size()) +
+                " official playerCards (121+ OVR pool=" + std::to_string(c121) + ")");
+    }
+}
+
+void TryIngestRewardsPreviewFromDb(sqlite3* db) {
+    if (db == nullptr || g_live_rewardspreview_ingested.load(std::memory_order_relaxed)) return;
+    ScopedSqliteProbeGuard guard;
+    auto prep = ResolveOrigSqlite3PrepareV2();
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT id, data FROM rewardsPreview";
+    if (prep(db, sql, -1, &stmt, nullptr) != SQLITE_OK || stmt == nullptr) {
+        if (stmt != nullptr) sqlite3_finalize(stmt);
+        return;
+    }
+    std::vector<std::pair<int64_t, std::string>> rows;
+    rows.reserve(36000);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const int64_t rid = static_cast<int64_t>(static_cast<int32_t>(sqlite3_column_int64(stmt, 0)));
+        const void* blob = sqlite3_column_blob(stmt, 1);
+        const int blen = sqlite3_column_bytes(stmt, 1);
+        if (blob != nullptr && blen > 0) {
+            rows.emplace_back(rid, std::string(static_cast<const char*>(blob), static_cast<size_t>(blen)));
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (rows.size() >= 1000U && !g_live_rewardspreview_ingested.exchange(true)) {
+        const size_t added = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().IngestLiveRewardsPreview(rows);
+        fcmobile::BootTraceLogger::Instance().Log(
+            "SQLite",
+            "Live-mounted " + std::to_string(rows.size()) +
+                " official rewardsPreview rows (updated=" + std::to_string(added) + ")");
+    }
+}
+
+void TryIngestCardPacksTextFromDb(sqlite3* db) {
+    if (db == nullptr || g_live_cardpackstext_ingested.load(std::memory_order_relaxed)) return;
+    ScopedSqliteProbeGuard guard;
+    auto prep = ResolveOrigSqlite3PrepareV2();
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql = "SELECT id, data FROM cardpacks_text";
+    if (prep(db, sql, -1, &stmt, nullptr) != SQLITE_OK || stmt == nullptr) {
+        if (stmt != nullptr) sqlite3_finalize(stmt);
+        return;
+    }
+    std::vector<std::pair<int64_t, std::string>> rows;
+    rows.reserve(58000);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const int64_t rid = static_cast<int64_t>(static_cast<int32_t>(sqlite3_column_int64(stmt, 0)));
+        const void* blob = sqlite3_column_blob(stmt, 1);
+        const int blen = sqlite3_column_bytes(stmt, 1);
+        if (blob != nullptr && blen > 0) {
+            rows.emplace_back(rid, std::string(static_cast<const char*>(blob), static_cast<size_t>(blen)));
+        }
+    }
+    sqlite3_finalize(stmt);
+
+    if (rows.size() >= 1000U && !g_live_cardpackstext_ingested.exchange(true)) {
+        const size_t anim = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance().IngestLiveCardPacksText(rows);
+        fcmobile::BootTraceLogger::Instance().Log(
+            "SQLite",
+            "Live-mounted " + std::to_string(rows.size()) +
+                " cardpacks_text rows (animated covers=" + std::to_string(anim) + ")");
+    }
+}
+
+void ProbeNewlyOpenedSqliteDb(sqlite3* db) {
+    if (db == nullptr || g_in_sandbox_sqlite_probe) return;
+    if (g_live_playercards_ingested.load(std::memory_order_relaxed) &&
+        g_live_rewardspreview_ingested.load(std::memory_order_relaxed) &&
+        g_live_cardpackstext_ingested.load(std::memory_order_relaxed)) {
+        return;
+    }
+    ScopedSqliteProbeGuard guard;
+    auto prep = ResolveOrigSqlite3PrepareV2();
+    sqlite3_stmt* stmt = nullptr;
+    if (prep(db, "SELECT name FROM sqlite_master WHERE type='table'", -1, &stmt, nullptr) != SQLITE_OK ||
+        stmt == nullptr) {
+        if (stmt != nullptr) sqlite3_finalize(stmt);
+        return;
+    }
+    bool has_pc = false;
+    bool has_rp = false;
+    bool has_cp = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* tname = sqlite3_column_text(stmt, 0);
+        if (tname == nullptr) continue;
+        const char* s = reinterpret_cast<const char*>(tname);
+        if (std::strcmp(s, "playerCards") == 0) has_pc = true;
+        else if (std::strcmp(s, "rewardsPreview") == 0) has_rp = true;
+        else if (std::strcmp(s, "cardpacks_text") == 0) has_cp = true;
+    }
+    sqlite3_finalize(stmt);
+
+    if (has_cp) TryIngestCardPacksTextFromDb(db);
+    if (has_pc) TryIngestPlayerCardsFromDb(db);
+    if (has_rp) TryIngestRewardsPreviewFromDb(db);
+}
+
+int Hook_sqlite3_open(const char* filename, sqlite3** ppDb) {
+    auto fn = g_orig_sqlite3_open ? g_orig_sqlite3_open : &sqlite3_open;
+    const int rc = fn(filename, ppDb);
+    if (rc == SQLITE_OK && ppDb != nullptr && *ppDb != nullptr && !g_in_sandbox_sqlite_probe) {
+        ProbeNewlyOpenedSqliteDb(*ppDb);
+    }
+    return rc;
+}
+
+int Hook_sqlite3_open_v2(const char* filename, sqlite3** ppDb, int flags, const char* zVfs) {
+    auto fn = g_orig_sqlite3_open_v2 ? g_orig_sqlite3_open_v2 : &sqlite3_open_v2;
+    const int rc = fn(filename, ppDb, flags, zVfs);
+    if (rc == SQLITE_OK && ppDb != nullptr && *ppDb != nullptr && !g_in_sandbox_sqlite_probe) {
+        ProbeNewlyOpenedSqliteDb(*ppDb);
+    }
+    return rc;
+}
+
+void InspectPreparedSqlIfNeeded(sqlite3* db, const char* zSql) {
+    if (g_in_sandbox_sqlite_probe || db == nullptr || zSql == nullptr) return;
+    if (!g_live_playercards_ingested.load(std::memory_order_relaxed) &&
+        std::strstr(zSql, "playerCards") != nullptr) {
+        TryIngestPlayerCardsFromDb(db);
+    }
+    if (!g_live_rewardspreview_ingested.load(std::memory_order_relaxed) &&
+        std::strstr(zSql, "rewardsPreview") != nullptr) {
+        TryIngestRewardsPreviewFromDb(db);
+    }
+    if (!g_live_cardpackstext_ingested.load(std::memory_order_relaxed) &&
+        std::strstr(zSql, "cardpacks_text") != nullptr) {
+        TryIngestCardPacksTextFromDb(db);
+    }
+}
+
+int Hook_sqlite3_prepare_v2(sqlite3* db, const char* zSql, int nByte, sqlite3_stmt** ppStmt, const char** pzTail) {
+    auto fn = ResolveOrigSqlite3PrepareV2();
+    const int rc = fn(db, zSql, nByte, ppStmt, pzTail);
+    if (rc == SQLITE_OK) {
+        InspectPreparedSqlIfNeeded(db, zSql);
+    }
+    return rc;
+}
+
+int Hook_sqlite3_prepare_v3(sqlite3* db,
+                            const char* zSql,
+                            int nByte,
+                            unsigned int prepFlags,
+                            sqlite3_stmt** ppStmt,
+                            const char** pzTail) {
+    auto fn = g_orig_sqlite3_prepare_v3 ? g_orig_sqlite3_prepare_v3 : &sqlite3_prepare_v3;
+    const int rc = fn(db, zSql, nByte, prepFlags, ppStmt, pzTail);
+    if (rc == SQLITE_OK) {
+        InspectPreparedSqlIfNeeded(db, zSql);
+    }
+    return rc;
+}
+
+void InstallLiveClientSqliteCatalogHooks() {
+    std::vector<sandbox::hook::RebindEntry> entries = {
+        {"sqlite3_open", reinterpret_cast<void*>(&Hook_sqlite3_open),
+         reinterpret_cast<void**>(&g_orig_sqlite3_open)},
+        {"sqlite3_open_v2", reinterpret_cast<void*>(&Hook_sqlite3_open_v2),
+         reinterpret_cast<void**>(&g_orig_sqlite3_open_v2)},
+        {"sqlite3_prepare_v2", reinterpret_cast<void*>(&Hook_sqlite3_prepare_v2),
+         reinterpret_cast<void**>(&g_orig_sqlite3_prepare_v2)},
+        {"sqlite3_prepare_v3", reinterpret_cast<void*>(&Hook_sqlite3_prepare_v3),
+         reinterpret_cast<void**>(&g_orig_sqlite3_prepare_v3)},
+    };
+    sandbox::hook::InstallRebindings(entries);
+    fcmobile::BootTraceLogger::Instance().Log(
+        "SQLite", "Armed live playerCards + rewardsPreview + cardpacks_text catalog hooks");
 }
 
 // ============================================================================
@@ -535,12 +775,12 @@ static void FCMobileSandboxConstructor() {
             (std::filesystem::path(sandbox_root_cpp) / "logs" / "boot_trace.log").string();
         fcmobile::BootTraceLogger::Instance().Initialize(boot_log_path);
         fcmobile::BootTraceLogger::Instance().Log(
-            "BOOT", "FCMobileLocalSandbox v2.0.6 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
+            "BOOT", "FCMobileLocalSandbox v2.0.7 constructor initialized (SIGPIPE=IGN, poll=ON, pool=32)");
 
         g_prev_exception_handler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&FCMobileUncaughtExceptionHandler);
 
-        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.6 local_sandbox + SG APAC region!)
+        // 1. Load or migrate fcmobile_config.json (auto-upgrades older configs to v2.0.7 local_sandbox + SG APAC region!)
         const std::string user_cfg_path =
             (std::filesystem::path(sandbox_root_cpp) / "fcmobile_config.json").string();
         const std::string user_baseline_override =
@@ -548,8 +788,8 @@ static void FCMobileSandboxConstructor() {
         fcmobile::RuntimeConfig cfg;
         if (std::filesystem::exists(user_cfg_path)) {
             cfg = fcmobile::RuntimeConfig::LoadFromFile(user_cfg_path);
-            if (cfg.schema_version != "2.0.6") {
-                cfg.schema_version = "2.0.6";
+            if (cfg.schema_version != "2.0.7") {
+                cfg.schema_version = "2.0.7";
                 cfg.network_mode = "local_sandbox";
                 cfg.force_http1_for_capture = true;
                 cfg.bypass_region_lock = true;
@@ -571,7 +811,7 @@ static void FCMobileSandboxConstructor() {
             if (bundledCfg.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundledCfg]) {
                 cfg = fcmobile::RuntimeConfig::LoadFromFile(bundledCfg.UTF8String);
             }
-            cfg.schema_version = "2.0.6";
+            cfg.schema_version = "2.0.7";
             cfg.spoof_country_iso2 = "SG";
             cfg.spoof_country_iso3 = "SGP";
             cfg.spoof_mcc = "525";
@@ -623,12 +863,13 @@ static void FCMobileSandboxConstructor() {
 
         fcmobile::BootTraceLogger::Instance().Log(
             "Sandbox",
-            std::string("RichSandboxEngine v2.0.6 ready (baseline=") +
+            std::string("RichSandboxEngine v2.0.7 ready (baseline=") +
                 (loaded_bl ? "OK" : "FALLBACK") +
                 ", mode=" + cfg.network_mode + ")");
 
         // 3. Stage 1: Early C/Mach-O hooks safe during dyld constructor time (NO thread pool spawn under dyld lock!)
         fcmobile::compat::InstallEarlyKeychainCompatHooks();
+        InstallLiveClientSqliteCatalogHooks();
         BindDirtySdkControlBlock(cfg);
         InstallSecureTransportAndNSURLHooks(cfg);
 

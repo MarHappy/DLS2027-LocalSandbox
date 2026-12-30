@@ -303,7 +303,7 @@ std::string ExportGameDataSnapshotToSandbox(size_t& out_copied_count, uint64_t& 
     ]];
 
     UILabel* titleLbl = [[UILabel alloc] init];
-    titleLbl.text = @"FC Mobile Sandbox v2.0 (Full Đại Gia)";
+    titleLbl.text = @"FC Mobile Sandbox v2.0.7 (Full Đại Gia)";
     titleLbl.textColor = [UIColor colorWithRed:0.25 green:0.96 blue:0.65 alpha:1.0];
     titleLbl.font = [UIFont boldSystemFontOfSize:15.5];
     titleLbl.textAlignment = NSTextAlignmentCenter;
