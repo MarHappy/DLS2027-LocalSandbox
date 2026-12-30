@@ -674,7 +674,11 @@ public:
     uint64_t HandledBatchRpcCount() const { return handled_rpcs_.load(); }
     size_t OwnedExtraCardCount() const {
         std::lock_guard<std::mutex> lk(mtx_);
-        return extra_cards_.size();
+        size_t active_cnt = 0;
+        for (const auto& c : extra_cards_) {
+            if (sold_card_instance_ids_.count(c.instance_id) == 0) ++active_cnt;
+        }
+        return active_cnt;
     }
     size_t PendingUnopenedPackCount() const {
         std::lock_guard<std::mutex> lk(mtx_);

@@ -1632,6 +1632,20 @@ void TestAllUnmentionedInteractiveFeaturesEndToEnd() {
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
     const std::string state_file = (temp_dir / "sandbox_state.json").string();
+    {
+        nlohmann::json clean_state = {
+            {"schema_version", "2.0.7"},
+            {"extra_cards", nlohmann::json::array()},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"market_orders", nlohmann::json::array()},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"bench_overrides", nlohmann::json::array()},
+            {"card_upgrades", nlohmann::json::object()},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << clean_state.dump(2);
+    }
 
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
@@ -2247,6 +2261,20 @@ void TestExactCppiaProtobufSchemasAndRealDeviceLocalSandbox4Replay() {
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
     const std::string state_file = (temp_dir / "sandbox_state.json").string();
+    {
+        nlohmann::json clean_state = {
+            {"schema_version", "2.0.7"},
+            {"extra_cards", nlohmann::json::array()},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"market_orders", nlohmann::json::array()},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"bench_overrides", nlohmann::json::array()},
+            {"card_upgrades", nlohmann::json::object()},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << clean_state.dump(2);
+    }
 
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
@@ -2535,6 +2563,20 @@ void TestExactCurrencyAndTicketPacksZeroUnwantedPlayers() {
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
     const std::string state_file = (temp_dir / "sandbox_state.json").string();
+    {
+        nlohmann::json clean_state = {
+            {"schema_version", "2.0.7"},
+            {"extra_cards", nlohmann::json::array()},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"market_orders", nlohmann::json::array()},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"bench_overrides", nlohmann::json::array()},
+            {"card_upgrades", nlohmann::json::object()},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << clean_state.dump(2);
+    }
 
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
@@ -2754,6 +2796,20 @@ void TestTwoStageTapToOpenPackCoverAnimationAndPersistence() {
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
     const std::string state_file = (temp_dir / "sandbox_state.json").string();
+    {
+        nlohmann::json clean_state = {
+            {"schema_version", "2.0.7"},
+            {"extra_cards", nlohmann::json::array()},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"market_orders", nlohmann::json::array()},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"bench_overrides", nlohmann::json::array()},
+            {"card_upgrades", nlohmann::json::object()},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << clean_state.dump(2);
+    }
 
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
@@ -2857,6 +2913,20 @@ void TestAutoBuildApplyBestLineupRefreshBestLineupsAndBioDeduplication() {
     std::filesystem::remove_all(temp_dir, ec);
     std::filesystem::create_directories(temp_dir, ec);
     const std::string state_file = (temp_dir / "sandbox_state.json").string();
+    {
+        nlohmann::json clean_state = {
+            {"schema_version", "2.0.7"},
+            {"extra_cards", nlohmann::json::array()},
+            {"sold_card_ids", nlohmann::json::array()},
+            {"market_orders", nlohmann::json::array()},
+            {"lineup_overrides", nlohmann::json::object()},
+            {"lineup_slot_overrides", nlohmann::json::object()},
+            {"bench_overrides", nlohmann::json::array()},
+            {"card_upgrades", nlohmann::json::object()},
+        };
+        std::ofstream ofs(state_file, std::ios::out | std::ios::trunc | std::ios::binary);
+        ofs << clean_state.dump(2);
+    }
 
     auto& engine = fcmobile::sandbox::FCMobileRichSandboxEngine::Instance();
     assert(engine.LoadBaselineFromFile(ResolveBaselinePath()));
