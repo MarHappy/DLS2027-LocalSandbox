@@ -787,16 +787,9 @@ void TestFullPremiumStarPassUnlockAndClaimAll() {
         })),
         {false});
     assert(claim_res.size() == 1 && claim_res[0].first == 200);
-    assert(engine.PendingUnopenedPackCount() == 1U);
-    const auto sp_open_res = DecodeServerBatchWireResponse(
-        engine.HandleBatchRequest(BuildClientBatchWireRequest({
-            {"game/card/pack/open2/" + std::to_string(fcmobile::sandbox::kCoverPackWw27), "", false},
-        })),
-        {false});
-    assert(sp_open_res.size() == 1 && sp_open_res[0].first == 200);
-    assert(engine.OwnedExtraCardCount() == before_claim + 2U);
     assert(engine.PendingUnopenedPackCount() == 0U);
-    std::cout << "[PASS] 12/33 Full Premium Star Pass (Lv.100, premiumPassTicketPurchased=1) & ClaimAll 2-stage pack verified\n";
+    assert(engine.OwnedExtraCardCount() == before_claim + 2U);
+    std::cout << "[PASS] 12/33 Full Premium Star Pass (Lv.100, premiumPassTicketPurchased=1) & ClaimAll direct f1=2 pack verified\n";
 }
 
 void TestInstantTransferMarketOrderClaimRosterAndPersistence() {
