@@ -756,16 +756,33 @@ void TestRealMoneyStoreConversionAndSuperstarPackOpening() {
     }
     assert(drawn_123_cid != 0 && engine.LookupCardCatalogOvr(drawn_123_cid) >= 123);
 
-    // 4. Test Box Gacha (/livebox/c/boxGacha/purchase -> BoxGacha_WS27_03_reward1 grants 3 exact Draft Tickets 1822894268, 0 random players!)
-    const int64_t tickets_before_bg = engine.LookupCustomCurrencyAdded(1822894268LL);
+    // 4. Test Box Gacha (/livebox/c/boxGacha/purchase on BoxGacha_WS27_03):
+    //    - Draw #1 wins reward1 (-2035851300 = 121+ Rank-3 Player Pack -> 2-stage "Mở gói" cover 1426284143)
+    //    - Draw #2 wins reward2 (-2035851299 = 250 exact RankUp Tokens -805509279, ZERO random player cards!)
     int bst = 0;
     std::string bct, bbody;
     engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
     assert(bst == 200 && !bbody.empty());
     assert(engine.OwnedExtraCardCount() == cards_before + 1U);
-    assert(engine.LookupCustomCurrencyAdded(1822894268LL) == tickets_before_bg + 3LL);
+    assert(engine.PendingUnopenedPackCount() == 1U);
+
+    const auto bg_open_res = DecodeServerBatchWireResponse(
+        engine.HandleBatchRequest(BuildClientBatchWireRequest({
+            {"game/card/pack/open2/" + std::to_string(fcmobile::sandbox::kCoverPackWw27), "", false},
+        })),
+        {false});
+    assert(bg_open_res.size() == 1U && bg_open_res[0].first == 200);
+    assert(engine.OwnedExtraCardCount() == cards_before + 2U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+
+    const int64_t rankup_before_bg2 = engine.LookupCustomCurrencyAdded(-805509279LL);
+    engine.DispatchHttpRequest("POST", "/livebox/c/boxGacha/purchase", "", bst, bct, bbody);
+    assert(bst == 200 && !bbody.empty());
+    assert(engine.OwnedExtraCardCount() == cards_before + 2U);
+    assert(engine.PendingUnopenedPackCount() == 0U);
+    assert(engine.LookupCustomCurrencyAdded(-805509279LL) == rankup_before_bg2 + 250LL);
     (void)engine.HandleBatchRequest(BuildClientBatchWireRequest({{"game/notification/unread/780", "", false}}));
-    std::cout << "[PASS] 11/33 Store 100-Coin offers, 2-stage 'Mo goi' 123+ pack walkout & exact BoxGacha ticket prize verified\n";
+    std::cout << "[PASS] 11/33 Store 100-Coin offers, 2-stage 'Mo goi' 123+ pack walkout & exact BoxGacha player+token prizes verified\n";
 }
 
 void TestFullPremiumStarPassUnlockAndClaimAll() {
